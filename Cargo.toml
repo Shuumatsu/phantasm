@@ -1,0 +1,35 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+
+[workspace.dependencies]
+bytes = "1.12"
+itoa = "1.0"
+
+# `pub` 只用于经 lib.rs 可达的对外接口，其余的项以最窄的可见性写明作用范围；外部到不了的 `pub`
+# 由这条 lint 拒绝。
+[workspace.lints.rust]
+unreachable_pub = "deny"
+
+# RefCell 借用跨越 await 只会在运行时随机 panic，这三条 lint 把它变成编译错误；内含借用的
+# 类型列在 crates/phantasm-core/clippy.toml。
+[workspace.lints.clippy]
+await_holding_refcell_ref = "deny"
+await_holding_lock = "deny"
+await_holding_invalid_type = "deny"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = 1            # 保留行号，便于 perf 火焰图
+
+[profile.bench]
+lto = "fat"
+codegen-units = 1
+debug = 1

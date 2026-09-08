@@ -28,3 +28,9 @@
 - **Authoritative reference material.** Record only confirmed conclusions and official invariants as standalone reference material. Strip all discussion traces, historical narratives, debunked hypotheses, and conversational negations (e.g., "unlike before", "not A"). Retain negation strictly when defining an essential structural boundary.
 
 ---
+
+## Design principles
+
+Aim for the most elegant model: a small set of orthogonal concepts from which every requirement follows naturally.
+
+When a requirement or edge case doesn't fit, treat it as a sign the model is wrong. Revise the model so the case falls out of it, rather than adding a special case, flag, or exception on top. If no clean model covers it, state the tension explicitly instead of hiding it behind a patch.

@@ -1,4 +1,6 @@
-_build/
-_opam/
-*.install
+/target
+/target-linux
 .DS_Store
+*.pending-snap
+/proptest-regressions
+*.proptest-regressions

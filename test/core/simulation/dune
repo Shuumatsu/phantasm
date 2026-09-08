@@ -1,3 +1,0 @@
-(test
- (name test_simulation)
- (libraries meepo.core meepo.simulated alcotest qcheck-core qcheck-alcotest))

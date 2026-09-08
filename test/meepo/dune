@@ -1,3 +1,0 @@
-(test
- (name test_server)
- (libraries meepo meepo.core alcotest eio eio_main))

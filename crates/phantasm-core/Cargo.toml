@@ -1,0 +1,15 @@
+[package]
+name = "phantasm-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Phantasm 的平台无关部分：engine、VLL 与 RESP 协议层，以及同一线程上模拟的多核部署"
+
+[dependencies]
+bytes.workspace = true
+itoa.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]

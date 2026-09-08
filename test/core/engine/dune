@@ -1,3 +1,0 @@
-(test
- (name test_engine)
- (libraries meepo.core meepo.simulated alcotest))
