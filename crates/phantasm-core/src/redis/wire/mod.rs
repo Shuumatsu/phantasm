@@ -1,4 +1,5 @@
 mod response;
+mod unprocessed;
 
 pub use response::{ErrorReply, ResponseEncoder};
 
