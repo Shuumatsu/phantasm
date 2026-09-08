@@ -8,6 +8,7 @@ description = "Phantasm 的平台无关部分：engine、VLL 与 RESP 协议层�
 [dependencies]
 bytes.workspace = true
 itoa.workspace = true
+thiserror.workspace = true
 
 [lints]
 workspace = true

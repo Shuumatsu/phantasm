@@ -10,6 +10,7 @@ rust-version = "1.98"
 [workspace.dependencies]
 bytes = "1.12"
 itoa = "1.0"
+thiserror = "2.0"
 
 # `pub` 只用于经 lib.rs 可达的对外接口，其余的项以最窄的可见性写明作用范围；外部到不了的 `pub`
 # 由这条 lint 拒绝。
