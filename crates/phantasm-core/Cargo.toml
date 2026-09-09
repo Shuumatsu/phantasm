@@ -16,3 +16,4 @@ thiserror.workspace = true
 workspace = true
 
 [dev-dependencies]
+rstest.workspace = true
