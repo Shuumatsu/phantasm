@@ -17,3 +17,4 @@ workspace = true
 
 [dev-dependencies]
 rstest.workspace = true
+proptest.workspace = true
