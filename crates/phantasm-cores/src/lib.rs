@@ -1,9 +1,11 @@
 //! 核的词汇：核号、发往别的核的邮箱的契约，以及同一线程上模拟的核间网络（`simulated`）。engine
 //! 与服务端的 runtime 共用它们，所以这里不依赖工作区里的任何 crate。
 
+mod simulated;
 
 use std::fmt;
 
+pub use simulated::{SimulatedMailbox, SimulatedNetwork};
 
 /// 核的编号，从 0 起连续分配。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
