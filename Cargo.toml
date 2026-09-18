@@ -13,6 +13,7 @@ smallvec = { version = "1.16", features = ["union"] }
 memchr = "2.8"
 itoa = "1.0"
 thiserror = "2.0"
+slab = "0.4"
 rstest = "0.27"
 proptest = "1.11"
 

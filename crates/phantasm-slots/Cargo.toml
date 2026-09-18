@@ -1,0 +1,14 @@
+[package]
+name = "phantasm-slots"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "代数槽位表，与穿过它的双向链表"
+
+[dependencies]
+slab.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
