@@ -1,0 +1,9 @@
+[package]
+name = "phantasm-cores"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "核的词汇：核号、核间邮箱的契约，以及同一线程上模拟的核间网络"
+
+[lints]
+workspace = true
