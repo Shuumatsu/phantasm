@@ -8,10 +8,12 @@ edition = "2024"
 rust-version = "1.98"
 
 [workspace.dependencies]
+phantasm-cores = { path = "crates/phantasm-cores" }
 bytes = "1.12"
 smallvec = { version = "1.16", features = ["union"] }
 memchr = "2.8"
 itoa = "1.0"
+foldhash = "0.2"
 thiserror = "2.0"
 slab = "0.4"
 rstest = "0.27"
