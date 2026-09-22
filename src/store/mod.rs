@@ -21,12 +21,14 @@ pub use value::StoredValue;
 
 /// 对一个键执行了与其类型不符的操作。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("Operation against a key holding the wrong kind of value")]
+#[error("{}", Self::MESSAGE)]
 pub struct WrongTypeError;
 
 impl WrongTypeError {
     /// RESP 错误行里的 code。
     pub const CODE: &'static str = "WRONGTYPE";
+    /// 错误正文。做成常量，好让这个客户端可以随意触发的错误不产生分配。
+    pub const MESSAGE: &'static str = "Operation against a key holding the wrong kind of value";
 }
 
 /// 存储的哈希器。

@@ -52,15 +52,6 @@ impl<'input> RequestFrame<'input> {
     pub fn is_empty(&self) -> bool {
         self.arguments.is_empty()
     }
-
-    /// 直接用参数切片构造帧。线上唯一的构造路径是 [`split_frame`]，这个入口只
-    /// 供命令层的单元测试使用，好让那些测试不必绕道 RESP 编解码。
-    #[cfg(test)]
-    pub(crate) fn from_arguments(arguments: &[&'input [u8]]) -> Self {
-        Self {
-            arguments: arguments.iter().copied().collect(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

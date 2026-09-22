@@ -36,8 +36,6 @@ pub struct BackpressureLimits {
 
     /// 全局待发送响应字节总量上限。
     pub global_output_byte_limit: usize,
-    /// 全局待发送响应条目总量上限。
-    pub global_output_entry_limit: usize,
 
     /// 单次任务轮询里最多处理的帧数；到点就 `yield`。
     ///
@@ -71,7 +69,6 @@ impl Default for BackpressureLimits {
             per_connection_queued_command_limit: 16 * 1024,
             per_connection_queued_byte_limit: 16 * 1024 * 1024,
             global_output_byte_limit: 256 * 1024 * 1024,
-            global_output_entry_limit: 1024 * 1024,
             max_frames_per_poll: 64,
             max_response_bytes_per_poll: 256 * 1024,
         }

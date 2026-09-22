@@ -56,12 +56,10 @@ fn main() -> Result<()> {
 
 #[cfg(target_os = "linux")]
 fn run(config: ServerConfig) -> Result<()> {
-    // TODO(P1): 在这里建立 io_uring、监听 socket，进入事件循环。
-    tracing::info!(
-        ?config,
-        "配置已就绪；serving 层（runtime/net/server）尚未实现"
-    );
-    anyhow::bail!("serving 层尚未实现：当前只有 protocol / command / store 三层")
+    let server = phantasm::server::Server::bind(config)?;
+    tracing::info!(address = %server.local_address(), "phantasm 启动");
+    server.run()?;
+    Ok(())
 }
 
 #[cfg(not(target_os = "linux"))]

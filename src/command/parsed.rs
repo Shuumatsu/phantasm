@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use super::error::CommandError;
 use super::name::CommandName;
-use crate::protocol::{RequestFrame, SUPPORTED_PROTOCOL_VERSION};
+use crate::protocol::SUPPORTED_PROTOCOL_VERSION;
 
 /// 帧里连续的一段参数，指向请求帧本身。
 pub type Arguments<'a> = &'a [&'a [u8]];
@@ -89,14 +89,17 @@ impl Command<'_> {
     }
 }
 
-/// 把一个请求帧解析成命令。
+/// 把一串参数解析成命令。
 ///
-/// `Ok(None)` 表示空帧（`*0\r\n`）：消费掉、不执行、也不回复。调用方必须照做，
-/// 否则响应会比请求多一条，破坏 crate 根文档的不变量 2。
+/// 入参是参数切片而不是 [`RequestFrame`](crate::protocol::RequestFrame)，因为
+/// `EXEC` 要重放事务里排队的命令，那里没有帧、只有拥有所有权的参数副本。
+///
+/// `Ok(None)` 表示没有参数（对应 `*0\r\n` 这种空帧）：消费掉、不执行、也不回复。
+/// 调用方必须照做，否则响应会比请求多一条，破坏 crate 根文档的不变量 2。
 pub fn parse_command<'frame>(
-    frame: &'frame RequestFrame<'_>,
+    arguments: &'frame [&'frame [u8]],
 ) -> Result<Option<Command<'frame>>, CommandError> {
-    let Some((&name, rest)) = frame.arguments().split_first() else {
+    let Some((&name, rest)) = arguments.split_first() else {
         return Ok(None);
     };
     let Some(command_name) = CommandName::parse(name) else {
@@ -244,7 +247,6 @@ mod tests {
     use rstest::rstest;
 
     use super::{BlockingTimeout, Command, CommandError, parse_command};
-    use crate::protocol::RequestFrame;
 
     /// 把 `"GET key"` 这种写法变成参数列表，让测试矩阵读起来就是线上请求。
     fn words(request: &str) -> Vec<&[u8]> {
@@ -259,8 +261,7 @@ mod tests {
         arguments: &[&[u8]],
         inspect: impl FnOnce(Option<&Command<'_>>) -> R,
     ) -> Result<R, CommandError> {
-        let frame = RequestFrame::from_arguments(arguments);
-        Ok(inspect(parse_command(&frame)?.as_ref()))
+        Ok(inspect(parse_command(arguments)?.as_ref()))
     }
 
     #[track_caller]
@@ -506,9 +507,8 @@ mod tests {
 
     #[test]
     fn empty_frame_yields_no_command() {
-        let frame = RequestFrame::from_arguments(&[]);
         assert!(
-            parse_command(&frame).unwrap().is_none(),
+            parse_command(&[]).unwrap().is_none(),
             "空帧必须解析成「没有命令」，否则会多回一个响应"
         );
     }

@@ -87,7 +87,19 @@ impl TcpStream {
 
     /// 关闭写方向，让对端读到 EOF。
     pub async fn shutdown_writes(&self) -> io::Result<()> {
-        let entry = opcode::Shutdown::new(self.file_descriptor(), libc::SHUT_WR).build();
+        self.shutdown(libc::SHUT_WR).await
+    }
+
+    /// 双向关闭。
+    ///
+    /// 写出失败时用它：挂在 `recv` 上的读取任务会因此拿到 0 字节而收尾，否则
+    /// 一个只读不写的客户端能让读取任务永久挂着。
+    pub async fn shutdown_both(&self) -> io::Result<()> {
+        self.shutdown(libc::SHUT_RDWR).await
+    }
+
+    async fn shutdown(&self, how: libc::c_int) -> io::Result<()> {
+        let entry = opcode::Shutdown::new(self.file_descriptor(), how).build();
         // SAFETY: Shutdown 不引用任何用户内存。
         let (completion, ()) = unsafe { uring::submit_single_shot(entry, ()) }.await;
         completion.to_result().map(drop)

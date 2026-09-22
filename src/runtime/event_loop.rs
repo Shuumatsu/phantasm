@@ -28,13 +28,17 @@ impl EventLoop {
     ///
     /// # 一轮的顺序
     ///
-    /// 1. 执行就绪任务——这一步产生 SQE
-    /// 2. 唤醒到期定时器
-    /// 3. 一次 `io_uring_enter` 提交整批 SQE，并在无事可做时阻塞
-    /// 4. 收割完成事件，唤醒等待者（只入队，不执行）
+    /// 1. 把上一轮让出的任务放回运行队列
+    /// 2. 执行就绪任务直到队列为空——这一步产生 SQE
+    /// 3. 唤醒到期定时器
+    /// 4. 一次 `io_uring_enter` 提交整批 SQE，并在无事可做时阻塞
+    /// 5. 收割完成事件，唤醒等待者（只入队，不执行）
     ///
-    /// 第 3 步每轮只有一次系统调用，N 个连接的读写在同一次 enter 里提交。这是
+    /// 第 4 步每轮只有一次系统调用，N 个连接的读写在同一次 enter 里提交。这是
     /// io_uring 在本服务里的主要收益来源，比任何零拷贝技巧都重要。
+    ///
+    /// 第 2 步跑到队列为空，因此任务之间的唤醒（读取任务 → 写出任务）在同一轮
+    /// 内完成，一次请求-响应往返只需一次 enter。
     ///
     /// [`spawn`]: executor::spawn
     pub fn block_on<F>(&mut self, future: F) -> io::Result<F::Output>
@@ -47,6 +51,7 @@ impl EventLoop {
         executor::spawn(async move { sink.set(Some(future.await)) }).detach();
 
         loop {
+            executor::requeue_yielded_tasks();
             executor::run_ready_tasks();
             if let Some(output) = output.take() {
                 return Ok(output);
@@ -55,8 +60,8 @@ impl EventLoop {
             let now = Instant::now();
             timers::wake_expired(now);
 
-            // 有就绪任务时不能阻塞：让出的任务与刚被唤醒的任务都在等这一轮结束。
-            let has_work = executor::has_ready_tasks();
+            // 有待推进的任务时不能阻塞：让出的任务在等下一轮。
+            let has_work = executor::has_pending_tasks();
             let next_deadline = timers::next_deadline();
             if !has_work && next_deadline.is_none() && uring::in_flight_count() == 0 {
                 return Err(io::Error::other(

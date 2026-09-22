@@ -28,4 +28,5 @@ pub mod config;
 pub mod net;
 pub mod protocol;
 pub mod runtime;
+pub mod server;
 pub mod store;

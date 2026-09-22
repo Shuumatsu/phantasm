@@ -44,6 +44,12 @@ pin-project-lite = "0.2" # 手写的完成式 IO future
 socket2 = { version = "0.6", features = ["all"] }
 libc = "0.2"
 
+# 单线程 async runtime 的头号失败模式是 RefCell 借用跨越 await：编译通过、
+# 测试偶尔通过、线上随机 panic。这两条 lint 把它变成编译错误。
+[lints.clippy]
+await_holding_refcell_ref = "deny"
+await_holding_lock = "deny"
+
 [dev-dependencies]
 rstest = "0.27"      # 参数化测试（命令矩阵）
 insta = "1.48"       # 快照测试（RESP 编码结果肉眼可读）
