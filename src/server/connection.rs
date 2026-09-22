@@ -13,6 +13,7 @@ use super::list_waiters::ListWaiterRegistry;
 use super::outbox::Outbox;
 use super::session::Session;
 use crate::command::{BlockingTimeout, parse_command};
+use crate::config::BackpressureLimits;
 use crate::net::TcpStream;
 use crate::protocol::{AfterFrame, ProtocolError, RequestAssembler, RequestFrame};
 use crate::runtime::executor::{spawn, yield_now};
@@ -87,6 +88,30 @@ pub fn serve(setup: ConnectionSetup) {
     .detach();
 }
 
+/// 单轮轮询内的处理预算。
+///
+/// 两个单位都必需：只看字节挡不住"一百万条 `GET absent`"（每条响应 3 字节，
+/// 256 KiB 的字节预算要到八万多帧才触发），只看条数挡不住"一条 64 MiB 的 `GET`"。
+struct PollBudget {
+    frames_remaining: usize,
+    response_byte_limit: usize,
+}
+
+impl PollBudget {
+    fn new(limits: &BackpressureLimits) -> Self {
+        Self {
+            frames_remaining: limits.max_frames_per_poll,
+            response_byte_limit: limits.max_response_bytes_per_poll,
+        }
+    }
+
+    /// 记入一帧，返回本轮是否该停下来。`buffered_bytes` 是当前待发送字节数。
+    fn consume_frame(&mut self, buffered_bytes: usize) -> bool {
+        self.frames_remaining = self.frames_remaining.saturating_sub(1);
+        self.frames_remaining == 0 || buffered_bytes >= self.response_byte_limit
+    }
+}
+
 /// 帧处理为什么停下来。
 enum Pause {
     /// 单轮预算用完。让出 CPU 是连接之间唯一的公平机制——内存限额挡不住
@@ -136,9 +161,17 @@ async fn read_loop(
         loop {
             outbox.wait_for_room().await;
 
+            let mut budget = PollBudget::new(context.limits());
             let mut pause = None;
             let outcome = assembler.accept(unprocessed, |frame| {
-                handle_frame(frame, &mut session, &context, &outbox, &mut pause)
+                handle_frame(
+                    frame,
+                    &mut session,
+                    &context,
+                    &outbox,
+                    &mut budget,
+                    &mut pause,
+                )
             });
             // 后续轮次只消化装配器里的残留，不再有新数据。
             unprocessed = &[];
@@ -168,6 +201,7 @@ fn handle_frame(
     session: &mut Session,
     context: &ExecutionContext,
     outbox: &Outbox,
+    budget: &mut PollBudget,
     pause: &mut Option<Pause>,
 ) -> AfterFrame {
     let arguments = frame.arguments();
@@ -179,6 +213,11 @@ fn handle_frame(
             write_error(outbox, &error);
             // 排队期出错必须让 `EXEC` 整体拒绝，而不是执行剩下那些。
             session.note_queueing_error();
+            // 错误也要计入预算：一百万条未知命令同样能独占 CPU。
+            if budget.consume_frame(outbox.buffered_bytes()) {
+                *pause = Some(Pause::Budget);
+                return AfterFrame::Pause;
+            }
             AfterFrame::Continue
         }
         Ok(Some(command)) => {
@@ -255,5 +294,46 @@ async fn write_loop(stream: Rc<TcpStream>, outbox: Outbox, _slot: Rc<ConnectionS
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PollBudget;
+    use crate::config::BackpressureLimits;
+
+    fn limits(max_frames: usize, max_bytes: usize) -> BackpressureLimits {
+        BackpressureLimits {
+            max_frames_per_poll: max_frames,
+            max_response_bytes_per_poll: max_bytes,
+            ..BackpressureLimits::default()
+        }
+    }
+
+    #[test]
+    fn the_frame_count_stops_a_flood_of_tiny_responses() {
+        // 字节预算对每条 3 字节的响应几乎永不触发，条数预算才是这里的闸门。
+        let mut budget = PollBudget::new(&limits(4, 1 << 20));
+        for expected_frames in [3, 2, 1] {
+            assert!(!budget.consume_frame(3));
+            assert_eq!(budget.frames_remaining, expected_frames);
+        }
+        assert!(budget.consume_frame(3), "第四帧用完条数预算");
+    }
+
+    #[test]
+    fn the_byte_count_stops_a_single_huge_response() {
+        // 反过来：一条 64 MiB 的响应必须在条数预算耗尽之前就让出。
+        let mut budget = PollBudget::new(&limits(64, 256 * 1024));
+        assert!(budget.consume_frame(64 * 1024 * 1024));
+    }
+
+    #[test]
+    fn the_budget_does_not_underflow_when_reused() {
+        let mut budget = PollBudget::new(&limits(1, 1 << 20));
+        assert!(budget.consume_frame(0));
+        // 到点之后继续调用不能回绕。
+        assert!(budget.consume_frame(0));
+        assert_eq!(budget.frames_remaining, 0);
     }
 }

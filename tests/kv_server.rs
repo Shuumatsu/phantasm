@@ -238,6 +238,30 @@ fn a_deep_pipeline_is_answered_completely_and_in_order() {
 }
 
 #[test]
+fn a_deep_pipeline_of_tiny_responses_survives_many_yields() {
+    // 每条响应只有 3 字节，字节预算几乎不触发；推进靠的是条数预算反复让出。
+    // 把条数预算压到 4，强制走满让出-恢复路径。
+    let address = start_server(ServerConfig {
+        limits: BackpressureLimits {
+            max_frames_per_poll: 4,
+            ..BackpressureLimits::default()
+        },
+        ..ServerConfig::default()
+    });
+
+    const COUNT: usize = 20_000;
+    let mut client = Client::connect_to(address);
+    let request = encode_request(&[b"GET", b"tiny:absent"]);
+    client.send_raw(&request.repeat(COUNT));
+
+    let mut expected = Vec::with_capacity(COUNT * 3);
+    for _ in 0..COUNT {
+        expected.extend_from_slice(b"_\r\n");
+    }
+    client.expect(&expected);
+}
+
+#[test]
 fn empty_frames_produce_no_reply() {
     let mut client = Client::connect();
     client.send_raw(b"*0\r\n*-1\r\n");
