@@ -1,0 +1,61 @@
+[package]
+name = "phantasm"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+description = "单线程 io_uring 异步 KV 服务器"
+
+[lib]
+name = "phantasm"
+path = "src/lib.rs"
+
+[[bin]]
+name = "phantasm"
+path = "src/main.rs"
+
+# ---------------------------------------------------------------------------
+# 平台无关的依赖：protocol / command / store 三层只用这些，
+# 因此这三层可以在 macOS 上直接跑单测与 fuzz。
+# ---------------------------------------------------------------------------
+[dependencies]
+bytes = "1.12"                                       # store 里的 owned 字节串 + 写路径缓冲
+smallvec = { version = "1.16", features = ["union"] } # 命令参数的栈上小向量
+memchr = "2.8"                                        # SIMD 扫描 CRLF
+itoa = "1.0"                                          # 整数 -> ASCII，无分配
+foldhash = "0.2"                                      # store 的哈希器（见 store/mod.rs 的权衡说明）
+thiserror = "2.0"                                     # 错误类型派生
+bstr = "1.13"                                         # 字节串的人类可读 Debug/Display
+tracing = "0.1"
+
+# 仅 bin 启动路径使用
+clap = { version = "4.6", features = ["derive"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+anyhow = "1.0"
+
+# ---------------------------------------------------------------------------
+# Linux 专属：runtime / net / server 三层。macOS 上不编译，
+# 所以 `cargo check` 在宿主机依然可用。
+# ---------------------------------------------------------------------------
+[target.'cfg(target_os = "linux")'.dependencies]
+io-uring = "0.7"
+async-task = "4.7"
+slab = "0.4"
+pin-project-lite = "0.2"
+socket2 = "0.6"
+libc = "0.2"
+
+[dev-dependencies]
+rstest = "0.27"      # 参数化测试（命令矩阵）
+insta = "1.48"       # 快照测试（RESP 编码结果肉眼可读）
+proptest = "1.11"    # 属性测试（编解码往返、任意切分点）
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = 1            # 保留行号，便于 perf 火焰图
+
+[profile.bench]
+lto = "fat"
+codegen-units = 1
+debug = 1
