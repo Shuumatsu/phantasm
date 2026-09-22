@@ -24,6 +24,7 @@ memchr = "2.8"                                        # SIMD 扫描 CRLF
 itoa = "1.0"                                          # 整数 -> ASCII，无分配
 foldhash = "0.2"                                      # store 的哈希器（见 store/mod.rs 的权衡说明）
 thiserror = "2.0"                                     # 错误类型派生
+async-task = "4.7"                                    # 任务分配与 waker（runtime::executor）
 bstr = "1.13"                                         # 字节串的人类可读 Debug/Display
 tracing = "0.1"
 
@@ -38,10 +39,9 @@ anyhow = "1.0"
 # ---------------------------------------------------------------------------
 [target.'cfg(target_os = "linux")'.dependencies]
 io-uring = "0.7"
-async-task = "4.7"
-slab = "0.4"
-pin-project-lite = "0.2"
-socket2 = "0.6"
+slab = "0.4"             # 在飞 io_uring 操作的登记表
+pin-project-lite = "0.2" # 手写的完成式 IO future
+socket2 = { version = "0.6", features = ["all"] }
 libc = "0.2"
 
 [dev-dependencies]

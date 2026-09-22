@@ -24,5 +24,8 @@
 
 pub mod command;
 pub mod config;
+#[cfg(target_os = "linux")]
+pub mod net;
 pub mod protocol;
+pub mod runtime;
 pub mod store;
