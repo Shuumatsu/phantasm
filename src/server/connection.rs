@@ -3,9 +3,8 @@
 use std::rc::Rc;
 use std::time::Instant;
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 
-use super::backpressure::Budget;
 use super::execute::{
     Dispatched, ExecutionContext, dispatch, write_blocking_pop_reply, write_error,
 };
@@ -16,6 +15,7 @@ use crate::command::{BlockingTimeout, parse_command};
 use crate::config::BackpressureLimits;
 use crate::net::TcpStream;
 use crate::protocol::{AfterFrame, ProtocolError, RequestAssembler, RequestFrame};
+use crate::runtime::budget::Budget;
 use crate::runtime::executor::{spawn, yield_now};
 
 /// 一条连接的运行参数。
@@ -24,8 +24,6 @@ pub struct ConnectionSetup {
     pub context: Rc<ExecutionContext>,
     pub outbox: Outbox,
     pub client_id: u64,
-    /// 单次 `recv` 的缓冲容量。
-    pub read_buffer_capacity: usize,
     /// 连接名额，两个任务都持有，最后一个退出时归还。
     pub slot: Rc<ConnectionSlot>,
 }
@@ -66,7 +64,6 @@ pub fn serve(setup: ConnectionSetup) {
         context,
         outbox,
         client_id,
-        read_buffer_capacity,
         slot,
     } = setup;
     let stream = Rc::new(stream);
@@ -77,15 +74,7 @@ pub fn serve(setup: ConnectionSetup) {
         Rc::clone(&slot),
     ))
     .detach();
-    spawn(read_loop(
-        stream,
-        context,
-        outbox,
-        client_id,
-        read_buffer_capacity,
-        slot,
-    ))
-    .detach();
+    spawn(read_loop(stream, context, outbox, client_id, slot)).detach();
 }
 
 /// 单轮轮询内的处理预算。
@@ -130,69 +119,73 @@ async fn read_loop(
     context: Rc<ExecutionContext>,
     outbox: Outbox,
     client_id: u64,
-    read_buffer_capacity: usize,
     _slot: Rc<ConnectionSlot>,
 ) {
+    let limits = context.limits();
     let mut session = Session::new(client_id);
-    let mut assembler = RequestAssembler::new(context.limits().per_connection_input_limit);
-    let mut buffer = BytesMut::with_capacity(read_buffer_capacity);
+    let mut assembler = RequestAssembler::new(limits.per_connection_input_limit);
+    let mut receiver = stream.receiver(limits.per_connection_received_buffer_limit);
 
     loop {
-        // 读之前先看输出侧有没有空间。不读就是不收，TCP 窗口随之关闭，背压
-        // 因此端到端传到客户端。
+        // 取数据之前先看输出侧有没有空间。不取就不收：待取 buffer 到上限后接收
+        // 停止，TCP 窗口随之关闭，背压因此端到端传到客户端。
         outbox.wait_for_room().await;
 
-        buffer.clear();
-        buffer.reserve(read_buffer_capacity);
-        let (received, returned) = stream.receive(buffer).await;
-        buffer = returned;
-
-        match received {
-            Ok(0) => break,
-            Ok(_) => {}
+        let buffer = match receiver.receive().await {
+            Ok(Some(buffer)) => buffer,
+            Ok(None) => break,
             Err(error) => {
                 tracing::debug!(client_id, %error, "读取失败，关闭连接");
                 break;
             }
-        }
+        };
 
-        // 这一批（连同上一轮的残留）里的帧要处理干净，期间可能多次让出或阻塞。
-        let mut unprocessed: &[u8] = &buffer;
+        // 装配器会把没消费完的字节拷进自己的残留缓冲，所以 buffer 喂一次就能归还
+        // 缓冲池，不随后面的让出或阻塞一起被钉住。
+        let mut outcome = process_frames(&mut assembler, &buffer, &mut session, &context, &outbox);
+        drop(buffer);
+
+        // 这一批里的帧要处理干净，期间可能多次让出或阻塞。
         loop {
-            outbox.wait_for_room().await;
-
-            let mut budget = PollBudget::new(context.limits());
-            let mut pause = None;
-            let outcome = assembler.accept(unprocessed, |frame| {
-                handle_frame(
-                    frame,
-                    &mut session,
-                    &context,
-                    &outbox,
-                    &mut budget,
-                    &mut pause,
-                )
-            });
-            // 后续轮次只消化装配器里的残留，不再有新数据。
-            unprocessed = &[];
-
-            if let Err(error) = outcome {
-                report_protocol_error(&outbox, client_id, &error);
-                outbox.finish_reading();
-                return;
-            }
-
+            let pause = match outcome {
+                Ok(None) => break,
+                Ok(Some(pause)) => pause,
+                Err(error) => {
+                    report_protocol_error(&outbox, client_id, &error);
+                    outbox.finish_reading();
+                    return;
+                }
+            };
             match pause {
-                None => break,
-                Some(Pause::Budget) => yield_now().await,
-                Some(Pause::Blocking { key, timeout }) => {
+                Pause::Budget => yield_now().await,
+                Pause::Blocking { key, timeout } => {
                     wait_for_element(&context, &outbox, key, timeout).await;
                 }
             }
+
+            outbox.wait_for_room().await;
+            // 后续轮次只消化装配器里的残留，不再有新数据。
+            outcome = process_frames(&mut assembler, &[], &mut session, &context, &outbox);
         }
     }
 
     outbox.finish_reading();
+}
+
+/// 把 `input`（接在装配器残留之后）里的帧逐个处理，直到数据耗尽或需要停下。
+fn process_frames(
+    assembler: &mut RequestAssembler,
+    input: &[u8],
+    session: &mut Session,
+    context: &ExecutionContext,
+    outbox: &Outbox,
+) -> Result<Option<Pause>, ProtocolError> {
+    let mut budget = PollBudget::new(context.limits());
+    let mut pause = None;
+    assembler.accept(input, |frame| {
+        handle_frame(frame, session, context, outbox, &mut budget, &mut pause)
+    })?;
+    Ok(pause)
 }
 
 /// 处理一帧：解析、分发、决定要不要停下来。

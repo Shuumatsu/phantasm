@@ -332,8 +332,8 @@ mod tests {
     use super::{Dispatched, ExecutionContext, dispatch};
     use crate::command::parse_command;
     use crate::config::BackpressureLimits;
+    use crate::runtime::budget::Budget;
     use crate::runtime::executor::{run_ready_tasks, spawn};
-    use crate::server::backpressure::Budget;
     use crate::server::list_waiters::ListWaiterRegistry;
     use crate::server::outbox::Outbox;
     use crate::server::session::Session;

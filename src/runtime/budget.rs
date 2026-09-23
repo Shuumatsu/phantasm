@@ -9,18 +9,20 @@ use std::task::{Context, Poll, Waker};
 
 /// 一个计数资源池，额度耗尽时让等待者按 FIFO 排队。
 ///
-/// 单位由调用方决定，服务里用到两种：
+/// 单位由调用方决定，用到三种：
 ///
 /// * **待发送字节**，分每连接与全局两层——前者保证连接之间的内存公平，后者保证
 ///   整机内存有界。输出侧的资源就是缓冲的容量：一万条 `+PONG\r\n` 与一条 70 KiB
 ///   的响应占用相同，条数不构成独立资源。
 /// * **连接名额**，用于 accept 的准入控制。
+/// * **租出的 provided buffer**，池耗尽时连接在这里等 buffer 归还。
 ///
 /// # 额度可以超支
 ///
-/// [`charge`](Self::charge) 从不拒绝。已经执行过的命令必须产出响应，不能事后
-/// 丢弃，所以控制点在**执行之前**：读取任务先 [`wait_for_headroom`] 再取下一帧。
-/// 超支上限因此是单次轮询的响应字节预算。
+/// [`charge`](Self::charge) 从不拒绝：它记录的是已经发生的占用——执行过的命令
+/// 必须产出响应，内核写入过的 buffer 也收不回来。所以控制点在**占用之前**：
+/// 使用方先 [`wait_for_headroom`] 再占用。对输出字节而言，超支上限因此是单次
+/// 轮询的响应字节预算。
 ///
 /// [`wait_for_headroom`]: Self::wait_for_headroom
 #[derive(Debug)]
@@ -62,7 +64,6 @@ impl Budget {
         }
     }
 
-    #[cfg(test)]
     pub fn used(&self) -> usize {
         self.used.get()
     }
@@ -122,7 +123,7 @@ impl Budget {
     }
 }
 
-/// [`ByteBudget::wait_for_headroom`] 的 future。
+/// [`Budget::wait_for_headroom`] 的 future。
 struct HeadroomWait<'budget> {
     budget: &'budget Budget,
     /// 首次 poll 发现没额度时才入队。

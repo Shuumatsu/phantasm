@@ -209,8 +209,8 @@ mod tests {
         })
         .detach();
 
-        // 同一轮里跑完：连接的读取任务唤醒写出任务后，send 能与 recv 一起
-        // 在本轮的那次 `io_uring_enter` 提交。
+        // 同一轮里跑完：连接的读取任务唤醒写出任务后，send 能在本轮的那次
+        // `io_uring_enter` 里提交。
         assert_eq!(run_ready_tasks(), 2);
         assert_eq!(*log.borrow(), ["outer", "inner"]);
     }

@@ -10,9 +10,10 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::process::Command;
 use std::sync::OnceLock;
+use std::thread;
 use std::time::{Duration, Instant};
 
-use phantasm::config::{BackpressureLimits, ServerConfig};
+use phantasm::config::{BackpressureLimits, IoUringConfig, ServerConfig};
 use phantasm::server::Server;
 
 /// 所有测试共享的服务实例。
@@ -262,6 +263,51 @@ fn a_deep_pipeline_of_tiny_responses_survives_many_yields() {
 }
 
 #[test]
+fn a_tiny_buffer_pool_serves_many_pipelining_connections() {
+    // 池远小于并发需求，连接之间反复经历池耗尽、按 FIFO 等 buffer、重新提交；
+    // 每条请求又比一块 buffer 大，走跨 buffer 的残留拼接路径。
+    let address = start_server(ServerConfig {
+        io_uring: IoUringConfig {
+            provided_buffer_count: 8,
+            provided_buffer_size: 64,
+            ..IoUringConfig::default()
+        },
+        limits: BackpressureLimits {
+            per_connection_received_buffer_limit: 2,
+            ..BackpressureLimits::default()
+        },
+        ..ServerConfig::default()
+    });
+
+    const CONNECTION_COUNT: usize = 16;
+    const ROUND_COUNT: usize = 200;
+    let clients: Vec<_> = (0..CONNECTION_COUNT)
+        .map(|connection| {
+            thread::spawn(move || {
+                let mut wire = Vec::new();
+                let mut expected = Vec::new();
+                for round in 0..ROUND_COUNT {
+                    let key = format!("tinypool:{connection}:{round}");
+                    let value = format!("{round:0>100}");
+                    wire.extend(encode_request(&[b"SET", key.as_bytes(), value.as_bytes()]));
+                    wire.extend(encode_request(&[b"GET", key.as_bytes()]));
+                    expected.extend_from_slice(b"+OK\r\n");
+                    expected.extend(format!("${}\r\n{value}\r\n", value.len()).bytes());
+                }
+
+                let mut client = Client::connect_to(address);
+                client.send_raw(&wire);
+                client.expect(&expected);
+            })
+        })
+        .collect();
+
+    for client in clients {
+        client.join().expect("每条连接的响应都完整且有序");
+    }
+}
+
+#[test]
 fn empty_frames_produce_no_reply() {
     let mut client = Client::connect();
     client.send_raw(b"*0\r\n*-1\r\n");
@@ -490,5 +536,6 @@ fn default_limits_are_self_consistent() {
         limits.per_connection_output_low_watermark < limits.per_connection_output_high_watermark
     );
     assert!(limits.per_connection_input_limit > phantasm::protocol::MAX_BULK_LENGTH);
+    assert!(limits.per_connection_received_buffer_limit > 0);
     assert!(limits.global_output_byte_limit >= limits.per_connection_output_high_watermark);
 }

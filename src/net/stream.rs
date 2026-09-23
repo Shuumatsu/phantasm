@@ -4,16 +4,18 @@ use std::io;
 use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use io_uring::{opcode, types};
 use socket2::Socket;
 
+use super::Receiver;
 use crate::runtime::uring;
 
 /// 一条已连接的 TCP 流。
 ///
-/// 读写方法采取"把缓冲交出去、完成时再还回来"的形式。这不是风格选择而是完成式
-/// IO 的必然：内核在操作期间持有缓冲，调用方不能同时持有它。
+/// 发送采取"把缓冲交出去、完成时再还回来"的形式。这不是风格选择而是完成式 IO
+/// 的必然：内核在操作期间持有缓冲，调用方不能同时持有它。接收则不需要调用方的
+/// 缓冲，数据落进共享的 provided buffer 池（见 [`Receiver`]）。
 pub struct TcpStream {
     socket: Socket,
     peer_address: SocketAddr,
@@ -39,30 +41,12 @@ impl TcpStream {
         self.socket.set_tcp_nodelay(true)
     }
 
-    /// 读到 `buffer` 的剩余容量里，返回读取的字节数与缓冲。
+    /// 开始接收。一条流同一时刻只应有一个接收端，否则数据会在两者之间随机分配。
     ///
-    /// 返回 `Ok(0)` 表示对端已关闭写方向。
-    pub async fn receive(&self, mut buffer: BytesMut) -> (io::Result<usize>, BytesMut) {
-        let filled = buffer.len();
-        let spare = buffer.capacity() - filled;
-        debug_assert!(spare > 0, "调用方必须先给缓冲留出容量");
-
-        // SAFETY: `filled <= capacity`，所以偏移落在同一块分配内。
-        let target = unsafe { buffer.as_mut_ptr().add(filled) };
-        let entry = opcode::Recv::new(self.file_descriptor(), target, spare as u32).build();
-
-        // SAFETY: `target` 指向 buffer 的堆分配，而 `BytesMut` 随操作一起移动时
-        // 不会移动那块分配（见 StableResources）。
-        let (completion, mut buffer) = unsafe { uring::submit_single_shot(entry, buffer) }.await;
-
-        match completion.to_result() {
-            Ok(received) => {
-                // SAFETY: 内核刚把这 `received` 个字节写进 spare 区域。
-                unsafe { buffer.set_len(filled + received as usize) };
-                (Ok(received as usize), buffer)
-            }
-            Err(error) => (Err(error), buffer),
-        }
+    /// `pending_buffer_limit` 是这条连接最多占着的 provided buffer 块数，见
+    /// [`Receiver`]。
+    pub fn receiver(&self, pending_buffer_limit: usize) -> Receiver<'_> {
+        Receiver::new(self, pending_buffer_limit)
     }
 
     /// 发送 `payload`，返回实际写出的字节数与 payload。
@@ -105,7 +89,7 @@ impl TcpStream {
         completion.to_result().map(drop)
     }
 
-    fn file_descriptor(&self) -> types::Fd {
+    pub(super) fn file_descriptor(&self) -> types::Fd {
         types::Fd(self.socket.as_raw_fd())
     }
 }

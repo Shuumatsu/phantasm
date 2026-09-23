@@ -8,14 +8,14 @@ use std::task::{Context, Poll, Waker};
 
 use bytes::{Bytes, BytesMut};
 
-use super::backpressure::Budget;
 use crate::protocol::ResponseEncoder;
+use crate::runtime::budget::Budget;
 
 /// 读取任务与写出任务之间的响应缓冲。
 ///
 /// # 为什么记账不在这里
 ///
-/// 待发送字节由 [`ByteBudget`] 计量，因为它要同时覆盖"还在缓冲里"和"已交给内核
+/// 待发送字节由 [`Budget`] 计量，因为它要同时覆盖"还在缓冲里"和"已交给内核
 /// 但还没写完"两段。只看缓冲长度会在 send 在飞期间低估占用，于是读取任务会在
 /// 内核尚未消化上一批时又灌进一批。
 ///

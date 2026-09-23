@@ -15,16 +15,21 @@ pub struct ServerConfig {
     pub io_uring: IoUringConfig,
 }
 
-/// 双层背压限额：每连接一层保内存公平，全局一层保系统整体。
+/// 背压限额：每连接一层保证连接之间的公平，全局一层保证整机有界。
 ///
-/// 每一层都同时用**字节数**和**条目数**两个单位计量，缺一不可：
-/// 只看字节挡不住「一百万个 `PING`」，只看条目挡不住「一个 100 MiB 的 `SET`」。
+/// 输入侧的全局上限就是 provided buffer 池的容量（见 [`IoUringConfig`]）。
 #[derive(Debug, Clone)]
 pub struct BackpressureLimits {
     /// 单连接待发送响应的高水位：超过后停止处理该连接的新请求。
     pub per_connection_output_high_watermark: usize,
     /// 单连接待发送响应的低水位：降到此值以下才恢复处理（滞回，避免阈值抖动）。
     pub per_connection_output_low_watermark: usize,
+    /// 单连接已收到、尚未处理的 provided buffer 块数上限。
+    ///
+    /// 读取任务暂停（输出侧背压、`BLPOP`、让出）期间内核仍在往池里取 buffer 装
+    /// 这条连接的数据；到上限就停止接收，数据留在 socket 缓冲里。没有这一层，
+    /// 一个只发不收的客户端就能吃光整个池，其余连接全部拿不到 buffer。
+    pub per_connection_received_buffer_limit: usize,
     /// 单连接输入侧残留（跨 recv 的不完整帧尾巴）的上限。
     ///
     /// 必须大于 [`MAX_BULK_LENGTH`](crate::protocol::MAX_BULK_LENGTH)：跨越多个
@@ -54,9 +59,13 @@ pub struct IoUringConfig {
     /// 完成队列深度。multishot recv + provided buffer 下 CQE 产生速率远高于
     /// SQE，必须显著大于提交队列。
     pub completion_queue_entries: u32,
-    /// provided buffer 池里的 buffer 个数。
+    /// provided buffer 池里的 buffer 个数。内核要求是 2 的幂，且不超过 32768。
+    ///
+    /// 池的总大小（个数 × 大小）应当放得进 L2：buf_ring 按 FIFO 轮转，接收总是
+    /// 写进最久没用过的那块 buffer，池一旦超出缓存，每次接收都落在冷内存上。池小
+    /// 的代价只是更频繁地触发池耗尽、让个别连接排队等 buffer，远低于缓存未命中。
     pub provided_buffer_count: u16,
-    /// 每个 provided buffer 的大小。
+    /// 每个 provided buffer 的字节数，即单次接收最多交付的数据量。
     pub provided_buffer_size: usize,
 }
 
@@ -65,6 +74,7 @@ impl Default for BackpressureLimits {
         Self {
             per_connection_output_high_watermark: 256 * 1024,
             per_connection_output_low_watermark: 64 * 1024,
+            per_connection_received_buffer_limit: 8,
             per_connection_input_limit: crate::protocol::MAX_BULK_LENGTH + 1024 * 1024,
             per_connection_queued_command_limit: 16 * 1024,
             per_connection_queued_byte_limit: 16 * 1024 * 1024,
@@ -80,7 +90,7 @@ impl Default for IoUringConfig {
         Self {
             submission_queue_entries: 1024,
             completion_queue_entries: 8192,
-            provided_buffer_count: 2048,
+            provided_buffer_count: 256,
             provided_buffer_size: 16 * 1024,
         }
     }

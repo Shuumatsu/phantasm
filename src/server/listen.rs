@@ -4,13 +4,13 @@ use std::io;
 use std::net::SocketAddr;
 use std::rc::Rc;
 
-use super::backpressure::Budget;
 use super::connection::{self, ConnectionSetup, ConnectionSlot};
 use super::execute::ExecutionContext;
 use super::outbox::Outbox;
 use crate::config::ServerConfig;
 use crate::net::TcpListener;
 use crate::runtime::EventLoop;
+use crate::runtime::budget::Budget;
 
 /// 内核 accept 队列的长度。
 ///
@@ -95,7 +95,6 @@ async fn accept_loop(listener: TcpListener, config: ServerConfig) -> io::Result<
                 Rc::clone(&global_output),
             ),
             client_id,
-            read_buffer_capacity: config.io_uring.provided_buffer_size,
             slot: Rc::new(ConnectionSlot::new(Rc::clone(&connection_slots))),
         });
     }

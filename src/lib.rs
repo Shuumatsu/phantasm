@@ -21,6 +21,8 @@
 //! 5. 一个连接同一时刻最多一个在飞的 `send`，否则短写会导致乱序。
 //! 6. 任何可能长时间阻塞的 await 之前必须先 flush 输出，否则客户端拿不到它正
 //!    在等的响应，形成死锁。
+//! 7. 每块 provided buffer 最终都回到缓冲池。reactor 在收割完成事件时立即把
+//!    buffer id 包成租约，归还发生在租约的 `Drop` 里，不存在游离的 buffer id。
 
 pub mod command;
 pub mod config;

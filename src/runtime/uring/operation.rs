@@ -47,8 +47,6 @@ pub unsafe trait StableResources: Unpin + 'static {}
 // SAFETY: 内容在堆上，移动句柄不移动内容。
 unsafe impl StableResources for bytes::Bytes {}
 // SAFETY: 同上。
-unsafe impl StableResources for bytes::BytesMut {}
-// SAFETY: 同上。
 unsafe impl<T: Unpin + 'static> StableResources for Vec<T> {}
 // SAFETY: 同上。
 unsafe impl<T: 'static + ?Sized> StableResources for Box<T> {}

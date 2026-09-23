@@ -11,19 +11,19 @@ use phantasm::config::{IoUringConfig, ServerConfig};
 #[command(version, about)]
 struct CommandLine {
     /// 监听地址。
-    #[arg(long, default_value = "0.0.0.0:6380")]
+    #[arg(long, default_value_t = ServerConfig::default().listen_address)]
     listen: SocketAddr,
 
     /// 同时允许的最大连接数。
-    #[arg(long, default_value_t = 64 * 1024)]
+    #[arg(long, default_value_t = ServerConfig::default().max_connections)]
     max_connections: usize,
 
-    /// provided buffer 池里的 buffer 个数。
-    #[arg(long, default_value_t = 2048)]
+    /// provided buffer 池里的 buffer 个数（2 的幂，不超过 32768）。
+    #[arg(long, default_value_t = IoUringConfig::default().provided_buffer_count)]
     buffer_count: u16,
 
     /// 每个 provided buffer 的字节数。
-    #[arg(long, default_value_t = 16 * 1024)]
+    #[arg(long, default_value_t = IoUringConfig::default().provided_buffer_size)]
     buffer_size: usize,
 }
 

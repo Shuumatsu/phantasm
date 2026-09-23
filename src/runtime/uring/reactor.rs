@@ -7,11 +7,40 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use io_uring::types::{SubmitArgs, Timespec};
-use io_uring::{IoUring, squeue};
+use io_uring::{IoUring, cqueue, opcode, squeue};
 use slab::Slab;
 
+use super::multishot::{MultiShot, MultiShotEvent, MultiShotSlot};
 use super::operation::{Completion, OperationSlot, SingleShot, StableResources};
+use super::provided_buffers::{PROVIDED_BUFFER_GROUP, ProvidedBufferPool};
 use crate::config::IoUringConfig;
+
+/// 不需要路由完成事件的 SQE（取消请求）用这个 `user_data`。它解码出的键是
+/// `u32::MAX`，登记表不可能长到这么大，所以不会与任何 [`OperationId`] 相撞。
+const UNTRACKED: u64 = u64::MAX;
+
+/// 一个在飞操作的身份，即 SQE 的 `user_data`：低 32 位是登记表的键，高 32 位是
+/// 登记时的代数。
+///
+/// 键会复用，身份不会。取消请求从发出到被内核处理之间，目标操作可能已经结束、
+/// 键已经交给了新操作（例如同一批完成事件里先触发背压取消、随后操作自行结束）。
+/// 按键取消会误杀新操作；按身份取消只会落空，内核回 `ENOENT`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OperationId(u64);
+
+impl OperationId {
+    fn new(key: usize, generation: u32) -> Self {
+        debug_assert!(
+            key < u32::MAX as usize,
+            "在飞操作数超出了 user_data 的编码范围"
+        );
+        Self(u64::from(generation) << 32 | key as u64)
+    }
+
+    fn key(self) -> usize {
+        (self.0 & u64::from(u32::MAX)) as usize
+    }
+}
 
 thread_local! {
     /// 本线程的 reactor。
@@ -42,7 +71,7 @@ impl Drop for Installed {
 
 /// 提交一个单发操作。
 ///
-/// `entry` 上的 `user_data` 会被覆盖成内部槽位索引。
+/// `entry` 上的 `user_data` 会被覆盖成操作的身份。
 ///
 /// # Safety
 ///
@@ -54,13 +83,58 @@ pub(crate) unsafe fn submit_single_shot<R: StableResources>(
 ) -> SingleShot<R> {
     with_reactor(|reactor| {
         let slot = OperationSlot::submitted();
-        let key = reactor
-            .operations
-            .insert(RegisteredOperation::SingleShot(Rc::clone(&slot)));
+        let id = reactor.register(RegisteredOperation::SingleShot(Rc::clone(&slot)));
         // SAFETY: 由本函数的调用方保证。
-        unsafe { reactor.enqueue(entry.user_data(key as u64)) };
+        unsafe { reactor.enqueue(entry.user_data(id.0)) };
         SingleShot::new(slot, resources)
     })
+}
+
+/// 提交一个多发操作。未取事件达到 `pending_limit` 时自动请求取消，见
+/// [`MultiShot`] 所在模块的文档。
+///
+/// `entry` 上的 `user_data` 会被覆盖成操作的身份。
+///
+/// # Safety
+///
+/// `entry` 不得引用任何用户内存：多发操作没有随行资源，数据只能落进
+/// provided buffer 池。
+pub(crate) unsafe fn submit_multishot(entry: squeue::Entry, pending_limit: usize) -> MultiShot {
+    with_reactor(|reactor| {
+        let slot = MultiShotSlot::new(pending_limit);
+        let id = reactor.register(RegisteredOperation::MultiShot(Rc::clone(&slot)));
+        // SAFETY: 由本函数的调用方保证。
+        unsafe { reactor.enqueue(entry.user_data(id.0)) };
+        MultiShot::new(slot, id)
+    })
+}
+
+/// 请求取消一个仍在运行的多发操作。
+///
+/// 在 drop 路径上调用，所以容忍 reactor 已经卸载（例如线程退出时任务晚于 reactor
+/// 析构）：环已经不在，操作自然也不在了。
+pub(crate) fn cancel(id: OperationId) {
+    let _ = REACTOR.try_with(|slot| {
+        if let Some(reactor) = slot.borrow_mut().as_mut() {
+            // SAFETY: 取消请求不引用任何用户内存。
+            unsafe { reactor.enqueue(cancellation(id)) };
+        }
+    });
+}
+
+fn cancellation(id: OperationId) -> squeue::Entry {
+    opcode::AsyncCancel::new(id.0).build().user_data(UNTRACKED)
+}
+
+/// 等到 provided buffer 池里攒回足够的 buffer。
+pub(crate) async fn wait_for_provided_buffers() {
+    let pool = with_reactor(|reactor| Rc::clone(&reactor.provided_buffers));
+    pool.wait_for_free_buffers().await;
+}
+
+/// 当前租出的 provided buffer 数。租约全部释放后回到 0，可据此检查泄漏。
+pub fn provided_buffers_in_use() -> usize {
+    with_reactor(|reactor| reactor.provided_buffers.in_use())
 }
 
 /// 提交攒下的 SQE；`wait_for > 0` 时阻塞等待完成事件，最多等 `timeout`。
@@ -74,7 +148,7 @@ pub(crate) fn reap_completions() -> usize {
 }
 
 /// 在飞操作数。事件循环用它判断"是不是已经无事可等"。
-pub(crate) fn in_flight_count() -> usize {
+pub fn in_flight_count() -> usize {
     with_reactor(|reactor| reactor.operations.len())
 }
 
@@ -92,14 +166,22 @@ fn with_reactor<T>(action: impl FnOnce(&mut Reactor) -> T) -> T {
 
 struct Reactor {
     ring: IoUring,
-    /// 登记表；键即 SQE 的 `user_data`。
+    /// 登记表；键编码在 [`OperationId`] 里。
     operations: Slab<RegisteredOperation>,
-    /// SQ 环满时排队的 SQE，下一次提交前再灌进去。
+    /// 下一个登记的操作的代数。
+    next_generation: u32,
+    /// 还没放进 SQ 环的 SQE：环满时的溢出，以及收割期间产生的取消请求（收割时
+    /// 环被完成队列借着）。下一次提交前灌进去。
     deferred: VecDeque<squeue::Entry>,
+    /// 必须排在 `ring` 之后：字段按声明顺序 drop，环先关闭、内核不再写入，buffer
+    /// 内存才可能释放。
+    provided_buffers: Rc<ProvidedBufferPool>,
 }
 
 enum RegisteredOperation {
     SingleShot(Rc<OperationSlot>),
+    /// 直到最后一个事件才注销，此前它的身份始终有效，取消请求才能指认它。
+    MultiShot(Rc<MultiShotSlot>),
 }
 
 impl Reactor {
@@ -119,18 +201,41 @@ impl Reactor {
             .setup_cqsize(config.completion_queue_entries)
             .build(config.submission_queue_entries)?;
 
+        let provided_buffers = Rc::new(ProvidedBufferPool::new(
+            config.provided_buffer_count,
+            config.provided_buffer_size,
+        )?);
+        // SAFETY: 描述符环归 `provided_buffers` 所有，而字段顺序保证它比环活得久。
+        unsafe {
+            ring.submitter().register_buf_ring_with_flags(
+                provided_buffers.ring_address(),
+                provided_buffers.buffer_count(),
+                PROVIDED_BUFFER_GROUP,
+                0,
+            )?;
+        }
+
         Ok(Self {
             ring,
             operations: Slab::new(),
+            next_generation: 0,
             deferred: VecDeque::new(),
+            provided_buffers,
         })
+    }
+
+    fn register(&mut self, operation: RegisteredOperation) -> OperationId {
+        let key = self.operations.insert(operation);
+        let generation = self.next_generation;
+        self.next_generation = generation.wrapping_add(1);
+        OperationId::new(key, generation)
     }
 
     /// 把 SQE 放进提交队列；队列满就先排队。
     ///
     /// # Safety
     ///
-    /// 见 [`submit_single_shot`]。
+    /// `entry` 引用的内存在操作完成前必须有效，见 [`submit_single_shot`]。
     unsafe fn enqueue(&mut self, entry: squeue::Entry) {
         // SAFETY: 由调用方保证 entry 引用的内存在操作完成前有效。
         if unsafe { self.ring.submission().push(&entry) }.is_err() {
@@ -182,7 +287,11 @@ impl Reactor {
     /// 运行队列，不会执行任务体，因此不可能重入 reactor。
     fn reap_completions(&mut self) -> usize {
         let Self {
-            ring, operations, ..
+            ring,
+            operations,
+            deferred,
+            provided_buffers,
+            ..
         } = self;
         let mut queue = ring.completion();
         queue.sync();
@@ -193,19 +302,44 @@ impl Reactor {
                 result: event.result(),
                 flags: event.flags(),
             };
-            let key = event.user_data() as usize;
-
-            // 已注销的操作仍可能收到收尾事件（例如被取消的多发操作）。
-            if !operations.contains(key) {
+            // 内核交出 buffer 的这一刻立即立约。此后无论事件交给谁、有没有人要，
+            // buffer 都随租约 drop 回到池里。
+            let buffer = cqueue::buffer_select(completion.flags).map(|id| {
+                let received = u32::try_from(completion.result).unwrap_or(0);
+                provided_buffers.lease(id, received)
+            });
+            if event.user_data() == UNTRACKED {
                 continue;
             }
-            match operations.remove(key) {
+            let id = OperationId(event.user_data());
+            let key = id.key();
+
+            // 登记表只在最后一个完成事件时注销，所以带身份的事件一定找得到操作。
+            let Some(operation) = operations.get(key) else {
+                debug_assert!(false, "完成事件 {id:?} 找不到登记的操作");
+                continue;
+            };
+            let waker = match operation {
                 RegisteredOperation::SingleShot(slot) => {
-                    if let Some(waker) = slot.complete(completion) {
-                        waker.wake();
-                        woken += 1;
-                    }
+                    let waker = slot.complete(completion);
+                    operations.remove(key);
+                    waker
                 }
+                RegisteredOperation::MultiShot(slot) => {
+                    let is_last = !cqueue::more(completion.flags);
+                    let delivered = slot.deliver(MultiShotEvent { completion, buffer }, is_last);
+                    if delivered.cancel {
+                        deferred.push_back(cancellation(id));
+                    }
+                    if is_last {
+                        operations.remove(key);
+                    }
+                    delivered.waker
+                }
+            };
+            if let Some(waker) = waker {
+                waker.wake();
+                woken += 1;
             }
         }
         woken
@@ -220,7 +354,10 @@ mod tests {
     use io_uring::{opcode, types};
     use socket2::{Domain, Socket, Type};
 
-    use super::{in_flight_count, submit_single_shot};
+    use super::{
+        OperationId, PROVIDED_BUFFER_GROUP, cancel, in_flight_count, submit_multishot,
+        submit_single_shot, with_reactor,
+    };
     use crate::config::IoUringConfig;
     use crate::runtime::EventLoop;
     use crate::runtime::executor::yield_now;
@@ -229,6 +366,17 @@ mod tests {
     fn event_loop() -> EventLoop {
         EventLoop::new(&IoUringConfig::default())
             .expect("内核需要支持 SINGLE_ISSUER + DEFER_TASKRUN")
+    }
+
+    /// 下一个登记的操作将得到的身份。
+    fn next_operation_id() -> OperationId {
+        with_reactor(|reactor| {
+            OperationId::new(reactor.operations.vacant_key(), reactor.next_generation)
+        })
+    }
+
+    fn file_descriptor(socket: &Socket) -> types::Fd {
+        types::Fd(std::os::fd::AsRawFd::as_raw_fd(socket))
     }
 
     /// 提交一个无操作，用于验证提交/收割回路本身。
@@ -354,5 +502,50 @@ mod tests {
 
         assert_eq!(received, b"*1\r\n$4\r\nPING\r\n");
         assert_eq!(in_flight_count(), 0);
+    }
+
+    #[test]
+    fn a_stale_cancellation_misses_the_operation_that_reused_its_key() {
+        // 第一对 socket 上的多发接收读到 EOF 自然结束，腾出它的键；第二对上的
+        // 单发接收随即复用这个键。发给前者的取消请求此时已经过期。
+        let (first_peer, first) = Socket::pair(Domain::UNIX, Type::STREAM, None).unwrap();
+        let (second_peer, second) = Socket::pair(Domain::UNIX, Type::STREAM, None).unwrap();
+
+        let mut event_loop = event_loop();
+        let received = event_loop
+            .block_on(async move {
+                let stale = next_operation_id();
+                let entry =
+                    opcode::RecvMulti::new(file_descriptor(&first), PROVIDED_BUFFER_GROUP).build();
+                // SAFETY: 选 buffer 的接收不引用调用方内存。
+                let mut ended = unsafe { submit_multishot(entry, usize::MAX) };
+                drop(first_peer);
+                let end_of_stream = ended.next_event().await.expect("EOF 事件");
+                assert_eq!(end_of_stream.completion.result, 0);
+                assert!(ended.next_event().await.is_none(), "EOF 之后操作结束");
+
+                assert_eq!(next_operation_id().key(), stale.key(), "键被复用");
+                let buffer = vec![0_u8; 16];
+                let entry = opcode::Recv::new(
+                    file_descriptor(&second),
+                    buffer.as_ptr().cast_mut(),
+                    buffer.len() as u32,
+                )
+                .build();
+                // SAFETY: 缓冲在堆上且随操作移动。
+                let receive = unsafe { submit_single_shot(entry, buffer) };
+
+                cancel(stale);
+                // 让取消请求先提交、落空，再给第二对 socket 发数据。
+                for _ in 0..8 {
+                    yield_now().await;
+                }
+                second_peer.send(b"x").unwrap();
+                let (completion, _) = receive.await;
+                completion.to_result()
+            })
+            .unwrap();
+
+        assert_eq!(received.expect("过期的取消请求不能误杀复用了键的操作"), 1);
     }
 }
