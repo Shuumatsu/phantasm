@@ -15,8 +15,7 @@ pub type Arguments<'a> = &'a [&'a [u8]];
 /// 是"立即超时"，语义正好相反。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlockingTimeout {
-    /// `timeout 0`：一直等到有元素可弹（实际仍受
-    /// [`MAX_BLOCKING_TIMEOUT`](crate::config::MAX_BLOCKING_TIMEOUT) 约束）。
+    /// `timeout 0`：一直等到有元素可弹。
     Forever,
     /// 等待指定时长后返回 null。
     After(Duration),

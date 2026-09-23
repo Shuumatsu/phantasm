@@ -1,7 +1,5 @@
 //! 服务器配置与各类限额。所有上界集中在此，便于压测统一调参。
 
-use std::time::Duration;
-
 /// 监听与连接相关的配置。
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -106,6 +104,3 @@ impl Default for ServerConfig {
         }
     }
 }
-
-/// `BLPOP timeout 0` 表示无限阻塞。为了避免连接被永久挂住，仍然给一个上界。
-pub const MAX_BLOCKING_TIMEOUT: Duration = Duration::from_secs(60 * 60 * 24);
