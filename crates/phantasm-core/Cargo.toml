@@ -12,6 +12,7 @@ smallvec.workspace = true
 memchr.workspace = true
 itoa.workspace = true
 foldhash.workspace = true
+hashbrown.workspace = true
 thiserror.workspace = true
 
 [lints]
