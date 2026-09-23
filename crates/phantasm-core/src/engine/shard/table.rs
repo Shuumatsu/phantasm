@@ -222,4 +222,108 @@ impl<V, const MAX_SEGMENT_BUCKETS: usize> ExtendibleMap<V, MAX_SEGMENT_BUCKETS> 
             && segment.len() == segment.capacity()
             && segment.len() >= Self::IN_PLACE_REHASH_LIMIT
     }
+
+    #[cold]
+    #[inline(never)]
+    fn rebuild_or_split(
+        &mut self,
+        dir_index: usize,
+        segment_id: usize,
+        incoming_hash: u64,
+    ) -> usize {
+        let live_entries = self.segments[segment_id].len();
+        let local_depth = self.local_depths[segment_id];
+
+        if live_entries <= Self::REBUILD_THRESHOLD {
+            let mut rebuilt = HashTable::with_capacity(Self::MAX_SEGMENT_LEN);
+            for slot in self.segments[segment_id].drain() {
+                rebuilt.insert_unique(slot.hash, slot, |existing| existing.hash);
+            }
+            self.segments[segment_id] = rebuilt;
+            return segment_id;
+        }
+
+        if local_depth >= MAX_GLOBAL_DEPTH {
+            return segment_id;
+        }
+
+        let doubled = local_depth == self.global_depth;
+        if doubled {
+            if self.global_depth == 0 {
+                self.directory = vec![0, 0];
+            } else {
+                let mut grown = Vec::with_capacity(self.directory.len() * 2);
+                for &id in &self.directory {
+                    grown.push(id);
+                    grown.push(id);
+                }
+                self.directory = grown;
+            }
+            self.global_depth += 1;
+        }
+
+        let child_capacity = Self::MAX_SEGMENT_LEN.max(live_entries / 2 + 1);
+        let mut left = HashTable::with_capacity(child_capacity);
+        let mut right = HashTable::with_capacity(child_capacity);
+        for slot in self.segments[segment_id].drain() {
+            let destination = if Self::split_goes_right(slot.hash, local_depth) {
+                &mut right
+            } else {
+                &mut left
+            };
+            destination.insert_unique(slot.hash, slot, |existing| existing.hash);
+        }
+
+        let new_depth = local_depth + 1;
+        let right_id = u32::try_from(self.segments.len()).expect("segment count fits in u32");
+        self.segments[segment_id] = left;
+        self.segments.push(right);
+        self.local_depths[segment_id] = new_depth;
+        self.local_depths.push(new_depth);
+
+        let span = 1usize << (self.global_depth - local_depth);
+        let adjusted_dir_index = if doubled { dir_index * 2 } else { dir_index };
+        let block_start = adjusted_dir_index & !(span - 1);
+        let half = span / 2;
+        self.directory[block_start + half..block_start + span].fill(right_id);
+
+        self.directory[self.directory_index(incoming_hash)] as usize
+    }
+
+    #[cfg(test)]
+    fn check_invariants(&self) {
+        assert_eq!(self.segments.len(), self.local_depths.len());
+        let total: usize = self.segments.iter().map(HashTable::len).sum();
+        assert_eq!(self.len, total);
+
+        if self.global_depth == 0 {
+            assert!(self.directory.is_empty());
+            assert_eq!(self.segments.len(), 1);
+            assert_eq!(self.local_depths[0], 0);
+        } else {
+            assert_eq!(self.directory.len(), 1usize << self.global_depth);
+            let mut cursor = 0;
+            while cursor < self.directory.len() {
+                let id = self.directory[cursor] as usize;
+                let depth = self.local_depths[id];
+                assert!(depth > 0 && depth <= self.global_depth);
+                let span = 1usize << (self.global_depth - depth);
+                assert_eq!(cursor & (span - 1), 0);
+                assert!(
+                    self.directory[cursor..cursor + span]
+                        .iter()
+                        .all(|&entry| entry as usize == id)
+                );
+                cursor += span;
+            }
+        }
+
+        for (segment_id, segment) in self.segments.iter().enumerate() {
+            for slot in segment.iter() {
+                assert_eq!(slot.hash, self.hasher.hash_one(slot.key.as_slice()));
+                let (_, routed) = self.locate(slot.hash);
+                assert_eq!(routed, segment_id);
+            }
+        }
+    }
 }
