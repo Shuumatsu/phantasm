@@ -327,3 +327,152 @@ impl<V, const MAX_SEGMENT_BUCKETS: usize> ExtendibleMap<V, MAX_SEGMENT_BUCKETS> 
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use proptest::prelude::*;
+
+    use super::{Entry, ExtendibleMap};
+
+    fn insert_or_update<V, const CAP: usize>(
+        map: &mut ExtendibleMap<V, CAP>,
+        key: &[u8],
+        value: V,
+    ) {
+        match map.entry(key) {
+            Entry::Occupied(mut occupied) => *occupied.get_mut() = value,
+            Entry::Vacant(vacant) => {
+                vacant.insert(value);
+            }
+        }
+    }
+
+    #[test]
+    fn stays_at_depth_zero_until_segment_cap_then_splits_across_depths() {
+        let mut map: ExtendibleMap<u64, 16> = ExtendibleMap::new();
+        for index in 0..14u64 {
+            let key = format!("key:{index:04}");
+            insert_or_update(&mut map, key.as_bytes(), index);
+            assert_eq!(map.global_depth, 0);
+            map.check_invariants();
+        }
+
+        for index in 14..500u64 {
+            let key = format!("long-prefix-for-heap-keys:{index:06}");
+            insert_or_update(&mut map, key.as_bytes(), index);
+        }
+        assert!(map.global_depth >= 5);
+        assert!(map.segments.iter().all(|seg| seg.num_buckets() <= 16));
+        map.check_invariants();
+
+        for index in 0..14u64 {
+            let key = format!("key:{index:04}");
+            assert_eq!(map.get(key.as_bytes()), Some(&index));
+        }
+        for index in 14..500u64 {
+            let key = format!("long-prefix-for-heap-keys:{index:06}");
+            assert_eq!(map.get(key.as_bytes()), Some(&index));
+        }
+    }
+
+    #[test]
+    fn tombstone_churn_rebuilds_in_place_without_growing_global_depth() {
+        let mut map: ExtendibleMap<u64, 16> = ExtendibleMap::new();
+        for round in 0..200u64 {
+            let base = round * 8;
+            for offset in 0..8 {
+                let key = format!("churn:{offset}:{base}");
+                insert_or_update(&mut map, key.as_bytes(), base + offset);
+            }
+            for offset in 0..8 {
+                let key = format!("churn:{offset}:{base}");
+                assert_eq!(map.remove(key.as_bytes()), Some(base + offset));
+            }
+            assert_eq!(map.global_depth, 0);
+            assert_eq!(map.len(), 0);
+            map.check_invariants();
+        }
+    }
+
+    #[test]
+    fn production_segment_cap_transitions_cleanly_across_first_splits() {
+        let mut map: ExtendibleMap<usize> = ExtendibleMap::new();
+        for index in 0..35_000usize {
+            let key = format!("prod-key:{index:06}");
+            insert_or_update(&mut map, key.as_bytes(), index);
+        }
+        assert!(map.global_depth >= 2);
+        assert_eq!(map.len(), 35_000);
+        map.check_invariants();
+        for index in [0usize, 14_335, 14_336, 14_337, 28_672, 34_999] {
+            let key = format!("prod-key:{index:06}");
+            assert_eq!(map.get(key.as_bytes()), Some(&index));
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    enum Op {
+        Set { key: u8, value: u64 },
+        Get { key: u8 },
+        Remove { key: u8 },
+        VacantNoop { key: u8 },
+    }
+
+    fn op_strategy() -> impl Strategy<Value = Op> {
+        prop_oneof![
+            4 => (0u8..120, any::<u64>()).prop_map(|(key, value)| Op::Set { key, value }),
+            3 => (0u8..120).prop_map(|key| Op::Get { key }),
+            3 => (0u8..120).prop_map(|key| Op::Remove { key }),
+            1 => (0u8..120).prop_map(|key| Op::VacantNoop { key }),
+        ]
+    }
+
+    fn encoded_key(id: u8) -> Vec<u8> {
+        if id.is_multiple_of(2) {
+            format!("s:{id:03}").into_bytes()
+        } else {
+            format!("heap-allocated-key-exceeding-inline-cap:{id:03}").into_bytes()
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn matches_reference_hashmap_under_arbitrary_mutations(
+            ops in prop::collection::vec(op_strategy(), 1..400),
+        ) {
+            let mut map: ExtendibleMap<u64, 16> = ExtendibleMap::new();
+            let mut model: HashMap<Vec<u8>, u64> = HashMap::new();
+
+            for op in ops {
+                match op {
+                    Op::Set { key, value } => {
+                        let k = encoded_key(key);
+                        insert_or_update(&mut map, &k, value);
+                        model.insert(k, value);
+                    }
+                    Op::Get { key } => {
+                        let k = encoded_key(key);
+                        prop_assert_eq!(map.get(&k).copied(), model.get(&k).copied());
+                    }
+                    Op::Remove { key } => {
+                        let k = encoded_key(key);
+                        prop_assert_eq!(map.remove(&k), model.remove(&k));
+                    }
+                    Op::VacantNoop { key } => {
+                        let k = encoded_key(key);
+                        let expected = model.get(&k).copied();
+                        let found = match map.entry(&k) {
+                            Entry::Occupied(occupied) => Some(*occupied.get()),
+                            Entry::Vacant(_) => None,
+                        };
+                        prop_assert_eq!(found, expected);
+                    }
+                }
+                prop_assert_eq!(map.len(), model.len());
+            }
+            map.check_invariants();
+        }
+    }
+}
