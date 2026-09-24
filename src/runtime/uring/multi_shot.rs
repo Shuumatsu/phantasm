@@ -13,7 +13,7 @@ use std::os::fd::{FromRawFd, OwnedFd};
 use std::rc::Rc;
 use std::task::{Poll, Waker};
 
-use super::operation::Completion;
+use super::completion::Completion;
 use super::provided_buffers::ProvidedBuffer;
 use super::reactor::OperationId;
 
@@ -95,7 +95,7 @@ impl MultiShotSlot {
         let file_descriptor = match self.result_kind {
             ResultKind::FileDescriptor if completion.result >= 0 => {
                 // SAFETY: 提交方声明了非负结果是内核刚装入的 fd（见
-                // `submit_multishot`），此前没有任何值拥有它。
+                // `submit_multi_shot`），此前没有任何值拥有它。
                 Some(unsafe { OwnedFd::from_raw_fd(completion.result) })
             }
             _ => None,

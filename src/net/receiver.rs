@@ -74,5 +74,5 @@ fn arm(stream: &TcpStream, pending_buffer_limit: usize) -> MultiShot {
         opcode::RecvMulti::new(stream.file_descriptor(), uring::PROVIDED_BUFFER_GROUP).build();
     // SAFETY: 选 buffer 的接收不引用调用方内存，数据只落进 reactor 持有的池；
     // 非负结果是字节数。
-    unsafe { uring::submit_multishot(entry, ResultKind::ByteCount, pending_buffer_limit) }
+    unsafe { uring::submit_multi_shot(entry, ResultKind::ByteCount, pending_buffer_limit) }
 }

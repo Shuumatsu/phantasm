@@ -1,6 +1,6 @@
 //! 基于 io_uring 的套接字。
 //!
-//! 这一层把 `uring::submit_single_shot` / `uring::submit_multishot` 的 unsafe 契约
+//! 这一层把 `uring::submit_single_shot` / `uring::submit_multi_shot` 的 unsafe 契约
 //! （"SQE 里的指针必须指向随操作一起移动的资源"，多发操作则不得引用任何用户内存）
 //! 收敛成若干安全接口。unsafe 只出现在这里，且每一处都紧邻它所描述的那个指针。
 //!

@@ -68,5 +68,5 @@ fn arm(listener: &TcpListener, pending_connection_limit: usize) -> MultiShot {
     let entry = opcode::AcceptMulti::new(listener.file_descriptor()).build();
     // SAFETY: 多发 accept 不带地址输出参数，不引用调用方内存；非负结果是内核
     // 刚装入的 fd。
-    unsafe { uring::submit_multishot(entry, ResultKind::FileDescriptor, pending_connection_limit) }
+    unsafe { uring::submit_multi_shot(entry, ResultKind::FileDescriptor, pending_connection_limit) }
 }

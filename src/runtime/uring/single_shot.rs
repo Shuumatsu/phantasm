@@ -1,4 +1,4 @@
-//! 完成式 IO 的所有权模型。
+//! 单发操作：一次提交，恰好产出一个完成事件；提交期间调用方的缓冲由内核持有。
 //!
 //! readiness 式 runtime 里 future 一 drop 就等于取消；完成式不行——SQE 已经交给
 //! 内核，内核此刻可能正在读写我们的缓冲，提前释放就是 use-after-free。
@@ -9,31 +9,11 @@
 use std::any::Any;
 use std::cell::RefCell;
 use std::future::Future;
-use std::io;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
-/// 一个完成事件里我们关心的部分。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Completion {
-    /// 系统调用返回值，负数是 `-errno`。
-    pub result: i32,
-    /// `IORING_CQE_F_*` 标志位。多发操作用 `F_MORE` 表示后续还有事件，
-    /// provided buffer 用高 16 位带回 buffer id。
-    pub flags: u32,
-}
-
-impl Completion {
-    /// 按系统调用约定解读结果。
-    pub fn to_result(self) -> io::Result<u32> {
-        if self.result < 0 {
-            Err(io::Error::from_raw_os_error(-self.result))
-        } else {
-            Ok(self.result as u32)
-        }
-    }
-}
+use super::completion::Completion;
 
 /// 提交期间由内核持有的资源。
 ///
@@ -60,7 +40,7 @@ unsafe impl<A: StableResources, B: StableResources> StableResources for (A, B) {
 /// 状态放在共享槽位而不是只放在 reactor 的登记表里，是为了让 future 的 `poll`
 /// 与 `drop` 都不需要访问 reactor。取消安全因此收敛成对这一个 `RefCell` 的读写，
 /// 而不是散落在两个数据结构之间的协议。
-pub(crate) struct OperationSlot {
+pub(crate) struct SingleShotSlot {
     state: RefCell<SlotState>,
 }
 
@@ -75,7 +55,7 @@ enum SlotState {
     Abandoned(Box<dyn Any>),
 }
 
-impl OperationSlot {
+impl SingleShotSlot {
     pub(crate) fn submitted() -> Rc<Self> {
         Rc::new(Self {
             state: RefCell::new(SlotState::Submitted),
@@ -136,13 +116,13 @@ impl OperationSlot {
 /// 完成时把资源交还给调用方，这样调用方可以复用缓冲。drop 不取消操作——见模块
 /// 文档。
 pub struct SingleShot<R: StableResources> {
-    slot: Rc<OperationSlot>,
+    slot: Rc<SingleShotSlot>,
     /// 内核正在读写的资源。`None` 表示已经交还给调用方。
     resources: Option<R>,
 }
 
 impl<R: StableResources> SingleShot<R> {
-    pub(crate) fn new(slot: Rc<OperationSlot>, resources: R) -> Self {
+    pub(crate) fn new(slot: Rc<SingleShotSlot>, resources: R) -> Self {
         Self {
             slot,
             resources: Some(resources),

@@ -10,9 +10,10 @@ use io_uring::types::{SubmitArgs, Timespec};
 use io_uring::{IoUring, cqueue, opcode, squeue};
 use slab::Slab;
 
-use super::multishot::{MultiShot, MultiShotSlot, ResultKind};
-use super::operation::{Completion, OperationSlot, SingleShot, StableResources};
+use super::completion::Completion;
+use super::multi_shot::{MultiShot, MultiShotSlot, ResultKind};
 use super::provided_buffers::{PROVIDED_BUFFER_GROUP, ProvidedBufferPool};
+use super::single_shot::{SingleShot, SingleShotSlot, StableResources};
 use crate::config::IoUringConfig;
 
 /// 不需要路由完成事件的 SQE（取消请求）用这个 `user_data`。它解码出的键是
@@ -82,7 +83,7 @@ pub(crate) unsafe fn submit_single_shot<R: StableResources>(
     resources: R,
 ) -> SingleShot<R> {
     with_reactor(|reactor| {
-        let slot = OperationSlot::submitted();
+        let slot = SingleShotSlot::submitted();
         let id = reactor.register(RegisteredOperation::SingleShot(Rc::clone(&slot)));
         // SAFETY: 由本函数的调用方保证。
         unsafe { reactor.enqueue(entry.user_data(id.0)) };
@@ -103,7 +104,7 @@ pub(crate) unsafe fn submit_single_shot<R: StableResources>(
 /// `result_kind` 必须如实描述 `entry` 的非负结果：声明为
 /// [`ResultKind::FileDescriptor`] 时，每个非负结果都会被当作无主的新 fd 接管并
 /// 最终关闭。
-pub(crate) unsafe fn submit_multishot(
+pub(crate) unsafe fn submit_multi_shot(
     entry: squeue::Entry,
     result_kind: ResultKind,
     pending_limit: usize,
@@ -187,7 +188,7 @@ struct Reactor {
 }
 
 enum RegisteredOperation {
-    SingleShot(Rc<OperationSlot>),
+    SingleShot(Rc<SingleShotSlot>),
     /// 直到最后一个事件才注销，此前它的身份始终有效，取消请求才能指认它。
     MultiShot(Rc<MultiShotSlot>),
 }
@@ -363,7 +364,7 @@ mod tests {
     use socket2::{Domain, Socket, Type};
 
     use super::{
-        OperationId, PROVIDED_BUFFER_GROUP, ResultKind, cancel, in_flight_count, submit_multishot,
+        OperationId, PROVIDED_BUFFER_GROUP, ResultKind, cancel, in_flight_count, submit_multi_shot,
         submit_single_shot, with_reactor,
     };
     use crate::config::IoUringConfig;
@@ -527,7 +528,7 @@ mod tests {
                     opcode::RecvMulti::new(file_descriptor(&first), PROVIDED_BUFFER_GROUP).build();
                 // SAFETY: 选 buffer 的接收不引用调用方内存。
                 let mut ended =
-                    unsafe { submit_multishot(entry, ResultKind::ByteCount, usize::MAX) };
+                    unsafe { submit_multi_shot(entry, ResultKind::ByteCount, usize::MAX) };
                 drop(first_peer);
                 let end_of_stream = ended.next_event().await.expect("EOF 事件");
                 assert_eq!(end_of_stream.completion.result, 0);
