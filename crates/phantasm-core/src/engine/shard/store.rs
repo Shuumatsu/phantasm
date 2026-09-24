@@ -115,3 +115,92 @@ impl KeyValueStore {
         self.created_lists = created;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::KeyValueStore;
+    use crate::engine::shard::compact_bytes::CompactKey;
+    use crate::engine::vocabulary::operation::WrongType;
+
+    #[test]
+    fn pop_front_drains_in_fifo_order_then_removes_key() {
+        let mut store = KeyValueStore::new();
+        store.push_back(b"list", &[b"a", b"b"]).unwrap();
+
+        assert_eq!(
+            store.pop_front(b"list").unwrap().as_deref(),
+            Some(&b"a"[..])
+        );
+        assert_eq!(store.key_count(), 1);
+
+        assert_eq!(
+            store.pop_front(b"list").unwrap().as_deref(),
+            Some(&b"b"[..])
+        );
+        assert_eq!(store.key_count(), 0);
+
+        assert_eq!(store.pop_front(b"list"), Ok(None));
+    }
+
+    #[test]
+    fn only_a_push_that_creates_the_list_records_it() {
+        let mut store = KeyValueStore::new();
+        assert_eq!(store.push_back(b"list", &[b"a"]), Ok(1));
+        assert_eq!(
+            store.take_created_lists(),
+            [CompactKey::from_slice(b"list")]
+        );
+        assert_eq!(store.push_back(b"list", &[b"b", b"c"]), Ok(3));
+        assert!(!store.has_created_lists());
+
+        store.set(b"string", b"v");
+        assert!(!store.has_created_lists());
+        assert_eq!(store.push_back(b"string", &[b"a"]), Err(WrongType));
+        assert!(!store.has_created_lists());
+
+        for _ in 0..3 {
+            store.pop_front(b"list").unwrap();
+        }
+        assert_eq!(store.push_back(b"list", &[b"d"]), Ok(1));
+        assert_eq!(
+            store.take_created_lists(),
+            [CompactKey::from_slice(b"list")]
+        );
+    }
+
+    #[test]
+    fn an_empty_push_creates_no_list() {
+        let mut store = KeyValueStore::new();
+        assert_eq!(store.push_back(b"list", &[] as &[&[u8]]), Ok(0));
+        assert_eq!(store.key_count(), 0);
+        assert!(!store.has_created_lists());
+
+        store.push_back(b"list", &[b"a"]).unwrap();
+        store.take_created_lists();
+        assert_eq!(store.push_back(b"list", &[] as &[&[u8]]), Ok(1));
+        assert!(!store.has_created_lists());
+
+        store.set(b"string", b"v");
+        assert_eq!(store.push_back(b"string", &[] as &[&[u8]]), Err(WrongType));
+    }
+
+    #[test]
+    fn set_overwrites_between_inline_heap_and_list_values() {
+        let mut store = KeyValueStore::new();
+        let large_key = vec![b'k'; 64];
+        let large_value_a = vec![b'x'; 128];
+        let large_value_b = vec![b'y'; 128];
+
+        store.push_back(&large_key, &[b"elem"]).unwrap();
+        store.set(&large_key, &large_value_a);
+        assert_eq!(store.get(&large_key), Ok(Some(large_value_a.as_slice())));
+
+        store.set(&large_key, &large_value_b);
+        assert_eq!(store.get(&large_key), Ok(Some(large_value_b.as_slice())));
+
+        store.set(&large_key, b"inline");
+        assert_eq!(store.get(&large_key), Ok(Some(&b"inline"[..])));
+        assert!(store.delete(&large_key));
+        assert_eq!(store.get(&large_key), Ok(None));
+    }
+}
