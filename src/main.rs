@@ -51,22 +51,8 @@ fn main() -> Result<()> {
         .init();
 
     let config = CommandLine::parse().into_server_config();
-    run(config)
-}
-
-#[cfg(target_os = "linux")]
-fn run(config: ServerConfig) -> Result<()> {
     let server = phantasm::server::Server::bind(config)?;
     tracing::info!(address = %server.local_address(), "phantasm 启动");
     server.run()?;
     Ok(())
-}
-
-#[cfg(not(target_os = "linux"))]
-fn run(config: ServerConfig) -> Result<()> {
-    tracing::info!(?config, "配置解析通过");
-    anyhow::bail!(
-        "phantasm 的 serving 层依赖 io_uring，只能在 Linux 上运行。\n\
-         在 macOS 上开发请用 `just linux-test` / `just run` 进 OrbStack。"
-    )
 }

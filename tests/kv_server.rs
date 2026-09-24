@@ -4,8 +4,6 @@
 //! dev-dependencies。协议级断言用裸字节更精确，互操作性另有一项用真实
 //! `redis-cli` 验证（见文件末尾）。
 
-#![cfg(target_os = "linux")]
-
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::process::Command;

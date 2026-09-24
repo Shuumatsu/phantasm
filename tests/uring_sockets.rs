@@ -3,8 +3,6 @@
 //! 客户端一侧用 `std::net` 的阻塞套接字跑在单独的 OS 线程上——被测的是服务端
 //! 路径，客户端越简单越好。
 
-#![cfg(target_os = "linux")]
-
 use std::future::{Future, poll_fn};
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr};

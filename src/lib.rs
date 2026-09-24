@@ -1,11 +1,5 @@
 //! phantasm —— 单线程 io_uring 异步 KV 服务器。
 //!
-//! # 平台切分
-//!
-//! `protocol` / `command` / `store` 不依赖任何 IO 类型，在 macOS 上即可完整
-//! 测试与 fuzz；`runtime` / `net` / `server` 需要 io_uring，仅在 Linux 上编译。
-//! 这条边界是刻意划死的，因此宿主机上的 `just test` 覆盖绝大部分正确性逻辑。
-//!
 //! # 不变量
 //!
 //! 破坏其中任何一条都表现为难查的协议错乱或内存问题。
@@ -27,7 +21,6 @@
 
 pub mod command;
 pub mod config;
-#[cfg(target_os = "linux")]
 pub mod net;
 pub mod protocol;
 pub mod runtime;
