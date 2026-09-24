@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 use phantasm::config::IoUringConfig;
-use phantasm::net::{Receiver, TcpListener};
+use phantasm::net::{Receiver, TcpListener, TcpStream};
 use phantasm::runtime::EventLoop;
 use phantasm::runtime::executor::{spawn, yield_now};
 use phantasm::runtime::timers::sleep_until;
@@ -80,6 +80,33 @@ async fn spin_until(condition: impl Fn() -> bool) {
     panic!("等待的条件始终没有成立");
 }
 
+/// 接受一条连接，撤掉接受端并等它的多发 accept 退场，此后的在飞操作只属于这条
+/// 连接。
+async fn accept_one(listener: &TcpListener) -> TcpStream {
+    let stream = listener.acceptor(UNBOUNDED).accept().await.unwrap();
+    spin_until(|| in_flight_count() == 0).await;
+    stream
+}
+
+/// 依次连上 `address`，第 `index` 条连接发出一个字节 `index`。连接在返回前都已
+/// 进入 backlog。
+fn connect_numbered(address: SocketAddr, count: u8) -> Vec<std::net::TcpStream> {
+    (0..count)
+        .map(|index| {
+            let mut connection = std::net::TcpStream::connect(address).unwrap();
+            connection.write_all(&[index]).unwrap();
+            connection
+        })
+        .collect()
+}
+
+/// 读出客户端在连接上发来的编号。
+async fn read_number(stream: &TcpStream) -> u8 {
+    let buffer = stream.receiver(UNBOUNDED).receive().await.unwrap().unwrap();
+    assert_eq!(buffer.len(), 1);
+    buffer[0]
+}
+
 async fn sleep_for(duration: Duration) {
     sleep_until(Instant::now() + duration).await;
 }
@@ -99,9 +126,9 @@ fn accepts_a_connection_then_receives_and_sends() {
 
     event_loop()
         .block_on(async move {
-            let stream = listener.accept().await.unwrap();
+            let stream = accept_one(&listener).await;
             stream.disable_nagle().unwrap();
-            assert!(stream.peer_address().ip().is_loopback());
+            assert!(stream.peer_address().unwrap().ip().is_loopback());
 
             let mut receiver = stream.receiver(UNBOUNDED);
             let buffer = receiver.receive().await.unwrap().expect("对端还没关闭");
@@ -133,7 +160,7 @@ fn one_submission_keeps_receiving() {
 
     event_loop()
         .block_on(async move {
-            let stream = listener.accept().await.unwrap();
+            let stream = accept_one(&listener).await;
             let mut receiver = stream.receiver(UNBOUNDED);
 
             assert_eq!(&receiver.receive().await.unwrap().unwrap()[..], b"first");
@@ -149,6 +176,121 @@ fn one_submission_keeps_receiving() {
 }
 
 #[test]
+fn one_submission_keeps_accepting_in_arrival_order() {
+    const CONNECTION_COUNT: u8 = 4;
+
+    let listener = TcpListener::bind(loopback(), 128).unwrap();
+    let clients = connect_numbered(listener.local_address(), CONNECTION_COUNT);
+
+    let numbers = event_loop()
+        .block_on(async move {
+            let mut acceptor = listener.acceptor(UNBOUNDED);
+            let mut streams = Vec::new();
+            for _ in 0..CONNECTION_COUNT {
+                streams.push(acceptor.accept().await.unwrap());
+            }
+            assert_eq!(in_flight_count(), 1, "多发 accept 交出连接之后仍然在飞");
+
+            let mut numbers = Vec::new();
+            for stream in &streams {
+                numbers.push(read_number(stream).await);
+            }
+            numbers
+        })
+        .unwrap();
+
+    drop(clients);
+    assert_eq!(numbers, (0..CONNECTION_COUNT).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_stalled_acceptor_stops_accepting_at_its_pending_limit() {
+    const PENDING_LIMIT: usize = 2;
+    const LATE_COUNT: u8 = 8;
+
+    let listener = TcpListener::bind(loopback(), 128).unwrap();
+    let address = listener.local_address();
+    let first = std::net::TcpStream::connect(address).unwrap();
+
+    // 调用方停止取连接之后，连接一条一条地到达。
+    let late_clients = thread::spawn(move || {
+        (0..LATE_COUNT)
+            .map(|index| {
+                thread::sleep(Duration::from_millis(10));
+                let mut connection = std::net::TcpStream::connect(address).unwrap();
+                connection.write_all(&[index]).unwrap();
+                connection
+            })
+            .collect::<Vec<_>>()
+    });
+
+    let numbers = event_loop()
+        .block_on(async move {
+            let mut acceptor = listener.acceptor(PENDING_LIMIT);
+            let _first = acceptor.accept().await.unwrap();
+
+            sleep_for(Duration::from_millis(200)).await;
+            assert_eq!(
+                in_flight_count(),
+                0,
+                "待取连接到上限后多发 accept 必须停下，其余连接留在 backlog"
+            );
+
+            let mut numbers = Vec::new();
+            for _ in 0..LATE_COUNT {
+                let stream = acceptor.accept().await.unwrap();
+                numbers.push(read_number(&stream).await);
+            }
+            numbers
+        })
+        .unwrap();
+
+    drop((first, late_clients.join().unwrap()));
+    assert_eq!(
+        numbers,
+        (0..LATE_COUNT).collect::<Vec<_>>(),
+        "取消与重新提交之后连接一条不少、顺序不变"
+    );
+}
+
+#[test]
+fn dropping_an_acceptor_closes_connections_it_has_not_handed_out() {
+    let listener = TcpListener::bind(loopback(), 128).unwrap();
+    let address = listener.local_address();
+    // 客户端不发数据：关闭时接收缓冲里有未读数据的话，内核发的是 RST 而不是 FIN。
+    let mut clients: Vec<_> = (0..2)
+        .map(|_| std::net::TcpStream::connect(address).unwrap())
+        .collect();
+
+    // 监听套接字留到最后：它一关，backlog 里的连接也会被重置，就分不清连接是
+    // 被我们关掉的还是根本没被接受。
+    let _listener = event_loop()
+        .block_on(async move {
+            let mut acceptor = listener.acceptor(UNBOUNDED);
+            let _handed_out = acceptor.accept().await.unwrap();
+            // 让第二条连接的完成事件落进待取队列。
+            sleep_for(Duration::from_millis(50)).await;
+
+            drop(acceptor);
+            spin_until(|| in_flight_count() == 0).await;
+            listener
+        })
+        .unwrap();
+
+    let unclaimed = &mut clients[1];
+    unclaimed
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    assert_eq!(
+        unclaimed
+            .read(&mut [0_u8; 1])
+            .expect("连接应当被关闭而不是超时"),
+        0,
+        "已接受但没交出的连接随接受端一起关闭，fd 不泄漏"
+    );
+}
+
+#[test]
 fn a_closed_peer_reads_as_end_of_stream() {
     let listener = TcpListener::bind(loopback(), 128).unwrap();
     let address = listener.local_address();
@@ -160,7 +302,7 @@ fn a_closed_peer_reads_as_end_of_stream() {
 
     event_loop()
         .block_on(async move {
-            let stream = listener.accept().await.unwrap();
+            let stream = accept_one(&listener).await;
             let received = stream.receiver(UNBOUNDED).receive().await;
             assert!(
                 received.unwrap().is_none(),
@@ -191,7 +333,7 @@ fn dropping_a_receiver_cancels_its_operation_and_releases_the_socket() {
 
     event_loop()
         .block_on(async move {
-            let stream = listener.accept().await.unwrap();
+            let stream = accept_one(&listener).await;
             let mut receiver = stream.receiver(UNBOUNDED);
             assert_eq!(&receiver.receive().await.unwrap().unwrap()[..], b"hello");
             assert_eq!(in_flight_count(), 1);
@@ -221,7 +363,7 @@ fn a_lagging_reader_stops_receiving_at_its_buffer_limit() {
 
     let received = event_loop_with_pool(BUFFER_COUNT, 256)
         .block_on(async move {
-            let stream = listener.accept().await.unwrap();
+            let stream = accept_one(&listener).await;
             let mut receiver = stream.receiver(PENDING_LIMIT);
             let mut collected = Vec::new();
             collected.extend_from_slice(&receiver.receive().await.unwrap().unwrap());
@@ -258,7 +400,7 @@ fn an_exhausted_pool_parks_the_receiver_until_buffers_return() {
 
     let received = event_loop_with_pool(BUFFER_COUNT, 64)
         .block_on(async move {
-            let stream = listener.accept().await.unwrap();
+            let stream = accept_one(&listener).await;
             let mut receiver = stream.receiver(UNBOUNDED);
 
             // 租走整个池。之后到达的数据让内核回 ENOBUFS，多发接收随之终止。
@@ -307,7 +449,7 @@ fn shutting_down_writes_gives_the_peer_an_eof() {
 
     event_loop()
         .block_on(async move {
-            let stream = listener.accept().await.unwrap();
+            let stream = accept_one(&listener).await;
             let (sent, _) = stream.send(Bytes::from_static(b"+OK\r\n")).await;
             sent.unwrap();
             stream.shutdown_writes().await.unwrap();
@@ -341,9 +483,10 @@ fn connections_are_served_concurrently_by_separate_tasks() {
 
     event_loop()
         .block_on(async move {
+            let mut acceptor = listener.acceptor(UNBOUNDED);
             let mut handlers = Vec::new();
             for _ in 0..CONNECTION_COUNT {
-                let stream = listener.accept().await.unwrap();
+                let stream = acceptor.accept().await.unwrap();
                 handlers.push(spawn(async move {
                     let buffer = stream.receiver(UNBOUNDED).receive().await.unwrap().unwrap();
                     let mut echo = BytesMut::from(&b"echo: "[..]);

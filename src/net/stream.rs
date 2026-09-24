@@ -2,7 +2,7 @@
 
 use std::io;
 use std::net::SocketAddr;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd};
 
 use bytes::Bytes;
 use io_uring::{opcode, types};
@@ -18,22 +18,22 @@ use crate::runtime::uring;
 /// 缓冲，数据落进共享的 provided buffer 池（见 [`Receiver`]）。
 pub struct TcpStream {
     socket: Socket,
-    peer_address: SocketAddr,
 }
 
 impl TcpStream {
-    /// 接管一个已经 accept 出来的 fd。
-    pub(crate) fn from_accepted(fd: RawFd, peer_address: SocketAddr) -> Self {
-        // SAFETY: fd 刚由 accept 产出，所有权在此转移给 socket。
-        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    /// 接管一个 accept 出来的 fd。
+    pub(super) fn from_accepted(fd: OwnedFd) -> Self {
         Self {
-            socket: Socket::from(owned),
-            peer_address,
+            socket: Socket::from(fd),
         }
     }
 
-    pub fn peer_address(&self) -> SocketAddr {
-        self.peer_address
+    /// 对端地址。多发 accept 不带回地址，所以每次调用都向内核查询。
+    pub fn peer_address(&self) -> io::Result<SocketAddr> {
+        self.socket
+            .peer_addr()?
+            .as_socket()
+            .ok_or_else(|| io::Error::other("对端地址不是 IP 套接字地址"))
     }
 
     /// 关掉 Nagle。响应的批量合并由 outbox 在用户态完成，内核再攒一层只会加延迟。

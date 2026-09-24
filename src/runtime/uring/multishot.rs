@@ -1,14 +1,15 @@
 //! 多发操作：一次提交，持续产出完成事件，直到内核发出不带 `F_MORE` 的最后一个。
 //!
-//! 与单发操作不同，消费者可能跟不上：数据到达得比读取任务处理得快时，未取的事件
-//! 连同它们占着的 provided buffer 会无限堆积，一条连接就能吃光整个池。所以每个
-//! 多发操作都有待取上限，到达上限时 reactor 请求取消。操作停下后内核不再取
-//! buffer，数据留在 socket 缓冲里，TCP 窗口随之关闭，背压端到端传到对端；消费者
-//! 取尽事件后自行重新提交。
+//! 与单发操作不同，消费者可能跟不上：事件到达得比消费者处理得快时，未取的事件
+//! 连同它们占着的资源会无限堆积——一条连接的接收就能吃光整个 provided buffer
+//! 池，accept 则不断打开新的 fd。所以每个多发操作都有待取上限，到达上限时 reactor
+//! 请求取消。操作停下后，数据留在 socket 缓冲里（TCP 窗口随之关闭），连接留在
+//! backlog 里，背压都端到端传到对端；消费者取尽事件后自行重新提交。
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::future::{Future, poll_fn};
+use std::os::fd::{FromRawFd, OwnedFd};
 use std::rc::Rc;
 use std::task::{Poll, Waker};
 
@@ -16,16 +17,31 @@ use super::operation::Completion;
 use super::provided_buffers::ProvidedBuffer;
 use super::reactor::OperationId;
 
+/// 多发操作完成事件的非负结果是什么。
+///
+/// 内核交出 fd 时 CQE 里没有任何标志，只有提交方知道结果是不是 fd，所以由它在
+/// 提交时声明。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResultKind {
+    /// 字节数，不涉及所有权。
+    ByteCount,
+    /// 内核刚装入的 fd，所有权随完成事件交给用户态。
+    FileDescriptor,
+}
+
 /// 多发操作的一个完成事件。
 #[derive(Debug)]
 pub struct MultiShotEvent {
     pub completion: Completion,
     /// 事件带回的 provided buffer（`IORING_CQE_F_BUFFER`）。
     pub buffer: Option<ProvidedBuffer>,
+    /// 事件带回的 fd（[`ResultKind::FileDescriptor`] 操作的非负结果）。
+    pub file_descriptor: Option<OwnedFd>,
 }
 
 /// 一个在飞多发操作的共享槽位：消费者与 reactor 各持一个 `Rc`。
 pub(crate) struct MultiShotSlot {
+    result_kind: ResultKind,
     state: RefCell<SlotState>,
 }
 
@@ -39,7 +55,7 @@ struct SlotState {
     finished: bool,
     /// 取消请求已经发出，不再重复。
     cancel_requested: bool,
-    /// 消费者已经离开；此后到达的事件直接丢弃，buffer 随之归还。
+    /// 消费者已经离开；此后到达的事件直接丢弃，其中的资源随之释放。
     abandoned: bool,
 }
 
@@ -51,9 +67,10 @@ pub(crate) struct Delivered {
 }
 
 impl MultiShotSlot {
-    pub(crate) fn new(pending_limit: usize) -> Rc<Self> {
+    pub(crate) fn new(result_kind: ResultKind, pending_limit: usize) -> Rc<Self> {
         debug_assert!(pending_limit > 0, "待取上限为 0 会让每次投递都触发取消");
         Rc::new(Self {
+            result_kind,
             state: RefCell::new(SlotState {
                 events: VecDeque::new(),
                 pending_limit,
@@ -66,7 +83,29 @@ impl MultiShotSlot {
     }
 
     /// reactor 收到一个完成事件。`is_last` 表示它不带 `F_MORE`，操作就此结束。
-    pub(crate) fn deliver(&self, event: MultiShotEvent, is_last: bool) -> Delivered {
+    ///
+    /// fd 与 buffer 一样在收割的这一刻接管，此后无论事件交给谁、有没有人要，fd
+    /// 都随 drop 关闭。
+    pub(crate) fn deliver(
+        &self,
+        completion: Completion,
+        buffer: Option<ProvidedBuffer>,
+        is_last: bool,
+    ) -> Delivered {
+        let file_descriptor = match self.result_kind {
+            ResultKind::FileDescriptor if completion.result >= 0 => {
+                // SAFETY: 提交方声明了非负结果是内核刚装入的 fd（见
+                // `submit_multishot`），此前没有任何值拥有它。
+                Some(unsafe { OwnedFd::from_raw_fd(completion.result) })
+            }
+            _ => None,
+        };
+        let event = MultiShotEvent {
+            completion,
+            buffer,
+            file_descriptor,
+        };
+
         let mut state = self.state.borrow_mut();
         debug_assert!(!state.finished, "多发操作结束之后又收到了事件");
         state.finished = is_last;
@@ -147,30 +186,38 @@ impl Drop for MultiShot {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Read;
+    use std::os::fd::{AsRawFd, IntoRawFd};
+    use std::os::unix::net::UnixStream;
     use std::task::{Poll, Waker};
 
-    use super::{MultiShotEvent, MultiShotSlot};
+    use super::{Delivered, MultiShotEvent, MultiShotSlot, ResultKind};
     use crate::runtime::uring::Completion;
 
-    fn event(result: i32) -> MultiShotEvent {
-        MultiShotEvent {
-            completion: Completion { result, flags: 0 },
-            buffer: None,
-        }
+    fn deliver(slot: &MultiShotSlot, result: i32, is_last: bool) -> Delivered {
+        slot.deliver(Completion { result, flags: 0 }, None, is_last)
+    }
+
+    fn poll_event(slot: &MultiShotSlot) -> Poll<Option<MultiShotEvent>> {
+        slot.poll_next(Waker::noop())
     }
 
     fn poll(slot: &MultiShotSlot) -> Poll<Option<i32>> {
-        slot.poll_next(Waker::noop())
-            .map(|event| event.map(|event| event.completion.result))
+        poll_event(slot).map(|event| event.map(|event| event.completion.result))
+    }
+
+    /// 读到 EOF 说明对端 fd 已经关闭。
+    fn peer_is_closed(kept: &UnixStream) -> bool {
+        matches!((&*kept).read(&mut [0_u8; 1]), Ok(0))
     }
 
     #[test]
     fn events_are_taken_in_arrival_order_then_the_end_is_reported() {
-        let slot = MultiShotSlot::new(8);
+        let slot = MultiShotSlot::new(ResultKind::ByteCount, 8);
         assert_eq!(poll(&slot), Poll::Pending);
 
-        slot.deliver(event(1), false);
-        slot.deliver(event(2), true);
+        deliver(&slot, 1, false);
+        deliver(&slot, 2, true);
         assert_eq!(poll(&slot), Poll::Ready(Some(1)));
         assert_eq!(poll(&slot), Poll::Ready(Some(2)));
         assert_eq!(poll(&slot), Poll::Ready(None), "结束且取尽之后报告终止");
@@ -178,11 +225,11 @@ mod tests {
 
     #[test]
     fn a_lagging_consumer_triggers_exactly_one_cancellation() {
-        let slot = MultiShotSlot::new(2);
-        assert!(!slot.deliver(event(1), false).cancel);
-        assert!(slot.deliver(event(2), false).cancel, "待取数到达上限");
+        let slot = MultiShotSlot::new(ResultKind::ByteCount, 2);
+        assert!(!deliver(&slot, 1, false).cancel);
+        assert!(deliver(&slot, 2, false).cancel, "待取数到达上限");
         assert!(
-            !slot.deliver(event(3), false).cancel,
+            !deliver(&slot, 3, false).cancel,
             "取消落地之前的事件不能重复请求"
         );
     }
@@ -190,35 +237,68 @@ mod tests {
     #[test]
     fn the_last_event_never_requests_cancellation() {
         // 操作已经结束，取消只会白白占一个 SQE。
-        let slot = MultiShotSlot::new(1);
-        assert!(!slot.deliver(event(0), true).cancel);
+        let slot = MultiShotSlot::new(ResultKind::ByteCount, 1);
+        assert!(!deliver(&slot, 0, true).cancel);
     }
 
     #[test]
     fn a_departing_consumer_cancels_only_a_running_operation() {
-        let running = MultiShotSlot::new(8);
-        running.deliver(event(1), false);
+        let running = MultiShotSlot::new(ResultKind::ByteCount, 8);
+        deliver(&running, 1, false);
         assert!(running.abandon());
         assert!(
             running.state.borrow().events.is_empty(),
             "未取的事件随消费者离开而释放"
         );
 
-        let finished = MultiShotSlot::new(8);
-        finished.deliver(event(0), true);
+        let finished = MultiShotSlot::new(ResultKind::ByteCount, 8);
+        deliver(&finished, 0, true);
         assert!(!finished.abandon());
 
-        let cancelling = MultiShotSlot::new(1);
-        cancelling.deliver(event(1), false);
+        let cancelling = MultiShotSlot::new(ResultKind::ByteCount, 1);
+        deliver(&cancelling, 1, false);
         assert!(!cancelling.abandon(), "已经请求过取消");
     }
 
     #[test]
     fn events_after_departure_are_discarded() {
-        let slot = MultiShotSlot::new(8);
+        let slot = MultiShotSlot::new(ResultKind::ByteCount, 8);
         slot.abandon();
-        let delivered = slot.deliver(event(1), false);
+        let delivered = deliver(&slot, 1, false);
         assert!(delivered.waker.is_none());
         assert!(slot.state.borrow().events.is_empty());
+    }
+
+    #[test]
+    fn only_non_negative_results_of_descriptor_operations_are_claimed() {
+        let (kept, _peer) = UnixStream::pair().unwrap();
+        // 字节数恰好等于某个打开的 fd 号时，接管它就会关掉别人的 fd。
+        let counting = MultiShotSlot::new(ResultKind::ByteCount, 8);
+        deliver(&counting, kept.as_raw_fd(), false);
+        let Poll::Ready(Some(event)) = poll_event(&counting) else {
+            panic!("事件已投递");
+        };
+        assert!(event.file_descriptor.is_none());
+
+        let accepting = MultiShotSlot::new(ResultKind::FileDescriptor, 8);
+        deliver(&accepting, -libc::EMFILE, true);
+        let Poll::Ready(Some(event)) = poll_event(&accepting) else {
+            panic!("事件已投递");
+        };
+        assert!(event.file_descriptor.is_none(), "错误结果不是 fd");
+    }
+
+    #[test]
+    fn claimed_descriptors_nobody_takes_are_closed() {
+        let slot = MultiShotSlot::new(ResultKind::FileDescriptor, 8);
+
+        let (queued, queued_peer) = UnixStream::pair().unwrap();
+        deliver(&slot, queued_peer.into_raw_fd(), false);
+        slot.abandon();
+        assert!(peer_is_closed(&queued), "消费者离开时未取的 fd 随之关闭");
+
+        let (late, late_peer) = UnixStream::pair().unwrap();
+        deliver(&slot, late_peer.into_raw_fd(), true);
+        assert!(peer_is_closed(&late), "消费者离开之后到达的 fd 立即关闭");
     }
 }

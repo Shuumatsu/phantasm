@@ -7,7 +7,7 @@ mod operation;
 mod provided_buffers;
 mod reactor;
 
-pub use multishot::{MultiShot, MultiShotEvent};
+pub use multishot::{MultiShot, MultiShotEvent, ResultKind};
 pub use operation::{Completion, SingleShot, StableResources};
 pub use provided_buffers::{PROVIDED_BUFFER_GROUP, ProvidedBuffer};
 pub(crate) use reactor::{

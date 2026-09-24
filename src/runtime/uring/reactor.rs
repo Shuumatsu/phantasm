@@ -10,7 +10,7 @@ use io_uring::types::{SubmitArgs, Timespec};
 use io_uring::{IoUring, cqueue, opcode, squeue};
 use slab::Slab;
 
-use super::multishot::{MultiShot, MultiShotEvent, MultiShotSlot};
+use super::multishot::{MultiShot, MultiShotSlot, ResultKind};
 use super::operation::{Completion, OperationSlot, SingleShot, StableResources};
 use super::provided_buffers::{PROVIDED_BUFFER_GROUP, ProvidedBufferPool};
 use crate::config::IoUringConfig;
@@ -99,9 +99,17 @@ pub(crate) unsafe fn submit_single_shot<R: StableResources>(
 ///
 /// `entry` 不得引用任何用户内存：多发操作没有随行资源，数据只能落进
 /// provided buffer 池。
-pub(crate) unsafe fn submit_multishot(entry: squeue::Entry, pending_limit: usize) -> MultiShot {
+///
+/// `result_kind` 必须如实描述 `entry` 的非负结果：声明为
+/// [`ResultKind::FileDescriptor`] 时，每个非负结果都会被当作无主的新 fd 接管并
+/// 最终关闭。
+pub(crate) unsafe fn submit_multishot(
+    entry: squeue::Entry,
+    result_kind: ResultKind,
+    pending_limit: usize,
+) -> MultiShot {
     with_reactor(|reactor| {
-        let slot = MultiShotSlot::new(pending_limit);
+        let slot = MultiShotSlot::new(result_kind, pending_limit);
         let id = reactor.register(RegisteredOperation::MultiShot(Rc::clone(&slot)));
         // SAFETY: 由本函数的调用方保证。
         unsafe { reactor.enqueue(entry.user_data(id.0)) };
@@ -327,7 +335,7 @@ impl Reactor {
                 }
                 RegisteredOperation::MultiShot(slot) => {
                     let is_last = !cqueue::more(completion.flags);
-                    let delivered = slot.deliver(MultiShotEvent { completion, buffer }, is_last);
+                    let delivered = slot.deliver(completion, buffer, is_last);
                     if delivered.cancel {
                         deferred.push_back(cancellation(id));
                     }
@@ -355,7 +363,7 @@ mod tests {
     use socket2::{Domain, Socket, Type};
 
     use super::{
-        OperationId, PROVIDED_BUFFER_GROUP, cancel, in_flight_count, submit_multishot,
+        OperationId, PROVIDED_BUFFER_GROUP, ResultKind, cancel, in_flight_count, submit_multishot,
         submit_single_shot, with_reactor,
     };
     use crate::config::IoUringConfig;
@@ -518,7 +526,8 @@ mod tests {
                 let entry =
                     opcode::RecvMulti::new(file_descriptor(&first), PROVIDED_BUFFER_GROUP).build();
                 // SAFETY: 选 buffer 的接收不引用调用方内存。
-                let mut ended = unsafe { submit_multishot(entry, usize::MAX) };
+                let mut ended =
+                    unsafe { submit_multishot(entry, ResultKind::ByteCount, usize::MAX) };
                 drop(first_peer);
                 let end_of_stream = ended.next_event().await.expect("EOF 事件");
                 assert_eq!(end_of_stream.completion.result, 0);

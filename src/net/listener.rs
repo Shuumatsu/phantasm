@@ -4,11 +4,10 @@ use std::io;
 use std::net::SocketAddr;
 use std::os::fd::AsRawFd;
 
-use io_uring::{opcode, types};
-use socket2::{Domain, Protocol, SockAddr, SockAddrStorage, Socket, Type};
+use io_uring::types;
+use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
-use super::TcpStream;
-use crate::runtime::uring;
+use super::Acceptor;
 
 /// 监听套接字。
 pub struct TcpListener {
@@ -39,52 +38,14 @@ impl TcpListener {
         self.local_address
     }
 
-    /// 接受一条连接。
-    pub async fn accept(&self) -> io::Result<TcpStream> {
-        let mut output = Box::new(PeerAddress::empty());
-        // SAFETY: `sockaddr` 是本平台的 `sockaddr_*` 变体之一，且不大于 storage。
-        let storage_pointer: *mut libc::sockaddr = unsafe { output.storage.view_as() };
-        let length_pointer: *mut libc::socklen_t = &raw mut output.length;
-
-        let entry = opcode::Accept::new(
-            types::Fd(self.socket.as_raw_fd()),
-            storage_pointer,
-            length_pointer,
-        )
-        .build();
-
-        // SAFETY: 两个指针都指向 `output` 的堆分配，而 `Box` 随操作一起移动时
-        // 不会移动被指向的内容。
-        let (completion, output) = unsafe { uring::submit_single_shot(entry, output) }.await;
-        let accepted = completion.to_result()? as i32;
-
-        match (*output).into_socket_address() {
-            Some(peer_address) => Ok(TcpStream::from_accepted(accepted, peer_address)),
-            None => {
-                // 地址解析不出来也要接管 fd 再释放，否则连接泄漏。
-                drop(TcpStream::from_accepted(accepted, self.local_address));
-                Err(io::Error::other("accept 返回了无法解析的对端地址"))
-            }
-        }
-    }
-}
-
-/// `accept` 的输出参数。内核往这里写，所以必须在堆上且地址稳定。
-struct PeerAddress {
-    storage: SockAddrStorage,
-    /// 入参是 storage 的容量，出参是内核实际写入的长度。
-    length: libc::socklen_t,
-}
-
-impl PeerAddress {
-    fn empty() -> Self {
-        let storage = SockAddrStorage::zeroed();
-        let length = storage.size_of();
-        Self { storage, length }
+    /// 开始接受连接。
+    ///
+    /// `pending_connection_limit` 是已接受、还没取走的连接数上限，见 [`Acceptor`]。
+    pub fn acceptor(&self, pending_connection_limit: usize) -> Acceptor<'_> {
+        Acceptor::new(self, pending_connection_limit)
     }
 
-    fn into_socket_address(self) -> Option<SocketAddr> {
-        // SAFETY: 内核刚往 storage 里写了 `length` 字节的合法 sockaddr。
-        unsafe { SockAddr::new(self.storage, self.length) }.as_socket()
+    pub(super) fn file_descriptor(&self) -> types::Fd {
+        types::Fd(self.socket.as_raw_fd())
     }
 }

@@ -18,6 +18,13 @@ use crate::runtime::budget::Budget;
 /// [`max_connections`](ServerConfig::max_connections) 无关。
 const LISTEN_BACKLOG: i32 = 1024;
 
+/// 已接受、还没交给连接任务的连接数上限。
+///
+/// 连接名额用满时 accept 循环停止取连接，待取连接攒到这个数，多发 accept 就被
+/// 取消，此后的连接留在内核 backlog 里。这些连接已经占着 fd，所以同时打开的连接
+/// fd 可能超过 `max_connections`，超出量见 [`Acceptor`](crate::net::Acceptor)。
+const PENDING_CONNECTION_LIMIT: usize = 64;
+
 /// 服务入口。
 pub struct Server {
     config: ServerConfig,
@@ -60,12 +67,14 @@ async fn accept_loop(listener: TcpListener, config: ServerConfig) -> io::Result<
     let mut next_client_id: u64 = 1;
 
     tracing::info!(address = %listener.local_address(), "开始监听");
+    let mut acceptor = listener.acceptor(PENDING_CONNECTION_LIMIT);
 
     loop {
-        // 连接数到顶就不再 accept，内核的 backlog 替我们排队。
+        // 连接数到顶就不再取连接。待取连接攒满后多发 accept 停下，内核的 backlog
+        // 替我们排队。
         connection_slots.wait_for_headroom().await;
 
-        let stream = match listener.accept().await {
+        let stream = match acceptor.accept().await {
             Ok(stream) => stream,
             Err(error) if is_transient(&error) => {
                 // 资源暂时不足，或连接在 accept 完成前就断了。都不该终止服务。
@@ -82,7 +91,7 @@ async fn accept_loop(listener: TcpListener, config: ServerConfig) -> io::Result<
         if let Err(error) = stream.disable_nagle() {
             tracing::warn!(client_id, %error, "无法关闭 Nagle");
         }
-        tracing::debug!(client_id, peer = %stream.peer_address(), "接受连接");
+        tracing::debug!(client_id, peer = ?stream.peer_address(), "接受连接");
 
         connection::serve(ConnectionSetup {
             stream,
