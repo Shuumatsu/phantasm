@@ -36,6 +36,9 @@ impl<'stream> Receiver<'stream> {
     }
 
     /// 取下一块数据。`Ok(None)` 表示对端已关闭写方向。
+    ///
+    /// 取消安全：future 完成之前被 drop 不丢数据，到达的事件留在队列里，下次接收
+    /// 照常取出。
     pub async fn receive(&mut self) -> io::Result<Option<ProvidedBuffer>> {
         loop {
             let operation = self

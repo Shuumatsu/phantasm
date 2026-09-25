@@ -378,6 +378,43 @@ fn a_blocked_connection_answers_its_later_pipelined_requests_afterwards() {
     client.expect(&expected);
 }
 
+#[test]
+fn requests_arriving_while_blocked_are_answered_after_the_pop() {
+    // 阻塞期间照常接收，但收到的请求要等阻塞解除才执行（crate 根文档不变量 1）。
+    let mut client = Client::connect();
+    client.send(&[b"BLPOP", b"block:arriving", b"0"]);
+    client.expect_silence();
+    client.send(&[b"PING"]);
+    client.expect_silence();
+
+    let mut pusher = Client::connect();
+    pusher.send(&[b"RPUSH", b"block:arriving", b"x"]);
+    pusher.expect(b":1\r\n");
+
+    let mut expected = encode_popped(b"block:arriving", b"x");
+    expected.extend_from_slice(b"+PONG\r\n");
+    client.expect(&expected);
+}
+
+#[test]
+fn a_blocked_client_that_disconnects_leaves_the_queue() {
+    // 断开的等待者若还排在队首，下一个元素就会交给它然后丢掉。
+    let mut departed = Client::connect();
+    departed.send(&[b"BLPOP", b"block:departed", b"0"]);
+    departed.expect_silence();
+    drop(departed);
+
+    let mut waiting = Client::connect();
+    waiting.send(&[b"BLPOP", b"block:departed", b"0"]);
+    waiting.expect_silence();
+
+    let mut pusher = Client::connect();
+    pusher.send(&[b"RPUSH", b"block:departed", b"x"]);
+    pusher.expect(b":1\r\n");
+
+    waiting.expect(&encode_popped(b"block:departed", b"x"));
+}
+
 // --- 事务 -----------------------------------------------------------------
 
 #[test]
@@ -482,6 +519,46 @@ fn connections_beyond_the_limit_wait_instead_of_being_dropped() {
     // 腾出一个名额，排队的连接随即被接受。
     drop(first);
     third.expect(b"+PONG\r\n");
+}
+
+#[test]
+fn a_blocked_client_that_disconnects_frees_its_connection_slot() {
+    let address = start_server(ServerConfig {
+        max_connections: 1,
+        ..ServerConfig::default()
+    });
+
+    let mut blocked = Client::connect_to(address);
+    blocked.send(&[b"BLPOP", b"slot:blocked", b"0"]);
+    blocked.expect_silence();
+    drop(blocked);
+
+    // 名额只有一个：它不归还，这条连接就永远排在 backlog 里。
+    let mut next = Client::connect_to(address);
+    next.send(&[b"PING"]);
+    next.expect(b"+PONG\r\n");
+}
+
+#[test]
+fn a_client_that_vanishes_under_output_backpressure_frees_its_connection_slot() {
+    let address = start_server(ServerConfig {
+        max_connections: 1,
+        ..ServerConfig::default()
+    });
+
+    // 响应总量远超输出水位加上两端的 socket 缓冲，读取任务停在等输出空间上，
+    // 写出任务的 send 挂在内核里。
+    let value = vec![b'v'; 1 << 20];
+    let mut flooding = Client::connect_to(address);
+    flooding.send(&[b"SET", b"vanish:key", &value]);
+    flooding.send_raw(&encode_request(&[b"GET", b"vanish:key"]).repeat(64));
+    thread::sleep(Duration::from_millis(200));
+    // 带着没读的数据关闭，内核回 RST，服务端的 send 随之失败。
+    drop(flooding);
+
+    let mut next = Client::connect_to(address);
+    next.send(&[b"PING"]);
+    next.expect(b"+PONG\r\n");
 }
 
 // --- 互操作性 -------------------------------------------------------------

@@ -17,48 +17,49 @@ pub enum AfterFrame {
     Pause,
 }
 
-/// 每个连接一个：持有帧定界器和跨批次的残留字节。
+/// 每个连接一个：持有帧定界器和已到达、还没处理的字节。
 ///
 /// 两条路径：
 ///
-/// * 残留为空（绝大多数情况）时帧直接借用 `arrived`，即直接借用 io_uring 的
+/// * 没有未处理字节（绝大多数情况）时帧直接借用 `arrived`，即直接借用 io_uring 的
 ///   provided buffer，零拷贝。成立的前提是 [`RequestFrame`] 的生命周期参数——
 ///   帧不可能比 `arrived` 活得更久，buffer 处理完即可归还缓冲池。
-/// * 上一批留下了不完整帧尾时，先把 `arrived` 拼到尾巴后面再解析。
+/// * 有未处理字节时，先把 `arrived` 拼到它们后面再解析。
 #[derive(Debug)]
 pub struct RequestAssembler {
     scanner: RequestFrameScanner,
-    /// 上一批解析后剩下的不完整帧。通常为空。
-    partial_frame: BytesMut,
-    /// `partial_frame` 允许涨到多大；超过就判定客户端在滥用，关连接。
-    partial_frame_limit: usize,
+    /// 已到达、还没处理的字节：不完整的帧尾、暂停后剩下的帧、[`stash`](Self::stash)
+    /// 收下的数据。通常为空。
+    unprocessed: BytesMut,
+    /// `unprocessed` 允许涨到多大；超过就判定客户端在滥用，关连接。
+    unprocessed_limit: usize,
 }
 
 impl RequestAssembler {
-    /// `partial_frame_limit` 必须大于 [`MAX_BULK_LENGTH`](super::MAX_BULK_LENGTH)：
+    /// `unprocessed_limit` 必须大于 [`MAX_BULK_LENGTH`](super::MAX_BULK_LENGTH)：
     /// 跨越多个 provided buffer 的大 bulk 要在这里攒齐。
-    pub fn new(partial_frame_limit: usize) -> Self {
+    pub fn new(unprocessed_limit: usize) -> Self {
         debug_assert!(
-            partial_frame_limit > super::MAX_BULK_LENGTH,
-            "残留上限必须容得下一个最大的 bulk，否则合法请求会被当成滥用"
+            unprocessed_limit > super::MAX_BULK_LENGTH,
+            "未处理字节的上限必须容得下一个最大的 bulk，否则合法请求会被当成滥用"
         );
         Self {
             scanner: RequestFrameScanner::new(),
-            partial_frame: BytesMut::new(),
-            partial_frame_limit,
+            unprocessed: BytesMut::new(),
+            unprocessed_limit,
         }
     }
 
-    /// 当前攒着的未成帧字节数。输入侧背压按它计量。
+    /// 当前攒着的未处理字节数。
     pub fn buffered_bytes(&self) -> usize {
-        self.partial_frame.len()
+        self.unprocessed.len()
     }
 
     /// 是否停在帧边界上（没有半个帧悬着）。
     ///
     /// 连接被对端关闭时用它区分"客户端说完了"和"客户端说了半句就跑了"。
     pub fn is_at_frame_boundary(&self) -> bool {
-        self.partial_frame.is_empty() && self.scanner.is_at_frame_boundary()
+        self.unprocessed.is_empty() && self.scanner.is_at_frame_boundary()
     }
 
     /// 喂入一段新到达的字节，对其中每个完整帧调用 `handle`，返回交出去的帧数。
@@ -69,36 +70,30 @@ impl RequestAssembler {
     where
         Handle: FnMut(RequestFrame<'_>) -> AfterFrame,
     {
-        if self.partial_frame.is_empty() {
+        if self.unprocessed.is_empty() {
             let (frames_handled, consumed) = drive_scanner(&mut self.scanner, arrived, handle)?;
-            self.retain_leftover_from(arrived, consumed)?;
+            // 没消费完的尾巴必须拷走：`arrived` 是借来的 provided buffer，马上要
+            // 归还缓冲池。正常情况下尾巴只有几十字节。
+            self.stash(&arrived[consumed..])?;
             Ok(frames_handled)
         } else {
-            self.check_limit(self.partial_frame.len() + arrived.len())?;
-            self.partial_frame.extend_from_slice(arrived);
-
+            self.stash(arrived)?;
             let (frames_handled, consumed) =
-                drive_scanner(&mut self.scanner, &self.partial_frame, handle)?;
-            self.compact_partial_frame(consumed);
+                drive_scanner(&mut self.scanner, &self.unprocessed, handle)?;
+            self.compact_unprocessed(consumed);
             Ok(frames_handled)
         }
     }
 
-    /// 把 `arrived` 里没消费掉的尾巴拷进残留缓冲。
+    /// 收下一段新到达的字节，不定界也不处理，留到下次 [`accept`](Self::accept)。
     ///
-    /// 拷贝无法避免：`arrived` 是借来的 provided buffer，马上要归还缓冲池。
-    /// 正常情况下尾巴只有几十字节。
-    fn retain_leftover_from(
-        &mut self,
-        arrived: &[u8],
-        consumed: usize,
-    ) -> Result<(), ProtocolError> {
-        let leftover = &arrived[consumed..];
-        if leftover.is_empty() {
-            return Ok(());
+    /// 连接的请求处理挂起期间（`BLPOP`）仍要接收，否则看不到对端关闭；但后面的帧
+    /// 必须等挂起解除才能处理。
+    pub fn stash(&mut self, arrived: &[u8]) -> Result<(), ProtocolError> {
+        if self.unprocessed.len() + arrived.len() > self.unprocessed_limit {
+            return Err(ProtocolError::InputBufferLimitExceeded);
         }
-        self.check_limit(leftover.len())?;
-        self.partial_frame.extend_from_slice(leftover);
+        self.unprocessed.extend_from_slice(arrived);
         Ok(())
     }
 
@@ -107,22 +102,15 @@ impl RequestAssembler {
     /// 显式挪动而非 `Buf::advance`：后者让起始指针一路向前、可用容量随之缩小，
     /// 何时回收取决于 `bytes` 内部的 reclaim 策略。尾巴通常极小，挪一次的代价
     /// 换来完全可预测的容量行为。
-    fn compact_partial_frame(&mut self, consumed: usize) {
+    fn compact_unprocessed(&mut self, consumed: usize) {
         if consumed == 0 {
             return;
         }
-        let leftover_len = self.partial_frame.len() - consumed;
+        let leftover_len = self.unprocessed.len() - consumed;
         if leftover_len > 0 {
-            self.partial_frame.copy_within(consumed.., 0);
+            self.unprocessed.copy_within(consumed.., 0);
         }
-        self.partial_frame.truncate(leftover_len);
-    }
-
-    fn check_limit(&self, prospective_len: usize) -> Result<(), ProtocolError> {
-        if prospective_len > self.partial_frame_limit {
-            return Err(ProtocolError::InputBufferLimitExceeded);
-        }
-        Ok(())
+        self.unprocessed.truncate(leftover_len);
     }
 }
 

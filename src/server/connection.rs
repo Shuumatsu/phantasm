@@ -1,6 +1,12 @@
 //! 连接的读取与写出任务。
 
+use std::convert::Infallible;
+use std::future::{Future, poll_fn};
+use std::io;
+use std::ops::ControlFlow;
+use std::pin::pin;
 use std::rc::Rc;
+use std::task::Poll;
 use std::time::Instant;
 
 use bytes::Bytes;
@@ -9,14 +15,15 @@ use super::execute::{
     Dispatched, ExecutionContext, dispatch, write_blocking_pop_reply, write_error,
 };
 use super::list_waiters::ListWaiterRegistry;
-use super::outbox::Outbox;
+use super::outbox::{Aborted, Outbox};
 use super::session::Session;
 use crate::command::{BlockingTimeout, parse_command};
 use crate::config::BackpressureLimits;
-use crate::net::TcpStream;
+use crate::net::{Receiver, TcpStream};
 use crate::protocol::{AfterFrame, ProtocolError, RequestAssembler, RequestFrame};
 use crate::runtime::budget::Budget;
 use crate::runtime::executor::{spawn, yield_now};
+use crate::runtime::uring::ProvidedBuffer;
 
 /// 一条连接的运行参数。
 pub struct ConnectionSetup {
@@ -49,13 +56,19 @@ impl Drop for ConnectionSlot {
 ///
 /// # 为什么是两个任务
 ///
-/// `BLPOP` 会让读取侧长时间挂起。单任务设计下，挂起期间已经生成的响应就冲不
-/// 出去，而客户端可能正等着那些响应才继续发送——直接死锁（crate 根文档不变量
+/// `BLPOP` 会让请求处理长时间挂起。单任务设计下，挂起期间已经生成的响应就冲
+/// 不出去，而客户端可能正等着那些响应才继续发送——直接死锁（crate 根文档不变量
 /// 6）。分成两个任务之后，读取侧可以放心地等任意久，写出侧照常排空。
 ///
 /// 代价是每连接多一个任务分配，以及每个 flush 批次一次 waker 往返。因为
 /// [`run_ready_tasks`] 会把运行队列跑干，写出任务在**同一轮**里就能提交 send，
 /// 所以一次请求-响应往返仍然只有一次 `io_uring_enter`。
+///
+/// # 收尾
+///
+/// 连接有两种结束方式，都经由 [`Outbox`] 通知另一个任务：对端关闭或请求字节流
+/// 错位时优雅关闭，冲干已有响应再断开；收发出错时中止，剩余响应作废（见
+/// [`ReadEnd`]）。两个任务都退出后，名额随最后一个引用归还，fd 随之关闭。
 ///
 /// [`run_ready_tasks`]: crate::runtime::executor::run_ready_tasks
 pub fn serve(setup: ConnectionSetup) {
@@ -113,7 +126,31 @@ enum Pause {
     },
 }
 
-/// 读取并执行。
+/// 读取任务为什么停下。
+enum ReadEnd {
+    /// 对端关闭了写方向：不会再有请求，冲干已有响应后优雅关闭。
+    PeerClosed,
+    /// 请求字节流错位或超限：回一条错误，冲干后关闭。
+    Malformed(ProtocolError),
+    /// 接收出错，连接已经失效。
+    ReceiveFailed(io::Error),
+    /// 写出侧已经判定连接失效。
+    Aborted,
+}
+
+impl From<ProtocolError> for ReadEnd {
+    fn from(error: ProtocolError) -> Self {
+        Self::Malformed(error)
+    }
+}
+
+impl From<Aborted> for ReadEnd {
+    fn from(_: Aborted) -> Self {
+        Self::Aborted
+    }
+}
+
+/// 读取并执行，停下后按原因收尾。
 async fn read_loop(
     stream: Rc<TcpStream>,
     context: Rc<ExecutionContext>,
@@ -121,71 +158,150 @@ async fn read_loop(
     client_id: u64,
     _slot: Rc<ConnectionSlot>,
 ) {
-    let limits = context.limits();
-    let mut session = Session::new(client_id);
-    let mut assembler = RequestAssembler::new(limits.per_connection_input_limit);
-    let mut receiver = stream.receiver(limits.per_connection_received_buffer_limit);
+    let Err(end) = Reader::new(&stream, &context, &outbox, client_id)
+        .run()
+        .await;
+    match end {
+        ReadEnd::PeerClosed => outbox.finish_reading(),
+        ReadEnd::Malformed(error) => {
+            tracing::debug!(client_id, %error, "协议错误，回复后关闭连接");
+            // 字节流已经错位，回一条错误就必须关连接。
+            outbox.write_response(|encoder| encoder.error("ERR", &error.to_string()));
+            outbox.finish_reading();
+        }
+        ReadEnd::ReceiveFailed(error) => {
+            tracing::debug!(client_id, %error, "接收失败，中止连接");
+            outbox.abort();
+        }
+        ReadEnd::Aborted => {}
+    }
+}
 
-    loop {
-        // 取数据之前先看输出侧有没有空间。不取就不收：待取 buffer 到上限后接收
-        // 停止，TCP 窗口随之关闭，背压因此端到端传到客户端。
-        outbox.wait_for_room().await;
+/// 读取任务的状态：接收请求，按到达顺序执行。
+struct Reader<'connection> {
+    receiver: Receiver<'connection>,
+    assembler: RequestAssembler,
+    session: Session,
+    context: &'connection ExecutionContext,
+    outbox: &'connection Outbox,
+}
 
-        let buffer = match receiver.receive().await {
-            Ok(Some(buffer)) => buffer,
-            Ok(None) => break,
-            Err(error) => {
-                tracing::debug!(client_id, %error, "读取失败，关闭连接");
-                break;
-            }
-        };
-
-        // 装配器会把没消费完的字节拷进自己的残留缓冲，所以 buffer 喂一次就能归还
-        // 缓冲池，不随后面的让出或阻塞一起被钉住。
-        let mut outcome = process_frames(&mut assembler, &buffer, &mut session, &context, &outbox);
-        drop(buffer);
-
-        // 这一批里的帧要处理干净，期间可能多次让出或阻塞。
-        loop {
-            let pause = match outcome {
-                Ok(None) => break,
-                Ok(Some(pause)) => pause,
-                Err(error) => {
-                    report_protocol_error(&outbox, client_id, &error);
-                    outbox.finish_reading();
-                    return;
-                }
-            };
-            match pause {
-                Pause::Budget => yield_now().await,
-                Pause::Blocking { key, timeout } => {
-                    wait_for_element(&context, &outbox, key, timeout).await;
-                }
-            }
-
-            outbox.wait_for_room().await;
-            // 后续轮次只消化装配器里的残留，不再有新数据。
-            outcome = process_frames(&mut assembler, &[], &mut session, &context, &outbox);
+impl<'connection> Reader<'connection> {
+    fn new(
+        stream: &'connection TcpStream,
+        context: &'connection ExecutionContext,
+        outbox: &'connection Outbox,
+        client_id: u64,
+    ) -> Self {
+        let limits = context.limits();
+        Self {
+            receiver: stream.receiver(limits.per_connection_received_buffer_limit),
+            assembler: RequestAssembler::new(limits.per_connection_input_limit),
+            session: Session::new(client_id),
+            context,
+            outbox,
         }
     }
 
-    outbox.finish_reading();
-}
+    /// 接收并执行请求，直到连接因某种原因停下。
+    async fn run(&mut self) -> Result<Infallible, ReadEnd> {
+        loop {
+            // 取数据之前先看输出侧有没有空间。不取就不收：待取 buffer 到上限后
+            // 接收停止，TCP 窗口随之关闭，背压因此端到端传到客户端。
+            self.outbox.wait_for_room().await?;
+            let buffer = self.receive().await?;
 
-/// 把 `input`（接在装配器残留之后）里的帧逐个处理，直到数据耗尽或需要停下。
-fn process_frames(
-    assembler: &mut RequestAssembler,
-    input: &[u8],
-    session: &mut Session,
-    context: &ExecutionContext,
-    outbox: &Outbox,
-) -> Result<Option<Pause>, ProtocolError> {
-    let mut budget = PollBudget::new(context.limits());
-    let mut pause = None;
-    assembler.accept(input, |frame| {
-        handle_frame(frame, session, context, outbox, &mut budget, &mut pause)
-    })?;
-    Ok(pause)
+            // 装配器会把没消费完的字节拷进自己的缓冲，所以 buffer 喂一次就能归还
+            // 缓冲池，不随后面的让出或阻塞一起被钉住。
+            let mut pause = self.process_frames(&buffer)?;
+            drop(buffer);
+
+            // 这一批里的帧要处理干净，期间可能多次让出或阻塞。
+            while let Some(reason) = pause {
+                match reason {
+                    Pause::Budget => yield_now().await,
+                    Pause::Blocking { key, timeout } => {
+                        self.wait_for_element(key, timeout).await?;
+                    }
+                }
+                self.outbox.wait_for_room().await?;
+                // 后续轮次只消化装配器里还没处理的字节，不取新数据。
+                pause = self.process_frames(&[])?;
+            }
+        }
+    }
+
+    /// 取下一块数据。
+    async fn receive(&mut self) -> Result<ProvidedBuffer, ReadEnd> {
+        match self.outbox.unless_aborted(self.receiver.receive()).await? {
+            Ok(Some(buffer)) => Ok(buffer),
+            Ok(None) => Err(ReadEnd::PeerClosed),
+            Err(error) => Err(ReadEnd::ReceiveFailed(error)),
+        }
+    }
+
+    /// 把 `input`（接在装配器里还没处理的字节之后）里的帧逐个处理，直到数据耗尽
+    /// 或需要停下。
+    fn process_frames(&mut self, input: &[u8]) -> Result<Option<Pause>, ProtocolError> {
+        let Self {
+            assembler,
+            session,
+            context,
+            outbox,
+            ..
+        } = self;
+        let mut budget = PollBudget::new(context.limits());
+        let mut pause = None;
+        assembler.accept(input, |frame| {
+            handle_frame(frame, session, context, outbox, &mut budget, &mut pause)
+        })?;
+        Ok(pause)
+    }
+
+    /// `BLPOP`：等元素或等超时，然后写回复。
+    async fn wait_for_element(
+        &mut self,
+        key: Bytes,
+        timeout: BlockingTimeout,
+    ) -> Result<(), ReadEnd> {
+        let deadline = match timeout {
+            // `timeout 0` 一直等。不登记定时器，因此不占定时器堆的槽位；连接总数
+            // 上限已经约束了永久阻塞的客户端数量。
+            BlockingTimeout::Forever => None,
+            BlockingTimeout::After(duration) => Some(Instant::now() + duration),
+        };
+        let blocking =
+            ListWaiterRegistry::block_on_key(self.context.list_waiters(), &key, deadline);
+        let element = self.stash_until(blocking).await?;
+        write_blocking_pop_reply(self.outbox, &key, element.as_deref());
+        Ok(())
+    }
+
+    /// 等 `waited` 完成，期间照常接收：到达的字节只收下、不处理。
+    ///
+    /// 不接收就看不到对端关闭：断开的客户端会作为等待者一直排在队首、吞掉交给它
+    /// 的元素，连接名额也永不归还。Redis 同样在客户端阻塞期间继续读 socket。
+    async fn stash_until<F: Future>(&mut self, waited: F) -> Result<F::Output, ReadEnd> {
+        let mut waited = pin!(waited);
+        loop {
+            let step = {
+                let mut receiving = pin!(self.receive());
+                poll_fn(|context| {
+                    // 先看等待的结果：两者同时就绪时，已经交接出来的元素不能丢。
+                    if let Poll::Ready(output) = waited.as_mut().poll(context) {
+                        return Poll::Ready(ControlFlow::Break(output));
+                    }
+                    receiving.as_mut().poll(context).map(ControlFlow::Continue)
+                })
+                .await
+            };
+            let buffer = match step {
+                ControlFlow::Break(output) => return Ok(output),
+                ControlFlow::Continue(received) => received?,
+            };
+            self.assembler.stash(&buffer)?;
+        }
+    }
 }
 
 /// 处理一帧：解析、分发、决定要不要停下来。
@@ -235,59 +351,28 @@ fn handle_frame(
     }
 }
 
-/// `BLPOP`：等元素或等超时，然后写回复。
-async fn wait_for_element(
-    context: &ExecutionContext,
-    outbox: &Outbox,
-    key: Bytes,
-    timeout: BlockingTimeout,
-) {
-    let deadline = match timeout {
-        // `timeout 0` 一直等。不登记定时器，因此不占定时器堆的槽位；连接总数
-        // 上限已经约束了永久阻塞的客户端数量。
-        BlockingTimeout::Forever => None,
-        BlockingTimeout::After(duration) => Some(Instant::now() + duration),
-    };
-    let blocking = ListWaiterRegistry::block_on_key(context.list_waiters(), &key, deadline);
-    let element = blocking.await;
-    write_blocking_pop_reply(outbox, &key, element.as_deref());
-}
-
-fn report_protocol_error(outbox: &Outbox, client_id: u64, error: &ProtocolError) {
-    tracing::debug!(client_id, %error, "协议错误，回复后关闭连接");
-    // 协议错误意味着字节流已经错位，回一条错误就必须关连接。
-    outbox.write_response(|encoder| encoder.error("ERR", &error.to_string()));
-}
-
-/// 把累积的响应冲出去。
+/// 把累积的响应冲出去；发送失败就中止连接。
 async fn write_loop(stream: Rc<TcpStream>, outbox: Outbox, _slot: Rc<ConnectionSlot>) {
-    while let Some(chunk) = outbox.take_for_sending().await {
-        let mut remaining = chunk;
-        // 同一时刻只有一个在飞的 send（crate 根文档不变量 5）：这个任务顺序
-        // 地 await 每一次发送，结构上就不可能并发。
-        while !remaining.is_empty() {
-            let (sent, returned) = stream.send(remaining).await;
-            match sent {
-                Ok(0) => {
-                    // 不该发生；不作处理会变成死循环。
-                    tracing::debug!("发送返回 0 字节，关闭连接");
-                    let _ = stream.shutdown_both().await;
-                    return;
-                }
-                Ok(sent) => {
-                    outbox.confirm_sent(sent);
-                    // 短写：按实际写出的字节数推进，剩下的继续发。
-                    remaining = returned.slice(sent..);
-                }
-                Err(error) => {
-                    tracing::debug!(%error, "发送失败，关闭连接");
-                    // 双向关闭，好让挂在 recv 上的读取任务收尾。
-                    let _ = stream.shutdown_both().await;
-                    return;
-                }
-            }
+    if let Err(error) = write_responses(&stream, &outbox).await {
+        tracing::debug!(%error, "发送失败，中止连接");
+        outbox.abort();
+    }
+}
+
+/// 一直发送，直到读取任务收尾且响应冲干，或连接已经中止。
+async fn write_responses(stream: &TcpStream, outbox: &Outbox) -> io::Result<()> {
+    // 同一时刻只有一个在飞的 send（crate 根文档不变量 5）：这个任务顺序地 await
+    // 每一次发送，结构上就不可能并发。
+    while let Some(unsent) = outbox.next_to_send().await {
+        let (sent, _) = stream.send(unsent).await;
+        match sent? {
+            // 不该发生；不当作失败会变成死循环。
+            0 => return Err(io::ErrorKind::WriteZero.into()),
+            // 短写时 outbox 只推进实际写出的部分，剩下的下一轮接着发。
+            sent => outbox.confirm_sent(sent),
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]

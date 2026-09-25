@@ -18,6 +18,9 @@
 //! 7. 完成事件交出的资源在收割时立即被拥有所有权的值接管：provided buffer 包成
 //!    租约，drop 时回到缓冲池；accept 出的 fd 包成 `OwnedFd`，drop 时关闭。不存在
 //!    游离的 buffer id 或 fd。
+//! 8. 连接结束时归还它占有的一切：名额、fd、阻塞登记、输出额度。读取任务任何
+//!    可能无限期的等待都能被连接的结束打断——`BLPOP` 阻塞期间照常接收以发现对端
+//!    关闭，其余等待经由 outbox 感知中止。
 
 pub mod command;
 pub mod config;

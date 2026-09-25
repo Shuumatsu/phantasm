@@ -128,6 +128,48 @@ fn pause_retains_unconsumed_bytes_for_the_next_call() {
 }
 
 #[test]
+fn stashed_bytes_wait_behind_the_paused_frame() {
+    let mut wire = encode(&[b"BLPOP", b"list", b"0"]);
+    wire.extend(encode(&[b"GET", b"a"]));
+    let arriving = encode(&[b"PING"]);
+
+    let mut assembler = assembler();
+    let mut seen = Vec::new();
+    assembler
+        .accept(&wire[..wire.len() - 3], |frame| {
+            seen.push(frame.argument(0).unwrap().to_vec());
+            AfterFrame::Pause
+        })
+        .unwrap();
+
+    // 挂起期间到达的字节只收下，不定界；半个帧也照样接得上。
+    assembler.stash(&wire[wire.len() - 3..]).unwrap();
+    assembler.stash(&arriving).unwrap();
+    assert_eq!(seen, [b"BLPOP".to_vec()]);
+
+    assembler
+        .accept(&[], |frame| {
+            seen.push(frame.argument(0).unwrap().to_vec());
+            AfterFrame::Continue
+        })
+        .unwrap();
+    assert_eq!(seen, [b"BLPOP".to_vec(), b"GET".to_vec(), b"PING".to_vec()]);
+    assert!(assembler.is_at_frame_boundary());
+}
+
+#[test]
+fn stashing_counts_against_the_input_buffer_limit() {
+    let limit = MAX_BULK_LENGTH + 1024;
+    let mut assembler = RequestAssembler::new(limit);
+    assembler.stash(&vec![b'x'; limit]).unwrap();
+    assert_eq!(
+        assembler.stash(b"x"),
+        Err(ProtocolError::InputBufferLimitExceeded),
+        "阻塞中的客户端不能借收下的数据绕过输入上限"
+    );
+}
+
+#[test]
 fn frame_boundary_distinguishes_clean_from_truncated() {
     let mut assembler = assembler();
     assert!(assembler.is_at_frame_boundary());

@@ -24,11 +24,12 @@ pub struct BackpressureLimits {
     pub per_connection_output_low_watermark: usize,
     /// 单连接已收到、尚未处理的 provided buffer 块数上限。
     ///
-    /// 读取任务暂停（输出侧背压、`BLPOP`、让出）期间内核仍在往池里取 buffer 装
-    /// 这条连接的数据；到上限就停止接收，数据留在 socket 缓冲里。没有这一层，
-    /// 一个只发不收的客户端就能吃光整个池，其余连接全部拿不到 buffer。
+    /// 读取任务暂停（输出侧背压、让出）期间内核仍在往池里取 buffer 装这条连接的
+    /// 数据；到上限就停止接收，数据留在 socket 缓冲里。没有这一层，一个只发不收
+    /// 的客户端就能吃光整个池，其余连接全部拿不到 buffer。
     pub per_connection_received_buffer_limit: usize,
-    /// 单连接输入侧残留（跨 recv 的不完整帧尾巴）的上限。
+    /// 单连接已收到、还没处理的字节上限：跨 recv 的不完整帧尾巴，以及 `BLPOP`
+    /// 阻塞期间继续收下的数据。超过即按协议错误关连接。
     ///
     /// 必须大于 [`MAX_BULK_LENGTH`](crate::protocol::MAX_BULK_LENGTH)：跨越多个
     /// provided buffer 的大 `SET` 要在这里攒齐，上限设小了会把合法请求当成滥用。

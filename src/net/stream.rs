@@ -74,14 +74,6 @@ impl TcpStream {
         self.shutdown(libc::SHUT_WR).await
     }
 
-    /// 双向关闭。
-    ///
-    /// 写出失败时用它：挂在 `recv` 上的读取任务会因此拿到 0 字节而收尾，否则
-    /// 一个只读不写的客户端能让读取任务永久挂着。
-    pub async fn shutdown_both(&self) -> io::Result<()> {
-        self.shutdown(libc::SHUT_RDWR).await
-    }
-
     async fn shutdown(&self, how: libc::c_int) -> io::Result<()> {
         let entry = opcode::Shutdown::new(self.file_descriptor(), how).build();
         // SAFETY: Shutdown 不引用任何用户内存。
