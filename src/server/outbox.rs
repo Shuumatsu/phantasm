@@ -109,21 +109,22 @@ impl Outbox {
         result
     }
 
-    /// 两层额度里有任一层用满。
+    /// 两层额度里有任一层用满，读取任务据此在轮询中途暂停。
     pub fn is_saturated(&self) -> bool {
         self.connection_budget.is_saturated() || self.global_budget.is_saturated()
     }
 
-    /// 等到两层额度都有空间。
+    /// 等到两层额度都获准。
     ///
     /// 读取任务在取下一帧之前调用它——控制点必须在执行之前，因为已经执行过的
     /// 命令必须产出响应。
     pub async fn wait_for_room(&self) -> Result<(), Aborted> {
         self.unless_aborted(async {
-            while self.is_saturated() {
-                self.connection_budget.wait_for_headroom().await;
-                self.global_budget.wait_for_headroom().await;
-            }
+            // 两层依次各等一次即可：单连接额度只由本连接的读取任务记账，等全局额度
+            // 期间不会重新用满。获准即通过：复查水位会让刚获准的读取任务重新排到
+            // 队尾。
+            self.connection_budget.wait_for_headroom().await;
+            self.global_budget.wait_for_headroom().await;
         })
         .await
     }
@@ -424,6 +425,32 @@ mod tests {
         outbox.confirm_sent(chunks.borrow()[0].as_ref().unwrap().len());
         run_ready_tasks();
         assert_eq!(*room.borrow(), Some(Ok(())));
+    }
+
+    #[test]
+    fn a_reader_queues_behind_one_already_waiting_for_the_global_budget() {
+        let global = Rc::new(Budget::new(16, 8));
+        let neighbour = outbox_sharing(1024, &global);
+        neighbour.write_response(|encoder| encoder.bulk_string(b"0123456789"));
+        let in_flight = spawn_one_take(&neighbour);
+
+        let first = spawn_room_wait(&outbox_sharing(1024, &global));
+        assert!(first.borrow().is_none());
+
+        // 部分写出：全局水位落在两道阈值之间，没用满，但仍有人在排队。
+        neighbour.confirm_sent(5);
+        run_ready_tasks();
+        let second = spawn_room_wait(&outbox_sharing(1024, &global));
+        assert!(
+            second.borrow().is_none(),
+            "有人排队时后来者也要排队，否则先等的连接会被一直插队"
+        );
+
+        let remaining = in_flight.borrow()[0].as_ref().unwrap().len() - 5;
+        neighbour.confirm_sent(remaining);
+        run_ready_tasks();
+        assert_eq!(*first.borrow(), Some(Ok(())));
+        assert_eq!(*second.borrow(), Some(Ok(())));
     }
 
     #[test]

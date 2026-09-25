@@ -68,7 +68,11 @@ impl Budget {
         self.used.get()
     }
 
-    /// 额度是否已经用满，读取任务据此决定要不要暂停。
+    /// 额度是否已经用满，读取任务据此在轮询中途暂停。
+    ///
+    /// 只反映容量，不代表准入：新的占用是否放行由 [`wait_for_headroom`] 裁决。
+    ///
+    /// [`wait_for_headroom`]: Self::wait_for_headroom
     pub fn is_saturated(&self) -> bool {
         self.used.get() >= self.limit
     }
@@ -86,7 +90,10 @@ impl Budget {
         self.grant_to_next_waiter();
     }
 
-    /// 等到有额度可用。
+    /// 等到获准占用。
+    ///
+    /// 额度没用满且无人排队时立即就绪；否则排到队尾，水位降到 `resume_at` 后按
+    /// 先后放行。
     pub fn wait_for_headroom(&self) -> impl Future<Output = ()> + '_ {
         HeadroomWait {
             budget: self,
@@ -105,28 +112,36 @@ impl Budget {
         }
         let waker = {
             let mut waiters = self.waiters.borrow_mut();
-            let mut granted = None;
-            while let Some(waiter) = waiters.pop_front() {
-                if waiter.abandoned.get() {
-                    continue;
-                }
+            discard_abandoned(&mut waiters);
+            waiters.pop_front().and_then(|waiter| {
                 waiter.granted.set(true);
-                granted = waiter.waker.borrow_mut().take();
-                break;
-            }
-            granted
+                waiter.waker.borrow_mut().take()
+            })
         };
         // 借用之外唤醒：wake 会推动运行队列，不该在持有等待者队列时发生。
         if let Some(waker) = waker {
             waker.wake();
         }
     }
+
+    fn has_waiters(&self) -> bool {
+        let mut waiters = self.waiters.borrow_mut();
+        discard_abandoned(&mut waiters);
+        !waiters.is_empty()
+    }
+}
+
+/// 弹出队首已经放弃的等待者。
+fn discard_abandoned(waiters: &mut VecDeque<Rc<Waiter>>) {
+    while waiters.front().is_some_and(|waiter| waiter.abandoned.get()) {
+        waiters.pop_front();
+    }
 }
 
 /// [`Budget::wait_for_headroom`] 的 future。
 struct HeadroomWait<'budget> {
     budget: &'budget Budget,
-    /// 首次 poll 发现没额度时才入队。
+    /// 首次 poll 不能直接通过时才入队。
     waiter: Option<Rc<Waiter>>,
 }
 
@@ -150,7 +165,10 @@ impl Future for HeadroomWait<'_> {
                 Poll::Ready(())
             }
             None => {
-                if !budget.is_saturated() {
+                // 有人排队时，额度没用满也要排到队尾：排队者要等水位降到
+                // `resume_at` 才放行，水位停在两道阈值之间时，后来者直接通过会让
+                // 队列一直饿着。
+                if !budget.is_saturated() && !budget.has_waiters() {
                     return Poll::Ready(());
                 }
                 let waiter = Rc::new(Waiter {
@@ -192,18 +210,23 @@ mod tests {
     /// 记录各连接恢复顺序的共享日志。
     type ResumeLog = Rc<RefCell<Vec<usize>>>;
 
-    /// 启动 `count` 个任务，各自等额度并在恢复时记下自己的编号。
+    /// 启动一个任务，等额度并在恢复时记下 `index`。
+    fn park_waiter(budget: &Rc<Budget>, log: &ResumeLog, index: usize) {
+        let budget = Rc::clone(budget);
+        let log = Rc::clone(log);
+        spawn(async move {
+            budget.wait_for_headroom().await;
+            log.borrow_mut().push(index);
+        })
+        .detach();
+        run_ready_tasks();
+    }
+
+    /// 依次启动编号为 `0..count` 的等待者。
     fn park_waiters(budget: &Rc<Budget>, log: &ResumeLog, count: usize) {
         for index in 0..count {
-            let budget = Rc::clone(budget);
-            let log = Rc::clone(log);
-            spawn(async move {
-                budget.wait_for_headroom().await;
-                log.borrow_mut().push(index);
-            })
-            .detach();
+            park_waiter(budget, log, index);
         }
-        run_ready_tasks();
     }
 
     #[test]
@@ -276,6 +299,44 @@ mod tests {
             [0, 1, 2, 3],
             "FIFO 是公平性的来源：额度紧张时乱序会让部分连接饿死"
         );
+    }
+
+    #[test]
+    fn a_newcomer_queues_behind_earlier_waiters() {
+        let budget = Rc::new(Budget::new(100, 50));
+        budget.charge(100);
+
+        let log = ResumeLog::default();
+        park_waiter(&budget, &log, 0);
+
+        // 降到 80：额度没用满，但队首的等待者要等水位降到 50。
+        budget.release(20);
+        run_ready_tasks();
+        park_waiter(&budget, &log, 1);
+        assert!(log.borrow().is_empty(), "后来者必须排在已有的等待者之后");
+
+        budget.release(30);
+        run_ready_tasks();
+        assert_eq!(*log.borrow(), [0, 1]);
+    }
+
+    #[test]
+    fn abandoned_waiters_do_not_hold_back_newcomers() {
+        let budget = Rc::new(Budget::new(100, 50));
+        budget.charge(100);
+
+        let cancelled = {
+            let budget = Rc::clone(&budget);
+            spawn(async move { budget.wait_for_headroom().await })
+        };
+        run_ready_tasks();
+        drop(cancelled);
+        run_ready_tasks();
+
+        budget.release(20);
+        let log = ResumeLog::default();
+        park_waiter(&budget, &log, 0);
+        assert_eq!(*log.borrow(), [0], "队列里只剩放弃的等待者，等于无人排队");
     }
 
     #[test]
