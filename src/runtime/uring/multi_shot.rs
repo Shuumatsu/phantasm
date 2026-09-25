@@ -39,13 +39,13 @@ pub struct MultiShotEvent {
     pub file_descriptor: Option<OwnedFd>,
 }
 
-/// 一个在飞多发操作的共享槽位：消费者与 reactor 各持一个 `Rc`。
-pub(crate) struct MultiShotSlot {
+/// 一个在飞多发操作的共享状态：消费者与 reactor 各持一个 `Rc`。
+pub(crate) struct MultiShotShared {
     result_kind: ResultKind,
-    state: RefCell<SlotState>,
+    state: RefCell<State>,
 }
 
-struct SlotState {
+struct State {
     /// 已到达、消费者还没取走的事件。
     events: VecDeque<MultiShotEvent>,
     /// 待取事件到这个数就请求取消。
@@ -66,12 +66,12 @@ pub(crate) struct Delivered {
     pub(crate) cancel: bool,
 }
 
-impl MultiShotSlot {
+impl MultiShotShared {
     pub(crate) fn new(result_kind: ResultKind, pending_limit: usize) -> Rc<Self> {
         debug_assert!(pending_limit > 0, "待取上限为 0 会让每次投递都触发取消");
         Rc::new(Self {
             result_kind,
-            state: RefCell::new(SlotState {
+            state: RefCell::new(State {
                 events: VecDeque::new(),
                 pending_limit,
                 waker: None,
@@ -160,25 +160,25 @@ impl MultiShotSlot {
 
 /// 一个在飞的多发操作。drop 时若操作仍在运行就请求取消。
 pub struct MultiShot {
-    slot: Rc<MultiShotSlot>,
+    shared: Rc<MultiShotShared>,
     /// 取消请求靠它指认操作。
     id: OperationId,
 }
 
 impl MultiShot {
-    pub(crate) fn new(slot: Rc<MultiShotSlot>, id: OperationId) -> Self {
-        Self { slot, id }
+    pub(crate) fn new(shared: Rc<MultiShotShared>, id: OperationId) -> Self {
+        Self { shared, id }
     }
 
     /// 取下一个事件。`None` 表示操作已经结束且事件已经取尽。
     pub fn next_event(&mut self) -> impl Future<Output = Option<MultiShotEvent>> + '_ {
-        poll_fn(|context| self.slot.poll_next(context.waker()))
+        poll_fn(|context| self.shared.poll_next(context.waker()))
     }
 }
 
 impl Drop for MultiShot {
     fn drop(&mut self) {
-        if self.slot.abandon() {
+        if self.shared.abandon() {
             super::reactor::cancel(self.id);
         }
     }
@@ -191,19 +191,19 @@ mod tests {
     use std::os::unix::net::UnixStream;
     use std::task::{Poll, Waker};
 
-    use super::{Delivered, MultiShotEvent, MultiShotSlot, ResultKind};
+    use super::{Delivered, MultiShotEvent, MultiShotShared, ResultKind};
     use crate::runtime::uring::Completion;
 
-    fn deliver(slot: &MultiShotSlot, result: i32, is_last: bool) -> Delivered {
-        slot.deliver(Completion { result, flags: 0 }, None, is_last)
+    fn deliver(shared: &MultiShotShared, result: i32, is_last: bool) -> Delivered {
+        shared.deliver(Completion { result, flags: 0 }, None, is_last)
     }
 
-    fn poll_event(slot: &MultiShotSlot) -> Poll<Option<MultiShotEvent>> {
-        slot.poll_next(Waker::noop())
+    fn poll_event(shared: &MultiShotShared) -> Poll<Option<MultiShotEvent>> {
+        shared.poll_next(Waker::noop())
     }
 
-    fn poll(slot: &MultiShotSlot) -> Poll<Option<i32>> {
-        poll_event(slot).map(|event| event.map(|event| event.completion.result))
+    fn poll(shared: &MultiShotShared) -> Poll<Option<i32>> {
+        poll_event(shared).map(|event| event.map(|event| event.completion.result))
     }
 
     /// 读到 EOF 说明对端 fd 已经关闭。
@@ -213,23 +213,23 @@ mod tests {
 
     #[test]
     fn events_are_taken_in_arrival_order_then_the_end_is_reported() {
-        let slot = MultiShotSlot::new(ResultKind::ByteCount, 8);
-        assert_eq!(poll(&slot), Poll::Pending);
+        let shared = MultiShotShared::new(ResultKind::ByteCount, 8);
+        assert_eq!(poll(&shared), Poll::Pending);
 
-        deliver(&slot, 1, false);
-        deliver(&slot, 2, true);
-        assert_eq!(poll(&slot), Poll::Ready(Some(1)));
-        assert_eq!(poll(&slot), Poll::Ready(Some(2)));
-        assert_eq!(poll(&slot), Poll::Ready(None), "结束且取尽之后报告终止");
+        deliver(&shared, 1, false);
+        deliver(&shared, 2, true);
+        assert_eq!(poll(&shared), Poll::Ready(Some(1)));
+        assert_eq!(poll(&shared), Poll::Ready(Some(2)));
+        assert_eq!(poll(&shared), Poll::Ready(None), "结束且取尽之后报告终止");
     }
 
     #[test]
     fn a_lagging_consumer_triggers_exactly_one_cancellation() {
-        let slot = MultiShotSlot::new(ResultKind::ByteCount, 2);
-        assert!(!deliver(&slot, 1, false).cancel);
-        assert!(deliver(&slot, 2, false).cancel, "待取数到达上限");
+        let shared = MultiShotShared::new(ResultKind::ByteCount, 2);
+        assert!(!deliver(&shared, 1, false).cancel);
+        assert!(deliver(&shared, 2, false).cancel, "待取数到达上限");
         assert!(
-            !deliver(&slot, 3, false).cancel,
+            !deliver(&shared, 3, false).cancel,
             "取消落地之前的事件不能重复请求"
         );
     }
@@ -237,13 +237,13 @@ mod tests {
     #[test]
     fn the_last_event_never_requests_cancellation() {
         // 操作已经结束，取消只会白白占一个 SQE。
-        let slot = MultiShotSlot::new(ResultKind::ByteCount, 1);
-        assert!(!deliver(&slot, 0, true).cancel);
+        let shared = MultiShotShared::new(ResultKind::ByteCount, 1);
+        assert!(!deliver(&shared, 0, true).cancel);
     }
 
     #[test]
     fn a_departing_consumer_cancels_only_a_running_operation() {
-        let running = MultiShotSlot::new(ResultKind::ByteCount, 8);
+        let running = MultiShotShared::new(ResultKind::ByteCount, 8);
         deliver(&running, 1, false);
         assert!(running.abandon());
         assert!(
@@ -251,36 +251,36 @@ mod tests {
             "未取的事件随消费者离开而释放"
         );
 
-        let finished = MultiShotSlot::new(ResultKind::ByteCount, 8);
+        let finished = MultiShotShared::new(ResultKind::ByteCount, 8);
         deliver(&finished, 0, true);
         assert!(!finished.abandon());
 
-        let cancelling = MultiShotSlot::new(ResultKind::ByteCount, 1);
+        let cancelling = MultiShotShared::new(ResultKind::ByteCount, 1);
         deliver(&cancelling, 1, false);
         assert!(!cancelling.abandon(), "已经请求过取消");
     }
 
     #[test]
     fn events_after_departure_are_discarded() {
-        let slot = MultiShotSlot::new(ResultKind::ByteCount, 8);
-        slot.abandon();
-        let delivered = deliver(&slot, 1, false);
+        let shared = MultiShotShared::new(ResultKind::ByteCount, 8);
+        shared.abandon();
+        let delivered = deliver(&shared, 1, false);
         assert!(delivered.waker.is_none());
-        assert!(slot.state.borrow().events.is_empty());
+        assert!(shared.state.borrow().events.is_empty());
     }
 
     #[test]
     fn only_non_negative_results_of_descriptor_operations_are_claimed() {
         let (kept, _peer) = UnixStream::pair().unwrap();
         // 字节数恰好等于某个打开的 fd 号时，接管它就会关掉别人的 fd。
-        let counting = MultiShotSlot::new(ResultKind::ByteCount, 8);
+        let counting = MultiShotShared::new(ResultKind::ByteCount, 8);
         deliver(&counting, kept.as_raw_fd(), false);
         let Poll::Ready(Some(event)) = poll_event(&counting) else {
             panic!("事件已投递");
         };
         assert!(event.file_descriptor.is_none());
 
-        let accepting = MultiShotSlot::new(ResultKind::FileDescriptor, 8);
+        let accepting = MultiShotShared::new(ResultKind::FileDescriptor, 8);
         deliver(&accepting, -libc::EMFILE, true);
         let Poll::Ready(Some(event)) = poll_event(&accepting) else {
             panic!("事件已投递");
@@ -290,15 +290,15 @@ mod tests {
 
     #[test]
     fn claimed_descriptors_nobody_takes_are_closed() {
-        let slot = MultiShotSlot::new(ResultKind::FileDescriptor, 8);
+        let shared = MultiShotShared::new(ResultKind::FileDescriptor, 8);
 
         let (queued, queued_peer) = UnixStream::pair().unwrap();
-        deliver(&slot, queued_peer.into_raw_fd(), false);
-        slot.abandon();
+        deliver(&shared, queued_peer.into_raw_fd(), false);
+        shared.abandon();
         assert!(peer_is_closed(&queued), "消费者离开时未取的 fd 随之关闭");
 
         let (late, late_peer) = UnixStream::pair().unwrap();
-        deliver(&slot, late_peer.into_raw_fd(), true);
+        deliver(&shared, late_peer.into_raw_fd(), true);
         assert!(peer_is_closed(&late), "消费者离开之后到达的 fd 立即关闭");
     }
 }

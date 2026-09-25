@@ -3,7 +3,7 @@
 //! readiness 式 runtime 里 future 一 drop 就等于取消；完成式不行——SQE 已经交给
 //! 内核，内核此刻可能正在读写我们的缓冲，提前释放就是 use-after-free。
 //!
-//! 因此 [`SingleShot`] 的 `Drop` 不取消操作，而是把资源**寄存**到共享槽位里，
+//! 因此 [`SingleShot`] 的 `Drop` 不取消操作，而是把资源**寄存**到共享状态里，
 //! 等完成事件到达才真正释放。
 
 use std::any::Any;
@@ -35,16 +35,15 @@ unsafe impl StableResources for () {}
 // SAFETY: 两个分量各自满足，元组只是把它们放在一起。
 unsafe impl<A: StableResources, B: StableResources> StableResources for (A, B) {}
 
-/// 一个在飞操作的共享槽位：future 与 reactor 各持一个 `Rc`。
+/// 一个在飞单发操作的共享状态：future 与 reactor 各持一个 `Rc`。
 ///
-/// 状态放在共享槽位而不是只放在 reactor 的登记表里，是为了让 future 的 `poll`
-/// 与 `drop` 都不需要访问 reactor。取消安全因此收敛成对这一个 `RefCell` 的读写，
-/// 而不是散落在两个数据结构之间的协议。
-pub(crate) struct SingleShotSlot {
-    state: RefCell<SlotState>,
+/// 状态由双方共享，future 的 `poll` 与 `drop` 因此无需访问 reactor，取消安全
+/// 收敛成对这一个 `RefCell` 的读写。
+pub(crate) struct SingleShotShared {
+    state: RefCell<State>,
 }
 
-enum SlotState {
+enum State {
     /// SQE 已提交，还没有 future 登记 waker。
     Submitted,
     /// 有 future 在等。
@@ -55,10 +54,10 @@ enum SlotState {
     Abandoned(Box<dyn Any>),
 }
 
-impl SingleShotSlot {
+impl SingleShotShared {
     pub(crate) fn submitted() -> Rc<Self> {
         Rc::new(Self {
-            state: RefCell::new(SlotState::Submitted),
+            state: RefCell::new(State::Submitted),
         })
     }
 
@@ -66,15 +65,15 @@ impl SingleShotSlot {
     ///
     /// 资源若寄存在此，会在返回前释放——此刻内核已经交还所有权。
     pub(crate) fn complete(&self, completion: Completion) -> Option<Waker> {
-        let previous = self.state.replace(SlotState::Ready(completion));
+        let previous = self.state.replace(State::Ready(completion));
         match previous {
-            SlotState::Submitted => None,
-            SlotState::Awaited(waker) => Some(waker),
-            SlotState::Abandoned(resources) => {
+            State::Submitted => None,
+            State::Awaited(waker) => Some(waker),
+            State::Abandoned(resources) => {
                 drop(resources);
                 None
             }
-            SlotState::Ready(_) => {
+            State::Ready(_) => {
                 debug_assert!(false, "单发操作收到了两次完成事件");
                 None
             }
@@ -85,9 +84,9 @@ impl SingleShotSlot {
     fn poll(&self, waker: &Waker) -> Option<Completion> {
         let mut state = self.state.borrow_mut();
         match &*state {
-            SlotState::Ready(completion) => Some(*completion),
+            State::Ready(completion) => Some(*completion),
             _ => {
-                *state = SlotState::Awaited(waker.clone());
+                *state = State::Awaited(waker.clone());
                 None
             }
         }
@@ -96,7 +95,7 @@ impl SingleShotSlot {
     /// future 被 drop 而操作还没完成：把资源寄存起来。
     fn abandon(&self, resources: Box<dyn Any>) {
         let mut state = self.state.borrow_mut();
-        if matches!(&*state, SlotState::Ready(_)) {
+        if matches!(&*state, State::Ready(_)) {
             // 完成事件已到，内核不再碰这块内存。借用之外释放，避免 Drop 里的
             // 任意代码重入这个 RefCell。
             drop(state);
@@ -104,10 +103,10 @@ impl SingleShotSlot {
             return;
         }
         debug_assert!(
-            !matches!(&*state, SlotState::Abandoned(_)),
-            "同一个槽位被寄存了两次"
+            !matches!(&*state, State::Abandoned(_)),
+            "同一个操作的资源被寄存了两次"
         );
-        *state = SlotState::Abandoned(resources);
+        *state = State::Abandoned(resources);
     }
 }
 
@@ -116,15 +115,15 @@ impl SingleShotSlot {
 /// 完成时把资源交还给调用方，这样调用方可以复用缓冲。drop 不取消操作——见模块
 /// 文档。
 pub struct SingleShot<R: StableResources> {
-    slot: Rc<SingleShotSlot>,
+    shared: Rc<SingleShotShared>,
     /// 内核正在读写的资源。`None` 表示已经交还给调用方。
     resources: Option<R>,
 }
 
 impl<R: StableResources> SingleShot<R> {
-    pub(crate) fn new(slot: Rc<SingleShotSlot>, resources: R) -> Self {
+    pub(crate) fn new(shared: Rc<SingleShotShared>, resources: R) -> Self {
         Self {
-            slot,
+            shared,
             resources: Some(resources),
         }
     }
@@ -134,7 +133,7 @@ impl<R: StableResources> Future for SingleShot<R> {
     type Output = (Completion, R);
 
     fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
-        match self.slot.poll(context.waker()) {
+        match self.shared.poll(context.waker()) {
             Some(completion) => {
                 let resources = self.resources.take().expect("同一个操作被轮询到完成两次");
                 Poll::Ready((completion, resources))
@@ -147,7 +146,7 @@ impl<R: StableResources> Future for SingleShot<R> {
 impl<R: StableResources> Drop for SingleShot<R> {
     fn drop(&mut self) {
         if let Some(resources) = self.resources.take() {
-            self.slot.abandon(Box::new(resources));
+            self.shared.abandon(Box::new(resources));
         }
     }
 }

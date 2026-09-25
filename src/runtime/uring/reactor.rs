@@ -11,9 +11,9 @@ use io_uring::{IoUring, cqueue, opcode, squeue};
 use slab::Slab;
 
 use super::completion::Completion;
-use super::multi_shot::{MultiShot, MultiShotSlot, ResultKind};
+use super::multi_shot::{MultiShot, MultiShotShared, ResultKind};
 use super::provided_buffers::{PROVIDED_BUFFER_GROUP, ProvidedBufferPool};
-use super::single_shot::{SingleShot, SingleShotSlot, StableResources};
+use super::single_shot::{SingleShot, SingleShotShared, StableResources};
 use crate::config::IoUringConfig;
 
 /// 不需要路由完成事件的 SQE（取消请求）用这个 `user_data`。它解码出的键是
@@ -54,9 +54,9 @@ thread_local! {
 /// 在当前线程安装 reactor，guard drop 时卸载。
 pub(crate) fn install(config: &IoUringConfig) -> io::Result<Installed> {
     let reactor = Reactor::new(config)?;
-    REACTOR.with_borrow_mut(|slot| {
-        assert!(slot.is_none(), "当前线程已经安装了 reactor");
-        *slot = Some(reactor);
+    REACTOR.with_borrow_mut(|installed| {
+        assert!(installed.is_none(), "当前线程已经安装了 reactor");
+        *installed = Some(reactor);
     });
     Ok(Installed)
 }
@@ -66,7 +66,7 @@ pub(crate) struct Installed;
 
 impl Drop for Installed {
     fn drop(&mut self) {
-        REACTOR.with_borrow_mut(|slot| *slot = None);
+        REACTOR.with_borrow_mut(|installed| *installed = None);
     }
 }
 
@@ -83,11 +83,11 @@ pub(crate) unsafe fn submit_single_shot<R: StableResources>(
     resources: R,
 ) -> SingleShot<R> {
     with_reactor(|reactor| {
-        let slot = SingleShotSlot::submitted();
-        let id = reactor.register(RegisteredOperation::SingleShot(Rc::clone(&slot)));
+        let shared = SingleShotShared::submitted();
+        let id = reactor.register(RegisteredOperation::SingleShot(Rc::clone(&shared)));
         // SAFETY: 由本函数的调用方保证。
         unsafe { reactor.enqueue(entry.user_data(id.0)) };
-        SingleShot::new(slot, resources)
+        SingleShot::new(shared, resources)
     })
 }
 
@@ -110,11 +110,11 @@ pub(crate) unsafe fn submit_multi_shot(
     pending_limit: usize,
 ) -> MultiShot {
     with_reactor(|reactor| {
-        let slot = MultiShotSlot::new(result_kind, pending_limit);
-        let id = reactor.register(RegisteredOperation::MultiShot(Rc::clone(&slot)));
+        let shared = MultiShotShared::new(result_kind, pending_limit);
+        let id = reactor.register(RegisteredOperation::MultiShot(Rc::clone(&shared)));
         // SAFETY: 由本函数的调用方保证。
         unsafe { reactor.enqueue(entry.user_data(id.0)) };
-        MultiShot::new(slot, id)
+        MultiShot::new(shared, id)
     })
 }
 
@@ -123,8 +123,8 @@ pub(crate) unsafe fn submit_multi_shot(
 /// 在 drop 路径上调用，所以容忍 reactor 已经卸载（例如线程退出时任务晚于 reactor
 /// 析构）：环已经不在，操作自然也不在了。
 pub(crate) fn cancel(id: OperationId) {
-    let _ = REACTOR.try_with(|slot| {
-        if let Some(reactor) = slot.borrow_mut().as_mut() {
+    let _ = REACTOR.try_with(|installed| {
+        if let Some(reactor) = installed.borrow_mut().as_mut() {
             // SAFETY: 取消请求不引用任何用户内存。
             unsafe { reactor.enqueue(cancellation(id)) };
         }
@@ -165,8 +165,8 @@ pub fn in_flight_count() -> usize {
 ///
 /// 借用绝不允许跨越 await：所有调用点都是短函数，借用在返回前结束。
 fn with_reactor<T>(action: impl FnOnce(&mut Reactor) -> T) -> T {
-    REACTOR.with_borrow_mut(|slot| {
-        let reactor = slot
+    REACTOR.with_borrow_mut(|installed| {
+        let reactor = installed
             .as_mut()
             .expect("reactor 未安装：io_uring 操作只能在 EventLoop 内部发起");
         action(reactor)
@@ -188,9 +188,9 @@ struct Reactor {
 }
 
 enum RegisteredOperation {
-    SingleShot(Rc<SingleShotSlot>),
+    SingleShot(Rc<SingleShotShared>),
     /// 直到最后一个事件才注销，此前它的身份始终有效，取消请求才能指认它。
-    MultiShot(Rc<MultiShotSlot>),
+    MultiShot(Rc<MultiShotShared>),
 }
 
 impl Reactor {
@@ -329,14 +329,14 @@ impl Reactor {
                 continue;
             };
             let waker = match operation {
-                RegisteredOperation::SingleShot(slot) => {
-                    let waker = slot.complete(completion);
+                RegisteredOperation::SingleShot(shared) => {
+                    let waker = shared.complete(completion);
                     operations.remove(key);
                     waker
                 }
-                RegisteredOperation::MultiShot(slot) => {
+                RegisteredOperation::MultiShot(shared) => {
                     let is_last = !cqueue::more(completion.flags);
-                    let delivered = slot.deliver(completion, buffer, is_last);
+                    let delivered = shared.deliver(completion, buffer, is_last);
                     if delivered.cancel {
                         deferred.push_back(cancellation(id));
                     }
@@ -410,7 +410,7 @@ mod tests {
         let mut event_loop = event_loop();
         let completion = event_loop.block_on(async { submit_nop().await.0 }).unwrap();
         assert_eq!(completion.to_result().unwrap(), 0);
-        assert_eq!(in_flight_count(), 0, "完成后槽位必须回收");
+        assert_eq!(in_flight_count(), 0, "完成后登记必须注销");
     }
 
     #[test]
@@ -449,7 +449,7 @@ mod tests {
                 // 验证寄存路径。
                 let operation = unsafe { submit_single_shot(opcode::Nop::new().build(), buffer) };
                 drop(operation);
-                assert_eq!(in_flight_count(), 1, "内核可能仍持有资源，槽位不能立刻回收");
+                assert_eq!(in_flight_count(), 1, "内核可能仍持有资源，登记不能立刻注销");
 
                 spin_until(1000, || in_flight_count() == 0).await;
             })
