@@ -7,18 +7,11 @@ use std::time::Instant;
 
 use bytes::Bytes;
 
+use super::command::{Command, Owned, Payload, Request, TransactionControl, parse_request};
+use super::reply::{ReplySink, write_error};
 use super::session::{Session, TransactionError};
-use crate::command::{
-    Command, ErrorReply, Owned, Payload, Request, TransactionControl, parse_request,
-};
+use super::wire::{RequestFrame, ResponseEncoder, SUPPORTED_PROTOCOL_VERSION};
 use crate::engine::{BlockingPop, Engine, KeyValueStore, PopOrWait};
-use crate::protocol::{ProtocolError, RequestFrame, ResponseEncoder, SUPPORTED_PROTOCOL_VERSION};
-
-/// 回复的出口。
-pub trait ReplySink {
-    /// 编码**恰好一个**顶层回复值。
-    fn reply<R>(&self, encode: impl FnOnce(&mut ResponseEncoder<'_>) -> R) -> R;
-}
 
 /// 一条请求处理完之后的状态。
 pub enum Handled {
@@ -83,11 +76,6 @@ pub fn handle_request(
             Handled::Replied
         }
     }
-}
-
-/// 请求字节流错位时的回复。此后连接必须关闭。
-pub fn reply_protocol_error(sink: &impl ReplySink, error: &ProtocolError) {
-    sink.reply(|encoder| encoder.error("ERR", &error.to_string()));
 }
 
 /// 分发一条已校验的请求。
@@ -211,7 +199,7 @@ fn execute<P: Payload>(
         }
 
         Command::SetMany { pairs } => {
-            // 参数个数由命令层保证为正偶数。
+            // 参数个数在解析时已保证为正偶数。
             for [key, value] in pairs.as_ref().as_chunks::<2>().0 {
                 store.set(key.as_ref(), value.as_ref());
             }
@@ -290,10 +278,6 @@ fn write_wrong_type(encoder: &mut ResponseEncoder<'_>) {
     );
 }
 
-fn write_error(sink: &impl ReplySink, error: &impl ErrorReply) {
-    sink.reply(|encoder| encoder.error(error.code(), &error.to_string()));
-}
-
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
@@ -301,12 +285,12 @@ mod tests {
 
     use bytes::{Bytes, BytesMut};
 
-    use super::{Handled, ReplySink, handle_request};
+    use super::{Handled, handle_request};
     use crate::config::BackpressureLimits;
     use crate::engine::{Engine, PopOrWait};
-    use crate::protocol::{AfterFrame, MAX_BULK_LENGTH, RequestAssembler, ResponseEncoder};
+    use crate::resp::wire::{AfterFrame, MAX_BULK_LENGTH, RequestAssembler, ResponseEncoder};
+    use crate::resp::{ReplySink, Session};
     use crate::runtime::executor::{run_ready_tasks, spawn};
-    use crate::server::session::Session;
 
     /// 把回复攒在内存里。
     #[derive(Default)]

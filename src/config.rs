@@ -31,7 +31,7 @@ pub struct BackpressureLimits {
     /// 单连接已收到、还没处理的字节上限：跨 recv 的不完整帧尾巴，以及 `BLPOP`
     /// 阻塞期间继续收下的数据。超过即按协议错误关连接。
     ///
-    /// 必须大于 [`MAX_BULK_LENGTH`](crate::protocol::MAX_BULK_LENGTH)：跨越多个
+    /// 必须大于 [`MAX_BULK_LENGTH`](crate::resp::wire::MAX_BULK_LENGTH)：跨越多个
     /// provided buffer 的大 `SET` 要在这里攒齐，上限设小了会把合法请求当成滥用。
     pub per_connection_input_limit: usize,
     /// 单连接 `MULTI` 事务队列的上限（条目数 / 字节数）。
@@ -74,7 +74,7 @@ impl Default for BackpressureLimits {
             per_connection_output_high_watermark: 256 * 1024,
             per_connection_output_low_watermark: 64 * 1024,
             per_connection_received_buffer_limit: 8,
-            per_connection_input_limit: crate::protocol::MAX_BULK_LENGTH + 1024 * 1024,
+            per_connection_input_limit: crate::resp::wire::MAX_BULK_LENGTH + 1024 * 1024,
             per_connection_queued_command_limit: 16 * 1024,
             per_connection_queued_byte_limit: 16 * 1024 * 1024,
             global_output_byte_limit: 256 * 1024 * 1024,

@@ -95,7 +95,7 @@ impl KeyValueStore {
         key: &[u8],
         elements: &[impl AsRef<[u8]>],
     ) -> Result<usize, WrongType> {
-        debug_assert!(!elements.is_empty(), "至少要有一个元素，应由命令层校验");
+        debug_assert!(!elements.is_empty(), "至少要有一个元素，应由调用方保证");
 
         let list = match self.entries.get_mut(key) {
             Some(StoredValue::List(list)) => list,

@@ -8,7 +8,7 @@ use bytes::Bytes;
 
 use super::error::ParseError;
 use super::name::CommandName;
-use crate::protocol::SUPPORTED_PROTOCOL_VERSION;
+use crate::resp::wire::SUPPORTED_PROTOCOL_VERSION;
 
 /// 帧里连续的一段参数，指向请求帧本身。
 type Arguments<'a> = &'a [&'a [u8]];
@@ -168,7 +168,7 @@ impl Command<Borrowed<'_>> {
 
 /// 把命令名与其余参数解析成请求。
 ///
-/// 入参是切片而不是 [`RequestFrame`](crate::protocol::RequestFrame)：解析只关心
+/// 入参是切片而不是 [`RequestFrame`](crate::resp::wire::RequestFrame)：解析只关心
 /// 参数，不依赖 RESP 的帧类型。所有字节都借用自入参，`'frame` 保证请求不会比
 /// 输入缓冲活得更久（crate 根文档不变量 4）。
 pub fn parse_request<'frame>(
@@ -323,7 +323,7 @@ mod tests {
     use super::{
         BlockingTimeout, Command, Owned, ParseError, Request, TransactionControl, parse_request,
     };
-    use crate::command::ErrorReply;
+    use crate::resp::ErrorReply;
 
     /// 把 `"GET key"` 这种写法变成参数列表，让测试矩阵读起来就是线上请求。
     fn words(request: &str) -> Vec<&[u8]> {

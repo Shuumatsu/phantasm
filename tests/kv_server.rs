@@ -610,7 +610,7 @@ fn default_limits_are_self_consistent() {
     assert!(
         limits.per_connection_output_low_watermark < limits.per_connection_output_high_watermark
     );
-    assert!(limits.per_connection_input_limit > phantasm::protocol::MAX_BULK_LENGTH);
+    assert!(limits.per_connection_input_limit > phantasm::resp::wire::MAX_BULK_LENGTH);
     assert!(limits.per_connection_received_buffer_limit > 0);
     assert!(limits.global_output_byte_limit >= limits.per_connection_output_high_watermark);
 }

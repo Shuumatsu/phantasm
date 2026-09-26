@@ -1,6 +1,7 @@
 //! 单连接的会话状态。
 
-use crate::command::{Borrowed, Command, ErrorReply, Owned};
+use super::command::{Borrowed, Command, Owned};
+use super::reply::ErrorReply;
 use crate::config::BackpressureLimits;
 
 /// 事务状态错误。
@@ -154,8 +155,9 @@ mod tests {
     use bytes::Bytes;
 
     use super::{Session, TransactionError};
-    use crate::command::{Borrowed, Command, ErrorReply};
     use crate::config::BackpressureLimits;
+    use crate::resp::ErrorReply;
+    use crate::resp::command::{Borrowed, Command};
 
     const PING: Command<Borrowed<'static>> = Command::Ping { message: None };
 

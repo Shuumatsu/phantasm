@@ -13,7 +13,7 @@ use super::CRLF;
 ///
 /// ```
 /// # use bytes::BytesMut;
-/// # use phantasm::protocol::ResponseEncoder;
+/// # use phantasm::resp::wire::ResponseEncoder;
 /// let mut output = BytesMut::new();
 /// let mut encoder = ResponseEncoder::new(&mut output);
 /// encoder.array_header(2);

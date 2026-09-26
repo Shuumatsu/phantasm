@@ -6,7 +6,7 @@
 //! 2. **不丢不重**：帧的数量与顺序与编码时一致，参数字节逐一相等。
 //! 3. **永不 panic**：任意字节序列只能得到「帧」或「协议错误」，不能崩。
 
-use phantasm::protocol::{AfterFrame, MAX_BULK_LENGTH, RequestAssembler};
+use phantasm::resp::wire::{AfterFrame, MAX_BULK_LENGTH, RequestAssembler};
 use proptest::prelude::*;
 
 fn encode_request(arguments: &[Vec<u8>]) -> Vec<u8> {

@@ -1,6 +1,6 @@
 //! `RequestAssembler` 的行为测试，走的是 server 层会用的公开接口。
 
-use phantasm::protocol::{AfterFrame, MAX_BULK_LENGTH, ProtocolError, RequestAssembler};
+use phantasm::resp::wire::{AfterFrame, MAX_BULK_LENGTH, ProtocolError, RequestAssembler};
 
 fn encode(arguments: &[&[u8]]) -> Vec<u8> {
     let mut encoded = format!("*{}\r\n", arguments.len()).into_bytes();

@@ -1,12 +1,10 @@
-//! 把协议、命令、engine 与 runtime 粘起来的服务层。
+//! 服务层：监听、连接准入与连接生命周期。
 //!
-//! 大部分子模块不接触 IO（outbox、会话、命令执行），只有 [`connection`] 与
-//! [`listen`] 需要 io_uring。
+//! 请求只经 [`crate::resp::handle_request`] 处理，这一层不认识任何具体命令。
+//! outbox 不接触 IO，只有 `connection` 与 `listen` 需要 io_uring。
 
 mod connection;
-mod execute;
 mod listen;
 mod outbox;
-mod session;
 
 pub use listen::Server;

@@ -1,21 +1,14 @@
-//! 命令层错误。
+//! 请求解析错误。
 
 use std::fmt;
 
 use bstr::BStr;
 
-/// 可恢复的错误：回一条错误回复之后连接照常使用。
-///
-/// 回复是 `-<code> <message>\r\n`，`message` 取 [`fmt::Display`]，措辞与 Redis
-/// 一致。
-pub trait ErrorReply: fmt::Display {
-    /// 客户端库据以分类的错误码（`ERR`、`NOPROTO`、`EXECABORT`…）。
-    fn code(&self) -> &'static str;
-}
+use crate::resp::ErrorReply;
 
-/// 请求解析失败。
+/// 请求解析失败——可恢复：回一条错误之后连接照常使用。
 ///
-/// 与 [`ProtocolError`](crate::protocol::ProtocolError) 的区分做进了类型：后者
+/// 与 [`ProtocolError`](crate::resp::wire::ProtocolError) 的区分做进了类型：后者
 /// 意味着字节流已错位，必须关连接。
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ParseError {
@@ -91,7 +84,8 @@ impl fmt::Display for EscapedBytes<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ErrorReply, ParseError};
+    use super::ParseError;
+    use crate::resp::ErrorReply;
 
     #[test]
     fn unknown_command_escapes_and_truncates() {

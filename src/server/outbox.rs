@@ -8,8 +8,8 @@ use std::task::{Context, Poll, Waker};
 
 use bytes::{Bytes, BytesMut};
 
-use super::execute::ReplySink;
-use crate::protocol::ResponseEncoder;
+use crate::resp::ReplySink;
+use crate::resp::wire::ResponseEncoder;
 use crate::runtime::budget::Budget;
 
 /// 读取任务与写出任务之间的响应缓冲，也是两者之间唯一的收尾通道。

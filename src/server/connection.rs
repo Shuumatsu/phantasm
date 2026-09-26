@@ -8,13 +8,12 @@ use std::pin::pin;
 use std::rc::Rc;
 use std::task::Poll;
 
-use super::execute::{Handled, Suspended, handle_request, reply_protocol_error};
 use super::outbox::{Aborted, Outbox};
-use super::session::Session;
 use crate::config::BackpressureLimits;
 use crate::engine::Engine;
 use crate::net::{Receiver, TcpStream};
-use crate::protocol::{AfterFrame, ProtocolError, RequestAssembler, RequestFrame};
+use crate::resp::wire::{AfterFrame, ProtocolError, RequestAssembler, RequestFrame};
+use crate::resp::{Handled, Session, Suspended, handle_request, write_error};
 use crate::runtime::budget::Budget;
 use crate::runtime::executor::{spawn, yield_now};
 use crate::runtime::uring::ProvidedBuffer;
@@ -160,7 +159,7 @@ async fn read_loop(
         ReadEnd::Malformed(error) => {
             tracing::debug!(client_id, %error, "协议错误，回复后关闭连接");
             // 字节流已经错位，回一条错误就必须关连接。
-            reply_protocol_error(&outbox, &error);
+            write_error(&outbox, &error);
             outbox.finish_reading();
         }
         ReadEnd::ReceiveFailed(error) => {
@@ -340,7 +339,7 @@ mod tests {
     use super::{Outbox, Pause, PollBudget, Session, handle_frame};
     use crate::config::BackpressureLimits;
     use crate::engine::Engine;
-    use crate::protocol::RequestAssembler;
+    use crate::resp::wire::RequestAssembler;
     use crate::runtime::budget::Budget;
 
     fn limits(max_frames: usize, max_bytes: usize) -> BackpressureLimits {

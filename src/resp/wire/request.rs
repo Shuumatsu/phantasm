@@ -300,8 +300,8 @@ fn parse_bulk_header(line: &[u8]) -> Result<usize, ProtocolError> {
 #[cfg(test)]
 mod tests {
     use super::{RequestFrameScanner, ScanOutcome, split_frame};
-    use crate::protocol::error::ProtocolError;
-    use crate::protocol::{MAX_ARGUMENT_COUNT, MAX_BULK_LENGTH};
+    use crate::resp::wire::error::ProtocolError;
+    use crate::resp::wire::{MAX_ARGUMENT_COUNT, MAX_BULK_LENGTH};
 
     fn encode(arguments: &[&[u8]]) -> Vec<u8> {
         let mut encoded = format!("*{}\r\n", arguments.len()).into_bytes();

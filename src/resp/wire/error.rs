@@ -1,4 +1,4 @@
-//! 协议层错误。
+//! 线协议错误。
 
 use std::fmt;
 
@@ -6,8 +6,7 @@ use std::fmt;
 ///
 /// 走到这里意味着字节流已经无法再同步（长度头非法、帧类型不认识、缺少 CRLF），
 /// 唯一正确的处理是回一条错误然后关闭连接。可恢复的错误（未知命令、arity 不对、
-/// 类型不匹配）不在这里，见 [`crate::command::ParseError`]——那类错误回完
-/// 之后连接可以继续使用。
+/// 类型不匹配）不在这里——那类错误回完之后连接可以继续使用。
 ///
 /// [`fmt::Display`] 产出的就是要发给客户端的文本，措辞与 Redis 保持一致，
 /// 因为有些客户端会对错误字符串做匹配。
@@ -23,13 +22,13 @@ pub enum ProtocolError {
 
     /// `*` 后面的数字非法（非十进制、溢出、或超出 [`MAX_ARGUMENT_COUNT`] 上限）。
     ///
-    /// [`MAX_ARGUMENT_COUNT`]: crate::protocol::MAX_ARGUMENT_COUNT
+    /// [`MAX_ARGUMENT_COUNT`]: super::MAX_ARGUMENT_COUNT
     #[error("Protocol error: invalid multibulk length")]
     InvalidMultibulkLength,
 
     /// `$` 后面的数字非法（非十进制、为负、溢出、或超出 [`MAX_BULK_LENGTH`] 上限）。
     ///
-    /// [`MAX_BULK_LENGTH`]: crate::protocol::MAX_BULK_LENGTH
+    /// [`MAX_BULK_LENGTH`]: super::MAX_BULK_LENGTH
     #[error("Protocol error: invalid bulk length")]
     InvalidBulkLength,
 
@@ -58,13 +57,11 @@ pub enum ProtocolError {
     #[error("Protocol error: request exceeds the input buffer limit")]
     InputBufferLimitExceeded,
 
-    /// [`split_frame`] 收到的字节不构成一个完整的帧。
+    /// 拆分器收到的字节不构成一个完整的帧。
     ///
     /// 定界器判定完整之后才会调用拆分器，所以这个变体出现就说明两者不一致，
     /// 是 phantasm 自己的 bug。这里仍然返回错误而不是 panic，避免任何形式的
     /// panic-based DoS。
-    ///
-    /// [`split_frame`]: crate::protocol::split_frame
     #[error("Protocol error: truncated frame")]
     TruncatedFrame,
 }
