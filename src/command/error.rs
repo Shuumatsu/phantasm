@@ -4,12 +4,21 @@ use std::fmt;
 
 use bstr::BStr;
 
-/// 命令层错误——全部可恢复：回一条 RESP 错误之后连接可以继续使用。
+/// 可恢复的错误：回一条错误回复之后连接照常使用。
+///
+/// 回复是 `-<code> <message>\r\n`，`message` 取 [`fmt::Display`]，措辞与 Redis
+/// 一致。
+pub trait ErrorReply: fmt::Display {
+    /// 客户端库据以分类的错误码（`ERR`、`NOPROTO`、`EXECABORT`…）。
+    fn code(&self) -> &'static str;
+}
+
+/// 请求解析失败。
 ///
 /// 与 [`ProtocolError`](crate::protocol::ProtocolError) 的区分做进了类型：后者
 /// 意味着字节流已错位，必须关连接。
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum CommandError {
+pub enum ParseError {
     /// 命令名不在支持列表里。
     #[error("unknown command '{name}'")]
     UnknownCommand { name: String },
@@ -33,35 +42,19 @@ pub enum CommandError {
     /// `HELLO` 带了本服务不支持的选项（`AUTH` / `SETNAME`）。
     #[error("Syntax error in HELLO option '{option}'")]
     UnsupportedHelloOption { option: String },
-
-    /// `EXEC` 或 `DISCARD` 时并不在事务里。
-    #[error("{command} without MULTI")]
-    NotInTransaction { command: &'static str },
-
-    /// 事务里又发了 `MULTI`。
-    #[error("MULTI calls can not be nested")]
-    NestedTransaction,
-
-    /// 事务排队期间有命令出错，`EXEC` 因此被拒绝。
-    #[error("Transaction discarded because of previous errors.")]
-    TransactionAborted,
-
-    /// 事务队列超过
-    /// [`BackpressureLimits`](crate::config::BackpressureLimits) 的上限。
-    #[error("transaction queue limit reached")]
-    TransactionQueueFull,
 }
 
-impl CommandError {
-    /// RESP 错误行里的 code，客户端库按它分类。
-    pub fn code(&self) -> &'static str {
+impl ErrorReply for ParseError {
+    fn code(&self) -> &'static str {
         match self {
             Self::UnsupportedProtocolVersion => "NOPROTO",
-            Self::TransactionAborted => "EXECABORT",
             _ => "ERR",
         }
     }
+}
 
+impl ParseError {
+    /// RESP 错误行里的 code，客户端库按它分类。
     pub fn unknown_command(name: &[u8]) -> Self {
         Self::UnknownCommand {
             name: render_untrusted_bytes(name),
@@ -98,15 +91,15 @@ impl fmt::Display for EscapedBytes<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::CommandError;
+    use super::{ErrorReply, ParseError};
 
     #[test]
     fn unknown_command_escapes_and_truncates() {
-        let error = CommandError::unknown_command(b"we\r\nird");
+        let error = ParseError::unknown_command(b"we\r\nird");
         assert_eq!(error.to_string(), r"unknown command 'we\r\nird'");
 
-        let error = CommandError::unknown_command(&[b'x'; 200]);
-        let CommandError::UnknownCommand { name } = &error else {
+        let error = ParseError::unknown_command(&[b'x'; 200]);
+        let ParseError::UnknownCommand { name } = &error else {
             panic!("变体不对")
         };
         assert_eq!(name.len(), 64, "过长的命令名必须截断");
@@ -114,8 +107,7 @@ mod tests {
 
     #[test]
     fn codes_match_redis() {
-        assert_eq!(CommandError::UnsupportedProtocolVersion.code(), "NOPROTO");
-        assert_eq!(CommandError::TransactionAborted.code(), "EXECABORT");
-        assert_eq!(CommandError::NestedTransaction.code(), "ERR");
+        assert_eq!(ParseError::UnsupportedProtocolVersion.code(), "NOPROTO");
+        assert_eq!(ParseError::NegativeTimeout.code(), "ERR");
     }
 }

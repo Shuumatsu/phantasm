@@ -90,7 +90,11 @@ impl KeyValueStore {
     /// 在列表尾部追加。返回追加之后列表的长度。
     ///
     /// 键不存在时按 Redis 语义创建空列表再追加。
-    pub fn push_back(&mut self, key: &[u8], elements: &[&[u8]]) -> Result<usize, WrongType> {
+    pub fn push_back(
+        &mut self,
+        key: &[u8],
+        elements: &[impl AsRef<[u8]>],
+    ) -> Result<usize, WrongType> {
         debug_assert!(!elements.is_empty(), "至少要有一个元素，应由命令层校验");
 
         let list = match self.entries.get_mut(key) {
@@ -111,7 +115,7 @@ impl KeyValueStore {
         };
 
         for element in elements {
-            list.push_back(Bytes::copy_from_slice(element));
+            list.push_back(Bytes::copy_from_slice(element.as_ref()));
         }
         Ok(list.len())
     }

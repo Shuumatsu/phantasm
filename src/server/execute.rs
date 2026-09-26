@@ -2,15 +2,13 @@
 
 use std::time::Instant;
 
-use smallvec::SmallVec;
-
 use super::outbox::Outbox;
-use super::session::Session;
-use crate::command::{Command, CommandError, parse_command};
+use super::session::{Session, TransactionError};
+use crate::command::{Command, ErrorReply, Owned, Payload, Request, TransactionControl};
 use crate::engine::{BlockingPop, Engine, KeyValueStore, PopOrWait};
 use crate::protocol::{ResponseEncoder, SUPPORTED_PROTOCOL_VERSION};
 
-/// 分发一条命令的结果。
+/// 分发一条请求的结果。
 pub enum Dispatched {
     /// 响应已经写进 outbox。
     Responded,
@@ -21,19 +19,23 @@ pub enum Dispatched {
     MustBlock(BlockingPop),
 }
 
-/// 分发一条已校验的命令。
-///
-/// `arguments` 是命令的原始参数，事务排队时要拷贝它们。
+/// 分发一条已校验的请求。
 pub fn dispatch(
-    command: &Command<'_>,
-    arguments: &[&[u8]],
+    request: Request<'_>,
     session: &mut Session,
     engine: &Engine,
     outbox: &Outbox,
 ) -> Dispatched {
-    // 事务控制命令即使在排队期也立即执行，其余一切排队。
-    if session.is_queuing() && !command.name().bypasses_transaction_queue() {
-        match session.enqueue(arguments) {
+    let command = match request {
+        Request::Transaction(control) => {
+            control_transaction(control, session, engine, outbox);
+            return Dispatched::Responded;
+        }
+        Request::Command(command) => command,
+    };
+
+    if session.is_queuing() {
+        match session.enqueue(command) {
             Ok(()) => outbox.write_response(|encoder| encoder.simple_string("QUEUED")),
             Err(error) => write_error(outbox, &error),
         }
@@ -41,10 +43,6 @@ pub fn dispatch(
     }
 
     match command {
-        Command::BeginTransaction => report(outbox, session.begin_transaction()),
-        Command::DiscardTransaction => report(outbox, session.discard_transaction()),
-        Command::CommitTransaction => commit_transaction(session, engine, outbox),
-
         // `BLPOP` 是唯一可能挂起的命令，必须在创建 encoder 之前判定——阻塞时
         // 不写任何响应，而 `ResponseEncoder` 要求恰好写一个顶层值。
         Command::PopFrontBlocking { key, timeout } => {
@@ -64,40 +62,78 @@ pub fn dispatch(
         immediate => {
             let client_id = session.client_id();
             engine.atomically(|store| {
-                outbox.write_response(|encoder| execute(immediate, store, client_id, encoder));
+                outbox.write_response(|encoder| execute(&immediate, store, client_id, encoder));
             });
             Dispatched::Responded
         }
     }
 }
 
-/// 在一个原子单元里执行一条不会挂起的命令。
+/// `MULTI` / `EXEC` / `DISCARD`：即使在排队期也立即执行。
+fn control_transaction(
+    control: TransactionControl,
+    session: &mut Session,
+    engine: &Engine,
+    outbox: &Outbox,
+) {
+    match control {
+        TransactionControl::Begin => report(outbox, session.begin_transaction()),
+        TransactionControl::Discard => report(outbox, session.discard_transaction()),
+        TransactionControl::Commit => match session.commit_transaction() {
+            Ok(queued) => commit(&queued, session.client_id(), engine, outbox),
+            Err(error) => write_error(outbox, &error),
+        },
+    }
+}
+
+/// `EXEC`：整个事务作为一个原子单元执行，整体作为一个数组回复。
+fn commit(queued: &[Command<Owned>], client_id: u64, engine: &Engine, outbox: &Outbox) {
+    engine.atomically(|store| {
+        outbox.write_response(|encoder| {
+            encoder.array_header(queued.len());
+            for command in queued {
+                execute(command, store, client_id, encoder);
+            }
+        });
+    });
+}
+
+/// 把 `Result<(), TransactionError>` 变成 `+OK` 或错误回复。
+fn report(outbox: &Outbox, outcome: Result<(), TransactionError>) {
+    match outcome {
+        Ok(()) => outbox.write_response(|encoder| encoder.simple_string("OK")),
+        Err(error) => write_error(outbox, &error),
+    }
+}
+
+/// 在一个原子单元里执行一条命令。
 ///
 /// `BLPOP` 在这里按**立即语义**处理（空列表回 null），这正是 Redis 对事务内
 /// `BLPOP` 的要求：事务里不能阻塞，否则整个服务会被一条命令卡住。
-fn execute(
-    command: &Command<'_>,
+fn execute<P: Payload>(
+    command: &Command<P>,
     store: &mut KeyValueStore,
     client_id: u64,
     encoder: &mut ResponseEncoder<'_>,
 ) {
     match command {
-        Command::Get { key } => match store.get(key) {
+        Command::Get { key } => match store.get(key.as_ref()) {
             Ok(Some(value)) => encoder.bulk_string(value),
             Ok(None) => encoder.null(),
             Err(_) => write_wrong_type(encoder),
         },
 
         Command::Set { key, value } => {
-            store.set(key, value);
+            store.set(key.as_ref(), value.as_ref());
             encoder.simple_string("OK");
         }
 
         Command::GetMany { keys } => {
+            let keys = keys.as_ref();
             encoder.array_header(keys.len());
-            for key in *keys {
+            for key in keys {
                 // Redis 的 `MGET` 对类型不符的键回 null 而不是报错。
-                match store.get(key) {
+                match store.get(key.as_ref()) {
                     Ok(Some(value)) => encoder.bulk_string(value),
                     Ok(None) | Err(_) => encoder.null(),
                 }
@@ -106,83 +142,48 @@ fn execute(
 
         Command::SetMany { pairs } => {
             // 参数个数由命令层保证为正偶数。
-            for [key, value] in pairs.as_chunks::<2>().0 {
-                store.set(key, value);
+            for [key, value] in pairs.as_ref().as_chunks::<2>().0 {
+                store.set(key.as_ref(), value.as_ref());
             }
             encoder.simple_string("OK");
         }
 
         Command::Delete { keys } => {
             let mut removed = 0;
-            for key in *keys {
-                if store.delete(key) {
+            for key in keys.as_ref() {
+                if store.delete(key.as_ref()) {
                     removed += 1;
                 }
             }
             encoder.integer(removed);
         }
 
-        Command::PushBack { key, elements } => match store.push_back(key, elements) {
-            Ok(length) => encoder.integer(length as i64),
-            Err(_) => write_wrong_type(encoder),
-        },
+        Command::PushBack { key, elements } => {
+            match store.push_back(key.as_ref(), elements.as_ref()) {
+                Ok(length) => encoder.integer(length as i64),
+                Err(_) => write_wrong_type(encoder),
+            }
+        }
 
-        Command::PopFront { key } => match store.pop_front(key) {
+        Command::PopFront { key } => match store.pop_front(key.as_ref()) {
             Ok(Some(element)) => encoder.bulk_string(&element),
             Ok(None) => encoder.null(),
             Err(_) => write_wrong_type(encoder),
         },
 
-        Command::PopFrontBlocking { key, .. } => match store.pop_front(key) {
-            Ok(Some(element)) => write_popped(encoder, key, &element),
+        Command::PopFrontBlocking { key, .. } => match store.pop_front(key.as_ref()) {
+            Ok(Some(element)) => write_popped(encoder, key.as_ref(), &element),
             Ok(None) => encoder.null(),
             Err(_) => write_wrong_type(encoder),
         },
 
         Command::Ping { message } => match message {
             None => encoder.simple_string("PONG"),
-            Some(message) => encoder.bulk_string(message),
+            Some(message) => encoder.bulk_string(message.as_ref()),
         },
 
         Command::Hello { .. } => write_hello(encoder, client_id),
-
-        Command::BeginTransaction | Command::CommitTransaction | Command::DiscardTransaction => {
-            debug_assert!(false, "事务控制命令由 dispatch 处理，不会排进事务队列");
-            encoder.error("ERR", "internal: transaction command reached the executor");
-        }
     }
-}
-
-/// `EXEC`：整个事务作为一个原子单元执行，整体作为一个数组回复。
-fn commit_transaction(session: &mut Session, engine: &Engine, outbox: &Outbox) -> Dispatched {
-    let queued = match session.commit_transaction() {
-        Ok(queued) => queued,
-        Err(error) => {
-            write_error(outbox, &error);
-            return Dispatched::Responded;
-        }
-    };
-
-    let client_id = session.client_id();
-    engine.atomically(|store| {
-        outbox.write_response(|encoder| {
-            encoder.array_header(queued.len());
-            for arguments in &queued {
-                let borrowed: SmallVec<[&[u8]; 4]> =
-                    arguments.iter().map(|argument| &argument[..]).collect();
-                match parse_command(&borrowed) {
-                    Ok(Some(command)) => execute(&command, store, client_id, encoder),
-                    // 排队时已经解析成功过，走不到这里；仍然要写一个值，否则数组
-                    // 的元素数会对不上，客户端的流会错位。
-                    Ok(None) | Err(_) => {
-                        debug_assert!(false, "排队过的命令必须能重新解析");
-                        encoder.error("ERR", "internal: queued command failed to parse");
-                    }
-                }
-            }
-        });
-    });
-    Dispatched::Responded
 }
 
 /// `BLPOP` 成功时的回复：`[键, 元素]`。
@@ -219,16 +220,7 @@ fn write_wrong_type(encoder: &mut ResponseEncoder<'_>) {
     );
 }
 
-/// 把 `Result<(), CommandError>` 变成 `+OK` 或错误回复。
-fn report(outbox: &Outbox, outcome: Result<(), CommandError>) -> Dispatched {
-    match outcome {
-        Ok(()) => outbox.write_response(|encoder| encoder.simple_string("OK")),
-        Err(error) => write_error(outbox, &error),
-    }
-    Dispatched::Responded
-}
-
-pub fn write_error(outbox: &Outbox, error: &CommandError) {
+pub fn write_error(outbox: &Outbox, error: &impl ErrorReply) {
     outbox.write_response(|encoder| encoder.error(error.code(), &error.to_string()));
 }
 
@@ -248,7 +240,7 @@ mod tests {
     use bytes::Bytes;
 
     use super::{Dispatched, dispatch};
-    use crate::command::parse_command;
+    use crate::command::parse_request;
     use crate::config::BackpressureLimits;
     use crate::engine::{Engine, PopOrWait};
     use crate::runtime::budget::Budget;
@@ -309,16 +301,9 @@ mod tests {
         #[track_caller]
         fn dispatch(&mut self, request: &str) -> Dispatched {
             let arguments: Vec<&[u8]> = request.split(' ').map(str::as_bytes).collect();
-            let command = parse_command(&arguments)
-                .expect("测试里的命令应当合法")
-                .expect("测试里的命令非空");
-            dispatch(
-                &command,
-                &arguments,
-                &mut self.session,
-                &self.engine,
-                &self.outbox,
-            )
+            let (name, rest) = arguments.split_first().expect("测试里的命令非空");
+            let request = parse_request(name, rest).expect("测试里的命令应当合法");
+            dispatch(request, &mut self.session, &self.engine, &self.outbox)
         }
     }
 

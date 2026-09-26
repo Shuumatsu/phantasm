@@ -83,16 +83,6 @@ impl CommandName {
             Self::Hello => "hello",
         }
     }
-
-    /// `MULTI` 之后是否仍然立即执行。
-    ///
-    /// 事务控制命令自身立即执行，其余一切排队并回 `+QUEUED`。
-    pub fn bypasses_transaction_queue(self) -> bool {
-        matches!(
-            self,
-            Self::BeginTransaction | Self::CommitTransaction | Self::DiscardTransaction
-        )
-    }
 }
 
 #[cfg(test)]

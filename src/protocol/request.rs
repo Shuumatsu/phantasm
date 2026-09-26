@@ -22,7 +22,7 @@ const INLINE_ARGUMENT_CAPACITY: usize = 4;
 /// `*` 或 `$` + 最多 20 位数字 + CRLF，留余量。在此长度内找不到 CRLF 即非法输入。
 const MAX_HEADER_LINE_LENGTH: usize = 32;
 
-/// 一个请求帧：一串指向输入缓冲的参数切片。
+/// 一个请求帧：一串指向输入缓冲的参数切片，至少一个。
 ///
 /// 生命周期 `'input` 绑定到承载字节的缓冲（io_uring 的 provided buffer，或连接
 /// 的残留拼接缓冲）。编译器因此保证帧不会被存进 [`crate::engine`]——需要长期持有
@@ -48,9 +48,13 @@ impl<'input> RequestFrame<'input> {
         &self.arguments
     }
 
-    /// `*0\r\n` 这种空帧。Redis 消费掉、不执行、不回复，本服务照做。
-    pub fn is_empty(&self) -> bool {
-        self.arguments.is_empty()
+    /// 第一个参数（命令名）与其余参数。
+    pub fn split_first(&self) -> (&'input [u8], &[&'input [u8]]) {
+        let (first, rest) = self
+            .arguments
+            .split_first()
+            .expect("空帧不构造 RequestFrame");
+        (*first, rest)
     }
 }
 
@@ -175,11 +179,13 @@ impl RequestFrameScanner {
 
 /// 把一个已定界的完整帧拆成参数切片。
 ///
+/// `*0\r\n` 这种空帧返回 `None`：Redis 消费掉、不执行、不回复，本服务照做。
+///
 /// `frame_bytes` 必须恰好是 [`RequestFrameScanner::scan`] 报告的
 /// `Complete { frame_len }` 那一段。不是则返回
 /// [`ProtocolError::TruncatedFrame`]——定界器与拆分器不一致属于 bug，但返回
 /// 错误而不是 panic，以免成为可被触发的崩溃点。
-pub(crate) fn split_frame(frame_bytes: &[u8]) -> Result<RequestFrame<'_>, ProtocolError> {
+pub(crate) fn split_frame(frame_bytes: &[u8]) -> Result<Option<RequestFrame<'_>>, ProtocolError> {
     let mut cursor = 0;
 
     let header = read_header_line(frame_bytes, cursor)?.ok_or(ProtocolError::TruncatedFrame)?;
@@ -216,7 +222,7 @@ pub(crate) fn split_frame(frame_bytes: &[u8]) -> Result<RequestFrame<'_>, Protoc
         // 定界器给的长度和拆分器走出来的长度不一致。
         return Err(ProtocolError::TruncatedFrame);
     }
-    Ok(RequestFrame { arguments })
+    Ok((!arguments.is_empty()).then_some(RequestFrame { arguments }))
 }
 
 struct HeaderLine<'input> {
@@ -466,27 +472,27 @@ mod tests {
     #[test]
     fn splits_arguments_as_borrowed_slices() {
         let wire = encode(&[b"MSET", b"a", b"1"]);
-        let frame = split_frame(&wire).unwrap();
+        let frame = split_frame(&wire).unwrap().unwrap();
 
         assert_eq!(frame.argument_count(), 3);
         assert_eq!(frame.arguments(), [&b"MSET"[..], b"a", b"1"]);
         assert_eq!(frame.argument(0), Some(&b"MSET"[..]));
         assert_eq!(frame.argument(3), None);
-        assert!(!frame.is_empty());
+        assert_eq!(frame.split_first(), (&b"MSET"[..], &[&b"a"[..], b"1"][..]));
     }
 
     #[test]
     fn splits_arguments_containing_arbitrary_bytes() {
         let payload: &[u8] = b"we\r\n ird\x00";
         let wire = encode(&[b"SET", payload, b""]);
-        let frame = split_frame(&wire).unwrap();
+        let frame = split_frame(&wire).unwrap().unwrap();
         assert_eq!(frame.arguments(), [&b"SET"[..], payload, b""]);
     }
 
     #[test]
-    fn empty_array_header_splits_into_an_empty_frame() {
-        assert!(split_frame(b"*0\r\n").unwrap().is_empty());
-        assert!(split_frame(b"*-1\r\n").unwrap().is_empty());
+    fn empty_array_header_splits_into_no_frame() {
+        assert!(split_frame(b"*0\r\n").unwrap().is_none());
+        assert!(split_frame(b"*-1\r\n").unwrap().is_none());
     }
 
     #[test]

@@ -132,10 +132,9 @@ where
         let frame_bytes = &input[consumed..consumed + frame_len];
         consumed += frame_len;
 
-        let frame = split_frame(frame_bytes)?;
-        if frame.is_empty() {
+        let Some(frame) = split_frame(frame_bytes)? else {
             continue;
-        }
+        };
 
         frames_handled += 1;
         if handle(frame) == AfterFrame::Pause {

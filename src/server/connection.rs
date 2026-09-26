@@ -11,7 +11,7 @@ use std::task::Poll;
 use super::execute::{Dispatched, dispatch, write_blocking_pop_reply, write_error};
 use super::outbox::{Aborted, Outbox};
 use super::session::Session;
-use crate::command::parse_command;
+use crate::command::parse_request;
 use crate::config::BackpressureLimits;
 use crate::engine::{BlockingPop, Engine};
 use crate::net::{Receiver, TcpStream};
@@ -298,20 +298,16 @@ fn handle_frame(
     budget: &mut PollBudget,
     pause: &mut Option<Pause>,
 ) -> AfterFrame {
-    let arguments = frame.arguments();
+    let (name, arguments) = frame.split_first();
 
-    match parse_command(arguments) {
-        // 装配器已经过滤掉空帧，这里只是把类型对齐。
-        Ok(None) => return AfterFrame::Continue,
+    match parse_request(name, arguments) {
         Err(error) => {
             write_error(outbox, &error);
             // 排队期出错必须让 `EXEC` 整体拒绝，而不是执行剩下那些。
             session.note_queueing_error();
         }
-        Ok(Some(command)) => {
-            if let Dispatched::MustBlock(blocking) =
-                dispatch(&command, arguments, session, engine, outbox)
-            {
+        Ok(request) => {
+            if let Dispatched::MustBlock(blocking) = dispatch(request, session, engine, outbox) {
                 *pause = Some(Pause::Blocking(blocking));
                 return AfterFrame::Pause;
             }

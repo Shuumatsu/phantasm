@@ -1,16 +1,36 @@
 //! 单连接的会话状态。
 
-use bytes::Bytes;
-use smallvec::SmallVec;
-
-use crate::command::CommandError;
+use crate::command::{Borrowed, Command, ErrorReply, Owned};
 use crate::config::BackpressureLimits;
 
-/// 事务里排队的一条命令。
-///
-/// 参数必须拷贝成拥有所有权的形式：请求帧借用的是输入缓冲，而排队的命令要活到
-/// `EXEC`，那时缓冲早已归还（crate 根文档不变量 4）。
-pub type QueuedArguments = SmallVec<[Bytes; 4]>;
+/// 事务状态错误。
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum TransactionError {
+    /// `EXEC` 或 `DISCARD` 时并不在事务里。
+    #[error("{command} without MULTI")]
+    NotInTransaction { command: &'static str },
+
+    /// 事务里又发了 `MULTI`。
+    #[error("MULTI calls can not be nested")]
+    Nested,
+
+    /// 事务排队期间有命令出错，`EXEC` 因此被拒绝。
+    #[error("Transaction discarded because of previous errors.")]
+    Aborted,
+
+    /// 事务队列超过 [`BackpressureLimits`] 的上限。
+    #[error("transaction queue limit reached")]
+    QueueFull,
+}
+
+impl ErrorReply for TransactionError {
+    fn code(&self) -> &'static str {
+        match self {
+            Self::Aborted => "EXECABORT",
+            _ => "ERR",
+        }
+    }
+}
 
 /// 单连接的会话状态。
 ///
@@ -34,7 +54,7 @@ enum Transaction {
     Inactive,
     /// `MULTI` 之后：命令排队并回 `+QUEUED`。
     Queuing {
-        commands: Vec<QueuedArguments>,
+        commands: Vec<Command<Owned>>,
         queued_bytes: usize,
         /// 排队期间有命令出错，`EXEC` 必须整体拒绝。
         aborted: bool,
@@ -61,9 +81,9 @@ impl Session {
     }
 
     /// `MULTI`
-    pub fn begin_transaction(&mut self) -> Result<(), CommandError> {
+    pub fn begin_transaction(&mut self) -> Result<(), TransactionError> {
         if self.is_queuing() {
-            return Err(CommandError::NestedTransaction);
+            return Err(TransactionError::Nested);
         }
         self.transaction = Transaction::Queuing {
             commands: Vec::new(),
@@ -75,8 +95,10 @@ impl Session {
 
     /// 把一条命令排进事务队列。
     ///
-    /// 超限时标记中止而不只是回错误：截断的事务比拒绝执行的事务危险得多。
-    pub fn enqueue(&mut self, arguments: &[&[u8]]) -> Result<(), CommandError> {
+    /// 命令拷贝成拥有所有权的形式：请求帧借用的是输入缓冲，而排队的命令要活到
+    /// `EXEC`，那时缓冲早已归还（crate 根文档不变量 4）。超限时标记中止而不只是
+    /// 回错误：截断的事务比拒绝执行的事务危险得多。
+    pub fn enqueue(&mut self, command: Command<Borrowed<'_>>) -> Result<(), TransactionError> {
         let Transaction::Queuing {
             commands,
             queued_bytes,
@@ -84,23 +106,18 @@ impl Session {
         } = &mut self.transaction
         else {
             debug_assert!(false, "不在事务里却要求排队");
-            return Err(CommandError::NotInTransaction { command: "MULTI" });
+            return Err(TransactionError::NotInTransaction { command: "MULTI" });
         };
 
-        let size: usize = arguments.iter().map(|argument| argument.len()).sum();
+        let size = command.payload_len();
         if commands.len() >= self.queued_command_limit
             || *queued_bytes + size > self.queued_byte_limit
         {
             *aborted = true;
-            return Err(CommandError::TransactionQueueFull);
+            return Err(TransactionError::QueueFull);
         }
 
-        commands.push(
-            arguments
-                .iter()
-                .map(|a| Bytes::copy_from_slice(a))
-                .collect(),
-        );
+        commands.push(command.into_owned());
         *queued_bytes += size;
         Ok(())
     }
@@ -113,19 +130,19 @@ impl Session {
     }
 
     /// `EXEC`：取出排队的命令，会话回到非事务状态。
-    pub fn commit_transaction(&mut self) -> Result<Vec<QueuedArguments>, CommandError> {
+    pub fn commit_transaction(&mut self) -> Result<Vec<Command<Owned>>, TransactionError> {
         let taken = std::mem::take(&mut self.transaction);
         match taken {
-            Transaction::Inactive => Err(CommandError::NotInTransaction { command: "EXEC" }),
-            Transaction::Queuing { aborted: true, .. } => Err(CommandError::TransactionAborted),
+            Transaction::Inactive => Err(TransactionError::NotInTransaction { command: "EXEC" }),
+            Transaction::Queuing { aborted: true, .. } => Err(TransactionError::Aborted),
             Transaction::Queuing { commands, .. } => Ok(commands),
         }
     }
 
     /// `DISCARD`
-    pub fn discard_transaction(&mut self) -> Result<(), CommandError> {
+    pub fn discard_transaction(&mut self) -> Result<(), TransactionError> {
         if !self.is_queuing() {
-            return Err(CommandError::NotInTransaction { command: "DISCARD" });
+            return Err(TransactionError::NotInTransaction { command: "DISCARD" });
         }
         self.transaction = Transaction::Inactive;
         Ok(())
@@ -134,9 +151,13 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
-    use super::Session;
-    use crate::command::CommandError;
+    use bytes::Bytes;
+
+    use super::{Session, TransactionError};
+    use crate::command::{Borrowed, Command, ErrorReply};
     use crate::config::BackpressureLimits;
+
+    const PING: Command<Borrowed<'static>> = Command::Ping { message: None };
 
     fn session() -> Session {
         Session::new(1, &BackpressureLimits::default())
@@ -154,13 +175,26 @@ mod tests {
         session.begin_transaction().unwrap();
         assert!(session.is_queuing());
 
-        session.enqueue(&[b"SET", b"a", b"1"]).unwrap();
-        session.enqueue(&[b"GET", b"a"]).unwrap();
+        session
+            .enqueue(Command::Set {
+                key: b"a",
+                value: b"1",
+            })
+            .unwrap();
+        session.enqueue(Command::Get { key: b"a" }).unwrap();
 
-        let queued = session.commit_transaction().unwrap();
-        assert_eq!(queued.len(), 2);
-        assert_eq!(&queued[0][0][..], b"SET");
-        assert_eq!(&queued[1][0][..], b"GET");
+        assert_eq!(
+            session.commit_transaction().unwrap(),
+            [
+                Command::Set {
+                    key: Bytes::from_static(b"a"),
+                    value: Bytes::from_static(b"1"),
+                },
+                Command::Get {
+                    key: Bytes::from_static(b"a"),
+                },
+            ]
+        );
         assert!(!session.is_queuing(), "EXEC 之后回到非事务状态");
     }
 
@@ -175,10 +209,7 @@ mod tests {
     fn nested_multi_is_rejected() {
         let mut session = session();
         session.begin_transaction().unwrap();
-        assert_eq!(
-            session.begin_transaction(),
-            Err(CommandError::NestedTransaction)
-        );
+        assert_eq!(session.begin_transaction(), Err(TransactionError::Nested));
         assert!(session.is_queuing(), "被拒的 MULTI 不能破坏已有事务");
     }
 
@@ -187,11 +218,11 @@ mod tests {
         let mut session = session();
         assert_eq!(
             session.commit_transaction(),
-            Err(CommandError::NotInTransaction { command: "EXEC" })
+            Err(TransactionError::NotInTransaction { command: "EXEC" })
         );
         assert_eq!(
             session.discard_transaction(),
-            Err(CommandError::NotInTransaction { command: "DISCARD" })
+            Err(TransactionError::NotInTransaction { command: "DISCARD" })
         );
     }
 
@@ -199,13 +230,13 @@ mod tests {
     fn discard_drops_the_queue() {
         let mut session = session();
         session.begin_transaction().unwrap();
-        session.enqueue(&[b"SET", b"a", b"1"]).unwrap();
+        session.enqueue(PING).unwrap();
         session.discard_transaction().unwrap();
 
         assert!(!session.is_queuing());
         assert_eq!(
             session.commit_transaction(),
-            Err(CommandError::NotInTransaction { command: "EXEC" })
+            Err(TransactionError::NotInTransaction { command: "EXEC" })
         );
     }
 
@@ -214,11 +245,11 @@ mod tests {
         // Redis 语义：排队期出过错的事务必须整体拒绝，而不是执行剩下那些。
         let mut session = session();
         session.begin_transaction().unwrap();
-        session.enqueue(&[b"SET", b"a", b"1"]).unwrap();
+        session.enqueue(PING).unwrap();
         session.note_queueing_error();
 
         let error = session.commit_transaction().unwrap_err();
-        assert_eq!(error, CommandError::TransactionAborted);
+        assert_eq!(error, TransactionError::Aborted);
         assert_eq!(error.code(), "EXECABORT");
         assert!(!session.is_queuing(), "被拒的 EXEC 同样结束事务");
     }
@@ -231,16 +262,13 @@ mod tests {
         };
         let mut session = Session::new(1, &limits);
         session.begin_transaction().unwrap();
-        session.enqueue(&[b"PING"]).unwrap();
-        session.enqueue(&[b"PING"]).unwrap();
-        assert_eq!(
-            session.enqueue(&[b"PING"]),
-            Err(CommandError::TransactionQueueFull)
-        );
+        session.enqueue(PING).unwrap();
+        session.enqueue(PING).unwrap();
+        assert_eq!(session.enqueue(PING), Err(TransactionError::QueueFull));
 
         assert_eq!(
             session.commit_transaction(),
-            Err(CommandError::TransactionAborted),
+            Err(TransactionError::Aborted),
             "截断的事务比拒绝执行的事务危险得多"
         );
     }
@@ -254,22 +282,34 @@ mod tests {
         let mut session = Session::new(1, &limits);
         session.begin_transaction().unwrap();
         assert_eq!(
-            session.enqueue(&[b"SET", b"key", b"a-long-enough-value"]),
-            Err(CommandError::TransactionQueueFull)
+            session.enqueue(Command::Set {
+                key: b"key",
+                value: b"a-long-enough-value",
+            }),
+            Err(TransactionError::QueueFull)
         );
     }
 
     #[test]
-    fn queued_arguments_are_owned_copies() {
+    fn queued_commands_are_owned_copies() {
         // 请求帧借用的是输入缓冲，排队的命令必须活到 EXEC。
         let mut session = session();
         session.begin_transaction().unwrap();
         {
-            let scratch = b"SET key value".to_vec();
-            let arguments: Vec<&[u8]> = scratch.split(|byte| *byte == b' ').collect();
-            session.enqueue(&arguments).unwrap();
+            let scratch = b"keyvalue".to_vec();
+            session
+                .enqueue(Command::Set {
+                    key: &scratch[..3],
+                    value: &scratch[3..],
+                })
+                .unwrap();
         }
-        let queued = session.commit_transaction().unwrap();
-        assert_eq!(&queued[0][2][..], b"value");
+        assert_eq!(
+            session.commit_transaction().unwrap(),
+            [Command::Set {
+                key: Bytes::from_static(b"key"),
+                value: Bytes::from_static(b"value"),
+            }]
+        );
     }
 }
