@@ -317,17 +317,11 @@ fn handle_frame(
 
     match parse_command(arguments) {
         // 装配器已经过滤掉空帧，这里只是把类型对齐。
-        Ok(None) => AfterFrame::Continue,
+        Ok(None) => return AfterFrame::Continue,
         Err(error) => {
             write_error(outbox, &error);
             // 排队期出错必须让 `EXEC` 整体拒绝，而不是执行剩下那些。
             session.note_queueing_error();
-            // 错误也要计入预算：一百万条未知命令同样能独占 CPU。
-            if budget.consume_frame(outbox.buffered_bytes()) {
-                *pause = Some(Pause::Budget);
-                return AfterFrame::Pause;
-            }
-            AfterFrame::Continue
         }
         Ok(Some(command)) => {
             let dispatched = dispatch(&command, arguments, session, context, outbox);
@@ -338,17 +332,15 @@ fn handle_frame(
                 *pause = Some(Pause::Blocking { key, timeout });
                 return AfterFrame::Pause;
             }
-
-            let limits = context.limits();
-            if outbox.buffered_bytes() >= limits.max_response_bytes_per_poll
-                || outbox.is_saturated()
-            {
-                *pause = Some(Pause::Budget);
-                return AfterFrame::Pause;
-            }
-            AfterFrame::Continue
         }
     }
+
+    // 出错的帧同样计入：一百万条未知命令也能独占 CPU。
+    if budget.consume_frame(outbox.buffered_bytes()) || outbox.is_saturated() {
+        *pause = Some(Pause::Budget);
+        return AfterFrame::Pause;
+    }
+    AfterFrame::Continue
 }
 
 /// 把累积的响应冲出去；发送失败就中止连接。
@@ -377,8 +369,12 @@ async fn write_responses(stream: &TcpStream, outbox: &Outbox) -> io::Result<()> 
 
 #[cfg(test)]
 mod tests {
-    use super::PollBudget;
+    use std::rc::Rc;
+
+    use super::{ExecutionContext, Outbox, Pause, PollBudget, Session, handle_frame};
     use crate::config::BackpressureLimits;
+    use crate::protocol::RequestAssembler;
+    use crate::runtime::budget::Budget;
 
     fn limits(max_frames: usize, max_bytes: usize) -> BackpressureLimits {
         BackpressureLimits {
@@ -404,6 +400,37 @@ mod tests {
         // 反过来：一条 64 MiB 的响应必须在条数预算耗尽之前就让出。
         let mut budget = PollBudget::new(&limits(64, 256 * 1024));
         assert!(budget.consume_frame(64 * 1024 * 1024));
+    }
+
+    #[test]
+    fn successfully_executed_frames_consume_the_frame_budget() {
+        let limits = limits(4, 1 << 20);
+        let context = ExecutionContext::new(limits.clone());
+        let outbox = Outbox::new(
+            Rc::new(Budget::new(1 << 20, 1 << 19)),
+            Rc::new(Budget::new(1 << 24, 1 << 23)),
+        );
+        let mut session = Session::new(1);
+        let mut assembler = RequestAssembler::new(limits.per_connection_input_limit);
+        let mut budget = PollBudget::new(&limits);
+        let mut pause = None;
+
+        let pipeline = b"*2\r\n$3\r\nGET\r\n$6\r\nabsent\r\n".repeat(10);
+        let handled = assembler
+            .accept(&pipeline, |frame| {
+                handle_frame(
+                    frame,
+                    &mut session,
+                    &context,
+                    &outbox,
+                    &mut budget,
+                    &mut pause,
+                )
+            })
+            .unwrap();
+
+        assert_eq!(handled, 4, "第四帧用完条数预算后必须停下");
+        assert!(matches!(pause, Some(Pause::Budget)));
     }
 
     #[test]
