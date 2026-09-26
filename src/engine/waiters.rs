@@ -1,4 +1,4 @@
-//! `BLPOP` 的等待者登记表。
+//! 阻塞弹出的等待者登记表。
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
@@ -10,23 +10,21 @@ use std::time::Instant;
 
 use bytes::Bytes;
 
+use super::store::KeyValueStore;
 use crate::runtime::timers::{Sleep, sleep_until};
-use crate::store::KeyValueStore;
 
-/// 按键组织的 `BLPOP` 等待队列。
+/// 按键组织的等待队列。
 ///
 /// 队列内按阻塞先后排序：Redis 语义要求最早阻塞的客户端最先拿到元素。
 #[derive(Debug, Default)]
-pub struct ListWaiterRegistry {
+pub(super) struct ListWaiters {
     by_key: HashMap<Bytes, VecDeque<Rc<ListWaiter>>>,
 }
 
-impl ListWaiterRegistry {
-    /// 登记一个等待者。
-    ///
-    /// 调用前必须已经确认列表为空——否则应当走 `LPOP` 的快路径直接返回。
-    pub fn block_on_key(
-        registry: &Rc<RefCell<Self>>,
+impl ListWaiters {
+    /// 登记一个等待者。调用方必须已经确认列表为空，且两者之间没有别的操作。
+    pub(super) fn register(
+        waiters: &Rc<RefCell<Self>>,
         key: &[u8],
         deadline: Option<Instant>,
     ) -> BlockingPop {
@@ -38,7 +36,7 @@ impl ListWaiterRegistry {
 
         // 阻塞路径不是热路径（客户端正在等），一次键拷贝无关紧要。
         let key = Bytes::copy_from_slice(key);
-        registry
+        waiters
             .borrow_mut()
             .by_key
             .entry(key.clone())
@@ -46,7 +44,7 @@ impl ListWaiterRegistry {
             .push_back(Rc::clone(&waiter));
 
         BlockingPop {
-            registry: Rc::clone(registry),
+            waiters: Rc::clone(waiters),
             key,
             waiter,
             deadline: deadline.map(sleep_until),
@@ -55,10 +53,8 @@ impl ListWaiterRegistry {
 
     /// 把 `key` 上现有的元素依次交给等待最久的客户端。
     ///
-    /// 在命令（或整个 `EXEC`）执行完之后调用，而不是在 `RPUSH` 内部立刻调用。
-    /// 否则 `MULTI; RPUSH k a; LPOP k; EXEC` 里阻塞的客户端会抢在事务自己的
-    /// `LPOP` 之前拿到元素。
-    pub fn hand_off(&mut self, key: &[u8], store: &mut KeyValueStore) {
+    /// 幂等：没有等待者或列表已空时什么也不做，重复交接同一个键无害。
+    pub(super) fn hand_off(&mut self, key: &[u8], store: &mut KeyValueStore) {
         let Some(queue) = self.by_key.get_mut(key) else {
             return;
         };
@@ -69,8 +65,7 @@ impl ListWaiterRegistry {
                 continue;
             }
             // 先确认有元素再摘等待者，否则会把元素弹出来又没人接收。
-            // 键被 `SET` 改成 string 时返回 WRONGTYPE，等待者继续阻塞——与
-            // Redis 一致。
+            // 键被改成 string 时弹出报类型不符，等待者继续阻塞——与 Redis 一致。
             let Ok(Some(element)) = store.pop_front(key) else {
                 break;
             };
@@ -85,7 +80,7 @@ impl ListWaiterRegistry {
 
     /// 当前登记的键数。用于断言等待者不会泄漏。
     #[cfg(test)]
-    pub fn tracked_key_count(&self) -> usize {
+    pub(super) fn tracked_key_count(&self) -> usize {
         self.by_key.len()
     }
 
@@ -103,10 +98,10 @@ impl ListWaiterRegistry {
 /// 一个正在等某个列表变为非空的客户端。
 #[derive(Debug)]
 struct ListWaiter {
-    /// `RPUSH` 把元素**直接**塞进这里再唤醒。
+    /// 交接时把元素**直接**塞进这里再唤醒。
     ///
-    /// 如果改成"唤醒后让它自己去 `LPOP`"，被唤醒的客户端会与其他客户端的
-    /// `LPOP` 竞争同一个元素：既需要重试循环，也破坏了 FIFO 公平。
+    /// 如果改成"唤醒后让它自己去弹出"，被唤醒的客户端会与其他客户端的弹出竞争
+    /// 同一个元素：既需要重试循环，也破坏了 FIFO 公平。
     delivered: RefCell<Option<Bytes>>,
     waker: RefCell<Option<Waker>>,
     /// 等待者已放弃（超时或连接关闭）。
@@ -123,7 +118,7 @@ impl ListWaiter {
     }
 }
 
-/// `BLPOP` 的等待 future。
+/// 阻塞弹出的等待 future。drop 即注销。
 ///
 /// 超时直接内置而不用组合子：一个状态机比"race 两个 future"少一层，而且能明确
 /// 表达"同一时刻既送到了元素又到了超时，元素优先"这条语义。
@@ -135,11 +130,18 @@ impl ListWaiter {
 /// 的输出缓冲之后，客户端断开同样会让它一起没。非事务性的阻塞弹出无法避免这个
 /// 窗口。
 pub struct BlockingPop {
-    registry: Rc<RefCell<ListWaiterRegistry>>,
+    waiters: Rc<RefCell<ListWaiters>>,
     key: Bytes,
     waiter: Rc<ListWaiter>,
-    /// `None` 表示 `timeout 0`，一直等。
+    /// `None` 表示一直等。
     deadline: Option<Sleep>,
+}
+
+impl BlockingPop {
+    /// 等在哪个键上。
+    pub fn key(&self) -> &Bytes {
+        &self.key
+    }
 }
 
 impl Future for BlockingPop {
@@ -166,10 +168,10 @@ impl Future for BlockingPop {
 impl Drop for BlockingPop {
     fn drop(&mut self) {
         self.waiter.abandoned.set(true);
-        // 主动摘除而不只是打标记：否则客户端反复对随机键 `BLPOP` 再断开，就能
-        // 让登记表无界增长。标记仍然要打——万一这里借不到，交接时还能跳过。
-        if let Ok(mut registry) = self.registry.try_borrow_mut() {
-            registry.remove_waiter(&self.key, &self.waiter);
+        // 主动摘除而不只是打标记：否则客户端反复对随机键阻塞再断开，就能让登记表
+        // 无界增长。标记仍然要打——万一这里借不到，交接时还能跳过。
+        if let Ok(mut waiters) = self.waiters.try_borrow_mut() {
+            waiters.remove_waiter(&self.key, &self.waiter);
         }
     }
 }
@@ -182,12 +184,12 @@ mod tests {
 
     use bytes::Bytes;
 
-    use super::ListWaiterRegistry;
+    use super::ListWaiters;
+    use crate::engine::KeyValueStore;
     use crate::runtime::executor::{run_ready_tasks, spawn};
     use crate::runtime::timers::wake_expired;
-    use crate::store::KeyValueStore;
 
-    type Registry = Rc<RefCell<ListWaiterRegistry>>;
+    type Registry = Rc<RefCell<ListWaiters>>;
     /// 各等待者拿到的结果，按恢复顺序记录。
     type Outcomes = Rc<RefCell<Vec<(&'static str, Option<Bytes>)>>>;
 
@@ -207,7 +209,7 @@ mod tests {
         key: &[u8],
         deadline: Option<Instant>,
     ) {
-        let blocking = ListWaiterRegistry::block_on_key(registry, key, deadline);
+        let blocking = ListWaiters::register(registry, key, deadline);
         let outcomes = Rc::clone(outcomes);
         spawn(async move {
             let element = blocking.await;
@@ -308,7 +310,7 @@ mod tests {
         let mut store = KeyValueStore::new();
 
         // 先排在队首，再注销——读取任务放弃等待时就是这个形态。
-        let abandoning = ListWaiterRegistry::block_on_key(&registry, b"list", None);
+        let abandoning = ListWaiters::register(&registry, b"list", None);
         block(&registry, &outcomes, "next", b"list", None);
         drop(abandoning);
 
@@ -344,11 +346,7 @@ mod tests {
         // 对一堆随机键阻塞再断开——这是最容易撑爆登记表的形态。
         for index in 0..64 {
             let key = format!("key-{index}");
-            drop(ListWaiterRegistry::block_on_key(
-                &registry,
-                key.as_bytes(),
-                None,
-            ));
+            drop(ListWaiters::register(&registry, key.as_bytes(), None));
         }
         assert_eq!(
             registry.borrow().tracked_key_count(),

@@ -18,7 +18,7 @@ bytes = "1.12"                                       # store 里的 owned 字节
 smallvec = { version = "1.16", features = ["union"] } # 命令参数的栈上小向量
 memchr = "2.8"                                        # SIMD 扫描 CRLF
 itoa = "1.0"                                          # 整数 -> ASCII，无分配
-foldhash = "0.2"                                      # store 的哈希器（见 store/mod.rs 的权衡说明）
+foldhash = "0.2"                                      # store 的哈希器（见 engine/store.rs 的权衡说明）
 thiserror = "2.0"                                     # 错误类型派生
 async-task = "4.7"                                    # 任务分配与 waker（runtime::executor）
 bstr = "1.13"                                         # 字节串的人类可读 Debug/Display

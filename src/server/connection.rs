@@ -7,18 +7,13 @@ use std::ops::ControlFlow;
 use std::pin::pin;
 use std::rc::Rc;
 use std::task::Poll;
-use std::time::Instant;
 
-use bytes::Bytes;
-
-use super::execute::{
-    Dispatched, ExecutionContext, dispatch, write_blocking_pop_reply, write_error,
-};
-use super::list_waiters::ListWaiterRegistry;
+use super::execute::{Dispatched, dispatch, write_blocking_pop_reply, write_error};
 use super::outbox::{Aborted, Outbox};
 use super::session::Session;
-use crate::command::{BlockingTimeout, parse_command};
+use crate::command::parse_command;
 use crate::config::BackpressureLimits;
+use crate::engine::{BlockingPop, Engine};
 use crate::net::{Receiver, TcpStream};
 use crate::protocol::{AfterFrame, ProtocolError, RequestAssembler, RequestFrame};
 use crate::runtime::budget::Budget;
@@ -28,7 +23,8 @@ use crate::runtime::uring::ProvidedBuffer;
 /// 一条连接的运行参数。
 pub struct ConnectionSetup {
     pub stream: TcpStream,
-    pub context: Rc<ExecutionContext>,
+    pub engine: Rc<Engine>,
+    pub limits: Rc<BackpressureLimits>,
     pub outbox: Outbox,
     pub client_id: u64,
     /// 连接名额，两个任务都持有，最后一个退出时归还。
@@ -74,7 +70,8 @@ impl Drop for ConnectionSlot {
 pub fn serve(setup: ConnectionSetup) {
     let ConnectionSetup {
         stream,
-        context,
+        engine,
+        limits,
         outbox,
         client_id,
         slot,
@@ -87,7 +84,7 @@ pub fn serve(setup: ConnectionSetup) {
         Rc::clone(&slot),
     ))
     .detach();
-    spawn(read_loop(stream, context, outbox, client_id, slot)).detach();
+    spawn(read_loop(stream, engine, limits, outbox, client_id, slot)).detach();
 }
 
 /// 单轮轮询内的处理预算。
@@ -119,11 +116,8 @@ enum Pause {
     /// 单轮预算用完。让出 CPU 是连接之间唯一的公平机制——内存限额挡不住
     /// "一个连接的百万条流水线在一次轮询里跑完"。
     Budget,
-    /// `BLPOP` 需要等待。同步的帧处理回调没法 await，所以交回这里。
-    Blocking {
-        key: Bytes,
-        timeout: BlockingTimeout,
-    },
+    /// `BLPOP` 已登记等待。同步的帧处理回调没法 await，所以交回这里。
+    Blocking(BlockingPop),
 }
 
 /// 读取任务为什么停下。
@@ -153,12 +147,13 @@ impl From<Aborted> for ReadEnd {
 /// 读取并执行，停下后按原因收尾。
 async fn read_loop(
     stream: Rc<TcpStream>,
-    context: Rc<ExecutionContext>,
+    engine: Rc<Engine>,
+    limits: Rc<BackpressureLimits>,
     outbox: Outbox,
     client_id: u64,
     _slot: Rc<ConnectionSlot>,
 ) {
-    let Err(end) = Reader::new(&stream, &context, &outbox, client_id)
+    let Err(end) = Reader::new(&stream, &engine, &limits, &outbox, client_id)
         .run()
         .await;
     match end {
@@ -182,23 +177,25 @@ struct Reader<'connection> {
     receiver: Receiver<'connection>,
     assembler: RequestAssembler,
     session: Session,
-    context: &'connection ExecutionContext,
+    engine: &'connection Engine,
+    limits: &'connection BackpressureLimits,
     outbox: &'connection Outbox,
 }
 
 impl<'connection> Reader<'connection> {
     fn new(
         stream: &'connection TcpStream,
-        context: &'connection ExecutionContext,
+        engine: &'connection Engine,
+        limits: &'connection BackpressureLimits,
         outbox: &'connection Outbox,
         client_id: u64,
     ) -> Self {
-        let limits = context.limits();
         Self {
             receiver: stream.receiver(limits.per_connection_received_buffer_limit),
             assembler: RequestAssembler::new(limits.per_connection_input_limit),
-            session: Session::new(client_id),
-            context,
+            session: Session::new(client_id, limits),
+            engine,
+            limits,
             outbox,
         }
     }
@@ -220,9 +217,7 @@ impl<'connection> Reader<'connection> {
             while let Some(reason) = pause {
                 match reason {
                     Pause::Budget => yield_now().await,
-                    Pause::Blocking { key, timeout } => {
-                        self.wait_for_element(key, timeout).await?;
-                    }
+                    Pause::Blocking(blocking) => self.wait_for_element(blocking).await?,
                 }
                 self.outbox.wait_for_room().await?;
                 // 后续轮次只消化装配器里还没处理的字节，不取新数据。
@@ -246,27 +241,22 @@ impl<'connection> Reader<'connection> {
         let Self {
             assembler,
             session,
-            context,
+            engine,
+            limits,
             outbox,
             ..
         } = self;
-        let mut budget = PollBudget::new(context.limits());
+        let mut budget = PollBudget::new(limits);
         let mut pause = None;
         assembler.accept(input, |frame| {
-            handle_frame(frame, session, context, outbox, &mut budget, &mut pause)
+            handle_frame(frame, session, engine, outbox, &mut budget, &mut pause)
         })?;
         Ok(pause)
     }
 
     /// `BLPOP`：等元素或等超时，然后写回复。
-    async fn wait_for_element(
-        &mut self,
-        key: Bytes,
-        timeout: BlockingTimeout,
-    ) -> Result<(), ReadEnd> {
-        let deadline = timeout.deadline_from(Instant::now());
-        let blocking =
-            ListWaiterRegistry::block_on_key(self.context.list_waiters(), &key, deadline);
+    async fn wait_for_element(&mut self, blocking: BlockingPop) -> Result<(), ReadEnd> {
+        let key = blocking.key().clone();
         let element = self.stash_until(blocking).await?;
         write_blocking_pop_reply(self.outbox, &key, element.as_deref());
         Ok(())
@@ -303,7 +293,7 @@ impl<'connection> Reader<'connection> {
 fn handle_frame(
     frame: RequestFrame<'_>,
     session: &mut Session,
-    context: &ExecutionContext,
+    engine: &Engine,
     outbox: &Outbox,
     budget: &mut PollBudget,
     pause: &mut Option<Pause>,
@@ -319,12 +309,10 @@ fn handle_frame(
             session.note_queueing_error();
         }
         Ok(Some(command)) => {
-            let dispatched = dispatch(&command, arguments, session, context, outbox);
-            // 交接放在命令执行完之后，`EXEC` 因此是整个事务结束才交接。
-            context.signal_ready_keys();
-
-            if let Dispatched::MustBlock { key, timeout } = dispatched {
-                *pause = Some(Pause::Blocking { key, timeout });
+            if let Dispatched::MustBlock(blocking) =
+                dispatch(&command, arguments, session, engine, outbox)
+            {
+                *pause = Some(Pause::Blocking(blocking));
                 return AfterFrame::Pause;
             }
         }
@@ -366,8 +354,9 @@ async fn write_responses(stream: &TcpStream, outbox: &Outbox) -> io::Result<()> 
 mod tests {
     use std::rc::Rc;
 
-    use super::{ExecutionContext, Outbox, Pause, PollBudget, Session, handle_frame};
+    use super::{Outbox, Pause, PollBudget, Session, handle_frame};
     use crate::config::BackpressureLimits;
+    use crate::engine::Engine;
     use crate::protocol::RequestAssembler;
     use crate::runtime::budget::Budget;
 
@@ -400,12 +389,12 @@ mod tests {
     #[test]
     fn successfully_executed_frames_consume_the_frame_budget() {
         let limits = limits(4, 1 << 20);
-        let context = ExecutionContext::new(limits.clone());
+        let engine = Engine::new();
         let outbox = Outbox::new(
             Rc::new(Budget::new(1 << 20, 1 << 19)),
             Rc::new(Budget::new(1 << 24, 1 << 23)),
         );
-        let mut session = Session::new(1);
+        let mut session = Session::new(1, &limits);
         let mut assembler = RequestAssembler::new(limits.per_connection_input_limit);
         let mut budget = PollBudget::new(&limits);
         let mut pause = None;
@@ -416,7 +405,7 @@ mod tests {
                 handle_frame(
                     frame,
                     &mut session,
-                    &context,
+                    &engine,
                     &outbox,
                     &mut budget,
                     &mut pause,

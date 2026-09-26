@@ -1,94 +1,24 @@
 //! 命令执行。
 
-use std::cell::RefCell;
-use std::rc::Rc;
+use std::time::Instant;
 
-use bytes::Bytes;
 use smallvec::SmallVec;
 
-use super::list_waiters::ListWaiterRegistry;
 use super::outbox::Outbox;
 use super::session::Session;
-use crate::command::{BlockingTimeout, Command, CommandError, parse_command};
-use crate::config::BackpressureLimits;
+use crate::command::{Command, CommandError, parse_command};
+use crate::engine::{BlockingPop, Engine, KeyValueStore, PopOrWait};
 use crate::protocol::{ResponseEncoder, SUPPORTED_PROTOCOL_VERSION};
-use crate::store::{KeyValueStore, WrongTypeError};
-
-/// 所有连接共享的执行上下文。
-///
-/// 单线程独占，所以 `RefCell` 的借用只要不跨越 await 就绝不会冲突——而命令执行
-/// 全程没有 await 点。跨 await 持有借用由 `clippy::await_holding_refcell_ref`
-/// 挡住（见 `Cargo.toml`）。
-pub struct ExecutionContext {
-    store: RefCell<KeyValueStore>,
-    list_waiters: Rc<RefCell<ListWaiterRegistry>>,
-    /// 本次执行中被 `RPUSH` 过的键。
-    keys_to_signal: RefCell<Vec<Bytes>>,
-    limits: BackpressureLimits,
-}
-
-impl ExecutionContext {
-    pub fn new(limits: BackpressureLimits) -> Self {
-        Self {
-            store: RefCell::new(KeyValueStore::new()),
-            list_waiters: Rc::new(RefCell::new(ListWaiterRegistry::default())),
-            keys_to_signal: RefCell::new(Vec::new()),
-            limits,
-        }
-    }
-
-    pub fn limits(&self) -> &BackpressureLimits {
-        &self.limits
-    }
-
-    pub fn list_waiters(&self) -> &Rc<RefCell<ListWaiterRegistry>> {
-        &self.list_waiters
-    }
-
-    /// 把被 `RPUSH` 过的键上的元素交接给阻塞的客户端。
-    ///
-    /// 必须在一条命令（或整个 `EXEC`）执行完之后调用，不能在 `RPUSH` 内部立刻
-    /// 调用：否则 `MULTI; RPUSH k a; LPOP k; EXEC` 里阻塞的客户端会抢在事务自己
-    /// 的 `LPOP` 之前拿到元素。
-    pub fn signal_ready_keys(&self) {
-        let mut keys = self.keys_to_signal.take();
-        if !keys.is_empty() {
-            // 一个事务可以对同一个键 RPUSH 很多次；排序去重是 O(n log n)，
-            // 插入时逐个 `contains` 在大事务下会退化成 O(n²)。
-            keys.sort_unstable();
-            keys.dedup();
-
-            let mut store = self.store.borrow_mut();
-            let mut waiters = self.list_waiters.borrow_mut();
-            for key in &keys {
-                waiters.hand_off(key, &mut store);
-            }
-        }
-        // 归还这块 Vec 以复用容量。
-        keys.clear();
-        self.keys_to_signal.replace(keys);
-    }
-
-    fn note_key_to_signal(&self, key: &[u8]) {
-        self.keys_to_signal
-            .borrow_mut()
-            .push(Bytes::copy_from_slice(key));
-    }
-}
 
 /// 分发一条命令的结果。
-#[derive(Debug, PartialEq, Eq)]
 pub enum Dispatched {
     /// 响应已经写进 outbox。
     Responded,
-    /// 列表为空，`BLPOP` 需要真正阻塞。
+    /// 列表为空，`BLPOP` 已登记为等待者，需要真正阻塞。
     ///
-    /// 同步的帧处理回调没法 await，所以把参数交回读取任务，由它在回调之外等待。
+    /// 同步的帧处理回调没法 await，所以把等待交回读取任务，由它在回调之外等待。
     /// 这也顺带守住了顺序：该连接的后续帧在等待期间不会被处理。
-    MustBlock {
-        key: Bytes,
-        timeout: BlockingTimeout,
-    },
+    MustBlock(BlockingPop),
 }
 
 /// 分发一条已校验的命令。
@@ -98,12 +28,12 @@ pub fn dispatch(
     command: &Command<'_>,
     arguments: &[&[u8]],
     session: &mut Session,
-    context: &ExecutionContext,
+    engine: &Engine,
     outbox: &Outbox,
 ) -> Dispatched {
     // 事务控制命令即使在排队期也立即执行，其余一切排队。
     if session.is_queuing() && !command.name().bypasses_transaction_queue() {
-        match session.enqueue(arguments, context.limits()) {
+        match session.enqueue(arguments) {
             Ok(()) => outbox.write_response(|encoder| encoder.simple_string("QUEUED")),
             Err(error) => write_error(outbox, &error),
         }
@@ -113,59 +43,57 @@ pub fn dispatch(
     match command {
         Command::BeginTransaction => report(outbox, session.begin_transaction()),
         Command::DiscardTransaction => report(outbox, session.discard_transaction()),
-        Command::CommitTransaction => commit_transaction(session, context, outbox),
+        Command::CommitTransaction => commit_transaction(session, engine, outbox),
 
         // `BLPOP` 是唯一可能挂起的命令，必须在创建 encoder 之前判定——阻塞时
         // 不写任何响应，而 `ResponseEncoder` 要求恰好写一个顶层值。
         Command::PopFrontBlocking { key, timeout } => {
-            match context.store.borrow_mut().pop_front(key) {
+            match engine.pop_front_or_wait(key, timeout.deadline_from(Instant::now())) {
                 Err(_) => {
-                    write_wrong_type(outbox);
+                    outbox.write_response(write_wrong_type);
                     Dispatched::Responded
                 }
-                Ok(Some(element)) => {
+                Ok(PopOrWait::Popped(element)) => {
                     outbox.write_response(|encoder| write_popped(encoder, key, &element));
                     Dispatched::Responded
                 }
-                Ok(None) => Dispatched::MustBlock {
-                    key: Bytes::copy_from_slice(key),
-                    timeout: *timeout,
-                },
+                Ok(PopOrWait::Wait(blocking)) => Dispatched::MustBlock(blocking),
             }
         }
 
         immediate => {
             let client_id = session.client_id();
-            outbox.write_response(|encoder| execute(immediate, context, client_id, encoder));
+            engine.atomically(|store| {
+                outbox.write_response(|encoder| execute(immediate, store, client_id, encoder));
+            });
             Dispatched::Responded
         }
     }
 }
 
-/// 执行一条不会挂起的命令。
+/// 在一个原子单元里执行一条不会挂起的命令。
 ///
 /// `BLPOP` 在这里按**立即语义**处理（空列表回 null），这正是 Redis 对事务内
 /// `BLPOP` 的要求：事务里不能阻塞，否则整个服务会被一条命令卡住。
 fn execute(
     command: &Command<'_>,
-    context: &ExecutionContext,
+    store: &mut KeyValueStore,
     client_id: u64,
     encoder: &mut ResponseEncoder<'_>,
 ) {
     match command {
-        Command::Get { key } => match context.store.borrow().get(key) {
+        Command::Get { key } => match store.get(key) {
             Ok(Some(value)) => encoder.bulk_string(value),
             Ok(None) => encoder.null(),
-            Err(_) => encoder.error(WrongTypeError::CODE, WrongTypeError::MESSAGE),
+            Err(_) => write_wrong_type(encoder),
         },
 
         Command::Set { key, value } => {
-            context.store.borrow_mut().set(key, value);
+            store.set(key, value);
             encoder.simple_string("OK");
         }
 
         Command::GetMany { keys } => {
-            let store = context.store.borrow();
             encoder.array_header(keys.len());
             for key in *keys {
                 // Redis 的 `MGET` 对类型不符的键回 null 而不是报错。
@@ -177,7 +105,6 @@ fn execute(
         }
 
         Command::SetMany { pairs } => {
-            let mut store = context.store.borrow_mut();
             // 参数个数由命令层保证为正偶数。
             for [key, value] in pairs.as_chunks::<2>().0 {
                 store.set(key, value);
@@ -186,7 +113,6 @@ fn execute(
         }
 
         Command::Delete { keys } => {
-            let mut store = context.store.borrow_mut();
             let mut removed = 0;
             for key in *keys {
                 if store.delete(key) {
@@ -196,27 +122,21 @@ fn execute(
             encoder.integer(removed);
         }
 
-        Command::PushBack { key, elements } => {
-            let pushed = context.store.borrow_mut().push_back(key, elements);
-            match pushed {
-                Ok(length) => {
-                    context.note_key_to_signal(key);
-                    encoder.integer(length as i64);
-                }
-                Err(_) => encoder.error(WrongTypeError::CODE, WrongTypeError::MESSAGE),
-            }
-        }
-
-        Command::PopFront { key } => match context.store.borrow_mut().pop_front(key) {
-            Ok(Some(element)) => encoder.bulk_string(&element),
-            Ok(None) => encoder.null(),
-            Err(_) => encoder.error(WrongTypeError::CODE, WrongTypeError::MESSAGE),
+        Command::PushBack { key, elements } => match store.push_back(key, elements) {
+            Ok(length) => encoder.integer(length as i64),
+            Err(_) => write_wrong_type(encoder),
         },
 
-        Command::PopFrontBlocking { key, .. } => match context.store.borrow_mut().pop_front(key) {
+        Command::PopFront { key } => match store.pop_front(key) {
+            Ok(Some(element)) => encoder.bulk_string(&element),
+            Ok(None) => encoder.null(),
+            Err(_) => write_wrong_type(encoder),
+        },
+
+        Command::PopFrontBlocking { key, .. } => match store.pop_front(key) {
             Ok(Some(element)) => write_popped(encoder, key, &element),
             Ok(None) => encoder.null(),
-            Err(_) => encoder.error(WrongTypeError::CODE, WrongTypeError::MESSAGE),
+            Err(_) => write_wrong_type(encoder),
         },
 
         Command::Ping { message } => match message {
@@ -233,14 +153,8 @@ fn execute(
     }
 }
 
-/// `EXEC`：把排队的命令依次执行，整体作为一个数组回复。
-///
-/// 原子性在单线程下是免费的——执行期间没有 await 点，没有别人能插进来。
-fn commit_transaction(
-    session: &mut Session,
-    context: &ExecutionContext,
-    outbox: &Outbox,
-) -> Dispatched {
+/// `EXEC`：整个事务作为一个原子单元执行，整体作为一个数组回复。
+fn commit_transaction(session: &mut Session, engine: &Engine, outbox: &Outbox) -> Dispatched {
     let queued = match session.commit_transaction() {
         Ok(queued) => queued,
         Err(error) => {
@@ -250,21 +164,23 @@ fn commit_transaction(
     };
 
     let client_id = session.client_id();
-    outbox.write_response(|encoder| {
-        encoder.array_header(queued.len());
-        for arguments in &queued {
-            let borrowed: SmallVec<[&[u8]; 4]> =
-                arguments.iter().map(|argument| &argument[..]).collect();
-            match parse_command(&borrowed) {
-                Ok(Some(command)) => execute(&command, context, client_id, encoder),
-                // 排队时已经解析成功过，走不到这里；仍然要写一个值，否则数组
-                // 的元素数会对不上，客户端的流会错位。
-                Ok(None) | Err(_) => {
-                    debug_assert!(false, "排队过的命令必须能重新解析");
-                    encoder.error("ERR", "internal: queued command failed to parse");
+    engine.atomically(|store| {
+        outbox.write_response(|encoder| {
+            encoder.array_header(queued.len());
+            for arguments in &queued {
+                let borrowed: SmallVec<[&[u8]; 4]> =
+                    arguments.iter().map(|argument| &argument[..]).collect();
+                match parse_command(&borrowed) {
+                    Ok(Some(command)) => execute(&command, store, client_id, encoder),
+                    // 排队时已经解析成功过，走不到这里；仍然要写一个值，否则数组
+                    // 的元素数会对不上，客户端的流会错位。
+                    Ok(None) | Err(_) => {
+                        debug_assert!(false, "排队过的命令必须能重新解析");
+                        encoder.error("ERR", "internal: queued command failed to parse");
+                    }
                 }
             }
-        }
+        });
     });
     Dispatched::Responded
 }
@@ -295,6 +211,14 @@ fn write_hello(encoder: &mut ResponseEncoder<'_>, client_id: u64) {
     encoder.array_header(0);
 }
 
+/// 键上的值类型与命令不符。
+fn write_wrong_type(encoder: &mut ResponseEncoder<'_>) {
+    encoder.error(
+        "WRONGTYPE",
+        "Operation against a key holding the wrong kind of value",
+    );
+}
+
 /// 把 `Result<(), CommandError>` 变成 `+OK` 或错误回复。
 fn report(outbox: &Outbox, outcome: Result<(), CommandError>) -> Dispatched {
     match outcome {
@@ -316,33 +240,30 @@ pub fn write_blocking_pop_reply(outbox: &Outbox, key: &[u8], element: Option<&[u
     });
 }
 
-fn write_wrong_type(outbox: &Outbox) {
-    outbox.write_response(|encoder| {
-        encoder.error(WrongTypeError::CODE, WrongTypeError::MESSAGE);
-    });
-}
-
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
     use std::rc::Rc;
-    use std::time::Instant;
 
     use bytes::Bytes;
 
-    use super::{Dispatched, ExecutionContext, dispatch};
+    use super::{Dispatched, dispatch};
     use crate::command::parse_command;
     use crate::config::BackpressureLimits;
+    use crate::engine::{Engine, PopOrWait};
     use crate::runtime::budget::Budget;
     use crate::runtime::executor::{run_ready_tasks, spawn};
-    use crate::server::list_waiters::ListWaiterRegistry;
     use crate::server::outbox::Outbox;
     use crate::server::session::Session;
 
     struct Harness {
-        context: ExecutionContext,
+        engine: Engine,
         session: Session,
         outbox: Outbox,
     }
+
+    /// 另一个客户端阻塞弹出的结果：外层 `None` 表示还在等。
+    type Received = Rc<RefCell<Option<Option<Bytes>>>>;
 
     impl Harness {
         fn new() -> Self {
@@ -351,8 +272,8 @@ mod tests {
 
         fn with_limits(limits: BackpressureLimits) -> Self {
             Self {
-                context: ExecutionContext::new(limits),
-                session: Session::new(42),
+                engine: Engine::new(),
+                session: Session::new(42, &limits),
                 outbox: Outbox::new(
                     Rc::new(Budget::new(1 << 20, 1 << 19)),
                     Rc::new(Budget::new(1 << 24, 1 << 23)),
@@ -363,13 +284,26 @@ mod tests {
         /// 执行 `"SET key value"` 这样的命令，返回写出的响应字节。
         #[track_caller]
         fn run(&mut self, request: &str) -> Vec<u8> {
-            assert_eq!(
-                self.dispatch(request),
-                Dispatched::Responded,
+            assert!(
+                matches!(self.dispatch(request), Dispatched::Responded),
                 "{request:?} 不该要求阻塞"
             );
-            self.context.signal_ready_keys();
             self.outbox.drain_for_test().to_vec()
+        }
+
+        /// 让另一个客户端在空列表 `key` 上阻塞。
+        fn block_another_client(&self, key: &[u8]) -> Received {
+            let Ok(PopOrWait::Wait(blocking)) = self.engine.pop_front_or_wait(key, None) else {
+                panic!("列表应当为空")
+            };
+            let received = Received::default();
+            let sink = Rc::clone(&received);
+            spawn(async move {
+                *sink.borrow_mut() = Some(blocking.await);
+            })
+            .detach();
+            run_ready_tasks();
+            received
         }
 
         #[track_caller]
@@ -382,7 +316,7 @@ mod tests {
                 &command,
                 &arguments,
                 &mut self.session,
-                &self.context,
+                &self.engine,
                 &self.outbox,
             )
         }
@@ -477,8 +411,8 @@ mod tests {
         let mut harness = Harness::new();
         let outcome = harness.dispatch("BLPOP list 0");
         assert!(
-            matches!(&outcome, Dispatched::MustBlock { key, .. } if &key[..] == b"list"),
-            "{outcome:?}"
+            matches!(&outcome, Dispatched::MustBlock(blocking) if blocking.key() == &b"list"[..]),
+            "空列表上的 BLPOP 应当登记等待"
         );
         assert_eq!(
             harness.outbox.buffered_bytes(),
@@ -586,16 +520,7 @@ mod tests {
         // 交接必须推迟到整个 EXEC 结束：否则阻塞的客户端会抢在事务自己的
         // LPOP 之前拿到元素。
         let harness = &mut Harness::new();
-
-        let popped = Rc::new(std::cell::RefCell::new(None));
-        let blocking =
-            ListWaiterRegistry::block_on_key(harness.context.list_waiters(), b"list", None);
-        let sink = Rc::clone(&popped);
-        spawn(async move {
-            *sink.borrow_mut() = Some(blocking.await);
-        })
-        .detach();
-        run_ready_tasks();
+        let popped = harness.block_another_client(b"list");
 
         harness.run("MULTI");
         harness.run("RPUSH list a");
@@ -616,19 +541,7 @@ mod tests {
     #[test]
     fn a_push_outside_a_transaction_reaches_a_blocked_client() {
         let harness = &mut Harness::new();
-
-        let popped = Rc::new(std::cell::RefCell::new(None));
-        let blocking = ListWaiterRegistry::block_on_key(
-            harness.context.list_waiters(),
-            b"list",
-            Some(Instant::now() + std::time::Duration::from_secs(60)),
-        );
-        let sink = Rc::clone(&popped);
-        spawn(async move {
-            *sink.borrow_mut() = Some(blocking.await);
-        })
-        .detach();
-        run_ready_tasks();
+        let popped = harness.block_another_client(b"list");
 
         assert_eq!(harness.run("RPUSH list a"), b":1\r\n");
         run_ready_tasks();

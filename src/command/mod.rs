@@ -4,7 +4,7 @@
 //! 类型，因此命令矩阵的正确性可以完全用纯函数覆盖，解析失败与执行失败在类型上
 //! 也是分开的。
 //!
-//! 执行在 server 层：非阻塞命令同步打 [`crate::store`]，`BLPOP` 与
+//! 执行在 server 层：命令经 [`crate::engine`] 的原子单元执行，`BLPOP` 与
 //! `MULTI`/`EXEC`/`DISCARD` 需要连接状态。
 
 mod error;

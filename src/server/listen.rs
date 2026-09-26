@@ -5,9 +5,9 @@ use std::net::SocketAddr;
 use std::rc::Rc;
 
 use super::connection::{self, ConnectionSetup, ConnectionSlot};
-use super::execute::ExecutionContext;
 use super::outbox::Outbox;
 use crate::config::ServerConfig;
+use crate::engine::Engine;
 use crate::net::TcpListener;
 use crate::runtime::EventLoop;
 use crate::runtime::budget::Budget;
@@ -54,8 +54,8 @@ impl Server {
 }
 
 async fn accept_loop(listener: TcpListener, config: ServerConfig) -> io::Result<()> {
-    let limits = config.limits.clone();
-    let context = Rc::new(ExecutionContext::new(limits.clone()));
+    let limits = Rc::new(config.limits.clone());
+    let engine = Rc::new(Engine::new());
     let connection_slots = Rc::new(Budget::new(
         config.max_connections,
         config.max_connections - 1,
@@ -95,7 +95,8 @@ async fn accept_loop(listener: TcpListener, config: ServerConfig) -> io::Result<
 
         connection::serve(ConnectionSetup {
             stream,
-            context: Rc::clone(&context),
+            engine: Rc::clone(&engine),
+            limits: Rc::clone(&limits),
             outbox: Outbox::new(
                 Rc::new(Budget::new(
                     limits.per_connection_output_high_watermark,

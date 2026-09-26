@@ -8,8 +8,8 @@
 //!    结构性保证，不依赖序号或重排缓冲。
 //! 2. 每个请求恰好产出一个顶层 RESP 值（`MULTI` 排队期是 `+QUEUED`，`EXEC`
 //!    是一个数组）。debug 构建下由 [`protocol::ResponseEncoder`] 断言。
-//! 3. 存进 [`store`] 的字节一定是新分配的副本，绝不引用 io_uring 的 provided
-//!    buffer。由 `store` 的写入方法只接受 `&[u8]` 强制。
+//! 3. 存进 [`engine`] 的字节一定是新分配的副本，绝不引用 io_uring 的 provided
+//!    buffer。由存储的写入方法只接受 `&[u8]` 强制。
 //! 4. 请求帧不逃逸出它所属的那一批处理。由 [`protocol::RequestFrame`] 的生命
 //!    周期参数强制，因此参数切片是真正的零拷贝。
 //! 5. 一个连接同一时刻最多一个在飞的 `send`，否则短写会导致乱序。
@@ -24,8 +24,8 @@
 
 pub mod command;
 pub mod config;
+pub mod engine;
 pub mod net;
 pub mod protocol;
 pub mod runtime;
 pub mod server;
-pub mod store;

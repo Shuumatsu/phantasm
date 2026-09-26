@@ -21,6 +21,9 @@ pub type QueuedArguments = SmallVec<[Bytes; 4]>;
 pub struct Session {
     /// 分配给这条连接的编号，`HELLO` 要回给客户端。
     client_id: u64,
+    /// 事务队列的上限（条目数 / 字节数）。
+    queued_command_limit: usize,
+    queued_byte_limit: usize,
     transaction: Transaction,
 }
 
@@ -39,9 +42,11 @@ enum Transaction {
 }
 
 impl Session {
-    pub fn new(client_id: u64) -> Self {
+    pub fn new(client_id: u64, limits: &BackpressureLimits) -> Self {
         Self {
             client_id,
+            queued_command_limit: limits.per_connection_queued_command_limit,
+            queued_byte_limit: limits.per_connection_queued_byte_limit,
             transaction: Transaction::default(),
         }
     }
@@ -71,11 +76,7 @@ impl Session {
     /// 把一条命令排进事务队列。
     ///
     /// 超限时标记中止而不只是回错误：截断的事务比拒绝执行的事务危险得多。
-    pub fn enqueue(
-        &mut self,
-        arguments: &[&[u8]],
-        limits: &BackpressureLimits,
-    ) -> Result<(), CommandError> {
+    pub fn enqueue(&mut self, arguments: &[&[u8]]) -> Result<(), CommandError> {
         let Transaction::Queuing {
             commands,
             queued_bytes,
@@ -87,8 +88,8 @@ impl Session {
         };
 
         let size: usize = arguments.iter().map(|argument| argument.len()).sum();
-        if commands.len() >= limits.per_connection_queued_command_limit
-            || *queued_bytes + size > limits.per_connection_queued_byte_limit
+        if commands.len() >= self.queued_command_limit
+            || *queued_bytes + size > self.queued_byte_limit
         {
             *aborted = true;
             return Err(CommandError::TransactionQueueFull);
@@ -138,11 +139,7 @@ mod tests {
     use crate::config::BackpressureLimits;
 
     fn session() -> Session {
-        Session::new(1)
-    }
-
-    fn limits() -> BackpressureLimits {
-        BackpressureLimits::default()
+        Session::new(1, &BackpressureLimits::default())
     }
 
     #[test]
@@ -157,8 +154,8 @@ mod tests {
         session.begin_transaction().unwrap();
         assert!(session.is_queuing());
 
-        session.enqueue(&[b"SET", b"a", b"1"], &limits()).unwrap();
-        session.enqueue(&[b"GET", b"a"], &limits()).unwrap();
+        session.enqueue(&[b"SET", b"a", b"1"]).unwrap();
+        session.enqueue(&[b"GET", b"a"]).unwrap();
 
         let queued = session.commit_transaction().unwrap();
         assert_eq!(queued.len(), 2);
@@ -202,7 +199,7 @@ mod tests {
     fn discard_drops_the_queue() {
         let mut session = session();
         session.begin_transaction().unwrap();
-        session.enqueue(&[b"SET", b"a", b"1"], &limits()).unwrap();
+        session.enqueue(&[b"SET", b"a", b"1"]).unwrap();
         session.discard_transaction().unwrap();
 
         assert!(!session.is_queuing());
@@ -217,7 +214,7 @@ mod tests {
         // Redis 语义：排队期出过错的事务必须整体拒绝，而不是执行剩下那些。
         let mut session = session();
         session.begin_transaction().unwrap();
-        session.enqueue(&[b"SET", b"a", b"1"], &limits()).unwrap();
+        session.enqueue(&[b"SET", b"a", b"1"]).unwrap();
         session.note_queueing_error();
 
         let error = session.commit_transaction().unwrap_err();
@@ -232,12 +229,12 @@ mod tests {
             per_connection_queued_command_limit: 2,
             ..BackpressureLimits::default()
         };
-        let mut session = session();
+        let mut session = Session::new(1, &limits);
         session.begin_transaction().unwrap();
-        session.enqueue(&[b"PING"], &limits).unwrap();
-        session.enqueue(&[b"PING"], &limits).unwrap();
+        session.enqueue(&[b"PING"]).unwrap();
+        session.enqueue(&[b"PING"]).unwrap();
         assert_eq!(
-            session.enqueue(&[b"PING"], &limits),
+            session.enqueue(&[b"PING"]),
             Err(CommandError::TransactionQueueFull)
         );
 
@@ -254,10 +251,10 @@ mod tests {
             per_connection_queued_byte_limit: 8,
             ..BackpressureLimits::default()
         };
-        let mut session = session();
+        let mut session = Session::new(1, &limits);
         session.begin_transaction().unwrap();
         assert_eq!(
-            session.enqueue(&[b"SET", b"key", b"a-long-enough-value"], &limits),
+            session.enqueue(&[b"SET", b"key", b"a-long-enough-value"]),
             Err(CommandError::TransactionQueueFull)
         );
     }
@@ -270,7 +267,7 @@ mod tests {
         {
             let scratch = b"SET key value".to_vec();
             let arguments: Vec<&[u8]> = scratch.split(|byte| *byte == b' ').collect();
-            session.enqueue(&arguments, &limits()).unwrap();
+            session.enqueue(&arguments).unwrap();
         }
         let queued = session.commit_transaction().unwrap();
         assert_eq!(&queued[0][2][..], b"value");

@@ -25,7 +25,7 @@ const MAX_HEADER_LINE_LENGTH: usize = 32;
 /// 一个请求帧：一串指向输入缓冲的参数切片。
 ///
 /// 生命周期 `'input` 绑定到承载字节的缓冲（io_uring 的 provided buffer，或连接
-/// 的残留拼接缓冲）。编译器因此保证帧不会被存进 [`crate::store`]——需要长期持有
+/// 的残留拼接缓冲）。编译器因此保证帧不会被存进 [`crate::engine`]——需要长期持有
 /// 就必须显式拷贝（crate 根文档不变量 3、4）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequestFrame<'input> {
