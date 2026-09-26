@@ -264,12 +264,7 @@ impl<'connection> Reader<'connection> {
         key: Bytes,
         timeout: BlockingTimeout,
     ) -> Result<(), ReadEnd> {
-        let deadline = match timeout {
-            // `timeout 0` 一直等。不登记定时器，因此不占定时器堆的槽位；连接总数
-            // 上限已经约束了永久阻塞的客户端数量。
-            BlockingTimeout::Forever => None,
-            BlockingTimeout::After(duration) => Some(Instant::now() + duration),
-        };
+        let deadline = timeout.deadline_from(Instant::now());
         let blocking =
             ListWaiterRegistry::block_on_key(self.context.list_waiters(), &key, deadline);
         let element = self.stash_until(blocking).await?;

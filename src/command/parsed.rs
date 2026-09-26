@@ -1,6 +1,6 @@
 //! 从请求帧解析出已校验的命令。
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::error::CommandError;
 use super::name::CommandName;
@@ -19,6 +19,20 @@ pub enum BlockingTimeout {
     Forever,
     /// 等待指定时长后返回 null。
     After(Duration),
+}
+
+impl BlockingTimeout {
+    /// 从 `now` 起算的截止时刻，`None` 表示一直等。
+    ///
+    /// `Forever` 不登记定时器，因此不占定时器堆的槽位；连接总数上限已经约束了
+    /// 永久阻塞的客户端数量。超出 `Instant` 表示范围的截止时刻永远不会到来，
+    /// 同样是一直等。
+    pub fn deadline_from(self, now: Instant) -> Option<Instant> {
+        match self {
+            Self::Forever => None,
+            Self::After(duration) => now.checked_add(duration),
+        }
+    }
 }
 
 /// 一条已通过名称识别与参数校验的命令。
@@ -241,7 +255,7 @@ fn parse_protocol_version(text: &[u8]) -> Result<i64, CommandError> {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use rstest::rstest;
 
@@ -357,6 +371,19 @@ mod tests {
                     timeout: expected,
                 })
             );
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn a_timeout_beyond_representable_time_waits_forever() {
+        // 能解析成 `Duration`，却加不到 `Instant` 上：溢出不能 panic。
+        with_parsed(&words("BLPOP list 1e19"), |parsed| {
+            let Some(Command::PopFrontBlocking { timeout, .. }) = parsed else {
+                panic!("变体不对: {parsed:?}")
+            };
+            assert!(matches!(timeout, BlockingTimeout::After(_)));
+            assert_eq!(timeout.deadline_from(Instant::now()), None);
         })
         .unwrap();
     }
