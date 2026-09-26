@@ -8,12 +8,11 @@ use std::pin::pin;
 use std::rc::Rc;
 use std::task::Poll;
 
-use super::execute::{Dispatched, dispatch, write_blocking_pop_reply, write_error};
+use super::execute::{Handled, Suspended, handle_request, reply_protocol_error};
 use super::outbox::{Aborted, Outbox};
 use super::session::Session;
-use crate::command::parse_request;
 use crate::config::BackpressureLimits;
-use crate::engine::{BlockingPop, Engine};
+use crate::engine::Engine;
 use crate::net::{Receiver, TcpStream};
 use crate::protocol::{AfterFrame, ProtocolError, RequestAssembler, RequestFrame};
 use crate::runtime::budget::Budget;
@@ -116,8 +115,8 @@ enum Pause {
     /// 单轮预算用完。让出 CPU 是连接之间唯一的公平机制——内存限额挡不住
     /// "一个连接的百万条流水线在一次轮询里跑完"。
     Budget,
-    /// `BLPOP` 已登记等待。同步的帧处理回调没法 await，所以交回这里。
-    Blocking(BlockingPop),
+    /// 请求挂起（`BLPOP` 等元素）。同步的帧处理回调没法 await，所以交回这里。
+    Suspended(Suspended),
 }
 
 /// 读取任务为什么停下。
@@ -161,7 +160,7 @@ async fn read_loop(
         ReadEnd::Malformed(error) => {
             tracing::debug!(client_id, %error, "协议错误，回复后关闭连接");
             // 字节流已经错位，回一条错误就必须关连接。
-            outbox.write_response(|encoder| encoder.error("ERR", &error.to_string()));
+            reply_protocol_error(&outbox, &error);
             outbox.finish_reading();
         }
         ReadEnd::ReceiveFailed(error) => {
@@ -217,7 +216,7 @@ impl<'connection> Reader<'connection> {
             while let Some(reason) = pause {
                 match reason {
                     Pause::Budget => yield_now().await,
-                    Pause::Blocking(blocking) => self.wait_for_element(blocking).await?,
+                    Pause::Suspended(suspended) => self.resume(suspended).await?,
                 }
                 self.outbox.wait_for_room().await?;
                 // 后续轮次只消化装配器里还没处理的字节，不取新数据。
@@ -254,11 +253,10 @@ impl<'connection> Reader<'connection> {
         Ok(pause)
     }
 
-    /// `BLPOP`：等元素或等超时，然后写回复。
-    async fn wait_for_element(&mut self, blocking: BlockingPop) -> Result<(), ReadEnd> {
-        let key = blocking.key().clone();
-        let element = self.stash_until(blocking).await?;
-        write_blocking_pop_reply(self.outbox, &key, element.as_deref());
+    /// 等挂起的请求完成，然后写它的回复。
+    async fn resume(&mut self, suspended: Suspended) -> Result<(), ReadEnd> {
+        let reply = self.stash_until(suspended).await?;
+        reply.write(self.outbox);
         Ok(())
     }
 
@@ -289,7 +287,7 @@ impl<'connection> Reader<'connection> {
     }
 }
 
-/// 处理一帧：解析、分发、决定要不要停下来。
+/// 处理一帧，决定要不要停下来。
 fn handle_frame(
     frame: RequestFrame<'_>,
     session: &mut Session,
@@ -298,20 +296,9 @@ fn handle_frame(
     budget: &mut PollBudget,
     pause: &mut Option<Pause>,
 ) -> AfterFrame {
-    let (name, arguments) = frame.split_first();
-
-    match parse_request(name, arguments) {
-        Err(error) => {
-            write_error(outbox, &error);
-            // 排队期出错必须让 `EXEC` 整体拒绝，而不是执行剩下那些。
-            session.note_queueing_error();
-        }
-        Ok(request) => {
-            if let Dispatched::MustBlock(blocking) = dispatch(request, session, engine, outbox) {
-                *pause = Some(Pause::Blocking(blocking));
-                return AfterFrame::Pause;
-            }
-        }
+    if let Handled::Suspended(suspended) = handle_request(&frame, session, engine, outbox) {
+        *pause = Some(Pause::Suspended(suspended));
+        return AfterFrame::Pause;
     }
 
     // 出错的帧同样计入：一百万条未知命令也能独占 CPU。

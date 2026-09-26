@@ -8,6 +8,7 @@ use std::task::{Context, Poll, Waker};
 
 use bytes::{Bytes, BytesMut};
 
+use super::execute::ReplySink;
 use crate::protocol::ResponseEncoder;
 use crate::runtime::budget::Budget;
 
@@ -79,34 +80,6 @@ impl Outbox {
             connection_budget,
             global_budget,
         }
-    }
-
-    /// 编码一个顶层响应值，计入两层额度，并唤醒写出任务。
-    ///
-    /// 连接已经中止时响应无处可去，直接丢弃；`encode` 照常执行，命令的副作用不受
-    /// 影响。
-    pub fn write_response<R>(&self, encode: impl FnOnce(&mut ResponseEncoder<'_>) -> R) -> R {
-        let (result, written, writer) = {
-            let mut shared = self.shared.borrow_mut();
-            let before = shared.pending.len();
-            let result = {
-                let mut encoder = ResponseEncoder::new(&mut shared.pending);
-                encode(&mut encoder)
-            };
-            if shared.phase == Phase::Aborted {
-                shared.pending.truncate(before);
-                return result;
-            }
-            let written = shared.pending.len() - before;
-            (result, written, shared.writer.take())
-        };
-
-        self.connection_budget.charge(written);
-        self.global_budget.charge(written);
-        if let Some(writer) = writer {
-            writer.wake();
-        }
-        result
     }
 
     /// 两层额度里有任一层用满，读取任务据此在轮询中途暂停。
@@ -212,11 +185,35 @@ impl Outbox {
         self.connection_budget.release(bytes);
         self.global_budget.release(bytes);
     }
+}
 
-    /// 直接取走缓冲，不经过写出任务。仅供测试断言响应字节。
-    #[cfg(test)]
-    pub(crate) fn drain_for_test(&self) -> Bytes {
-        self.shared.borrow_mut().pending.split().freeze()
+impl ReplySink for Outbox {
+    /// 编码一个顶层响应值，计入两层额度，并唤醒写出任务。
+    ///
+    /// 连接已经中止时响应无处可去，直接丢弃；`encode` 照常执行，命令的副作用不受
+    /// 影响。
+    fn reply<R>(&self, encode: impl FnOnce(&mut ResponseEncoder<'_>) -> R) -> R {
+        let (result, written, writer) = {
+            let mut shared = self.shared.borrow_mut();
+            let before = shared.pending.len();
+            let result = {
+                let mut encoder = ResponseEncoder::new(&mut shared.pending);
+                encode(&mut encoder)
+            };
+            if shared.phase == Phase::Aborted {
+                shared.pending.truncate(before);
+                return result;
+            }
+            let written = shared.pending.len() - before;
+            (result, written, shared.writer.take())
+        };
+
+        self.connection_budget.charge(written);
+        self.global_budget.charge(written);
+        if let Some(writer) = writer {
+            writer.wake();
+        }
+        result
     }
 }
 
@@ -258,7 +255,7 @@ mod tests {
 
     use bytes::Bytes;
 
-    use super::{Aborted, Budget, Outbox};
+    use super::{Aborted, Budget, Outbox, ReplySink};
     use crate::runtime::executor::{run_ready_tasks, spawn};
 
     fn outbox(connection_limit: usize, global_limit: usize) -> Outbox {
@@ -310,7 +307,7 @@ mod tests {
     fn a_batch_of_responses_is_taken_as_one_chunk() {
         let outbox = outbox(1024, 4096);
         for _ in 0..3 {
-            outbox.write_response(|encoder| encoder.simple_string("OK"));
+            outbox.reply(|encoder| encoder.simple_string("OK"));
         }
 
         let chunks = spawn_one_take(&outbox);
@@ -328,7 +325,7 @@ mod tests {
         let chunks = spawn_one_take(&outbox);
         assert!(chunks.borrow().is_empty(), "没有数据时应当等待");
 
-        outbox.write_response(|encoder| encoder.integer(7));
+        outbox.reply(|encoder| encoder.integer(7));
         run_ready_tasks();
         assert_eq!(chunks.borrow()[0].as_deref(), Some(&b":7\r\n"[..]));
     }
@@ -336,12 +333,12 @@ mod tests {
     #[test]
     fn a_short_write_resends_only_the_remainder() {
         let outbox = outbox(1024, 4096);
-        outbox.write_response(|encoder| encoder.simple_string("OK"));
+        outbox.reply(|encoder| encoder.simple_string("OK"));
         let first = spawn_one_take(&outbox);
         assert_eq!(first.borrow()[0].as_deref(), Some(&b"+OK\r\n"[..]));
 
         outbox.confirm_sent(2);
-        outbox.write_response(|encoder| encoder.integer(7));
+        outbox.reply(|encoder| encoder.integer(7));
         let remainder = spawn_one_take(&outbox);
         assert_eq!(
             remainder.borrow()[0].as_deref(),
@@ -357,7 +354,7 @@ mod tests {
     #[test]
     fn the_writer_stops_once_the_reader_finished_and_the_buffer_drained() {
         let outbox = outbox(1024, 4096);
-        outbox.write_response(|encoder| encoder.simple_string("OK"));
+        outbox.reply(|encoder| encoder.simple_string("OK"));
         outbox.finish_reading();
 
         let chunks = SentChunks::default();
@@ -382,7 +379,7 @@ mod tests {
     #[test]
     fn responses_are_charged_on_write_and_released_on_send() {
         let outbox = outbox(1024, 4096);
-        outbox.write_response(|encoder| encoder.bulk_string(b"hello"));
+        outbox.reply(|encoder| encoder.bulk_string(b"hello"));
 
         let written = b"$5\r\nhello\r\n".len();
         assert_eq!(outbox.buffered_bytes(), written);
@@ -404,18 +401,18 @@ mod tests {
     #[test]
     fn saturating_either_layer_makes_the_reader_wait() {
         let connection_saturated = outbox(8, 4096);
-        connection_saturated.write_response(|encoder| encoder.bulk_string(b"0123456789"));
+        connection_saturated.reply(|encoder| encoder.bulk_string(b"0123456789"));
         assert!(connection_saturated.is_saturated(), "单连接额度用满");
 
         let globally_saturated = outbox(4096, 8);
-        globally_saturated.write_response(|encoder| encoder.bulk_string(b"0123456789"));
+        globally_saturated.reply(|encoder| encoder.bulk_string(b"0123456789"));
         assert!(globally_saturated.is_saturated(), "全局额度用满");
     }
 
     #[test]
     fn a_saturated_reader_resumes_once_the_writer_confirms() {
         let outbox = outbox(16, 4096);
-        outbox.write_response(|encoder| encoder.bulk_string(b"0123456789"));
+        outbox.reply(|encoder| encoder.bulk_string(b"0123456789"));
         assert!(outbox.is_saturated());
 
         let room = spawn_room_wait(&outbox);
@@ -431,7 +428,7 @@ mod tests {
     fn a_reader_queues_behind_one_already_waiting_for_the_global_budget() {
         let global = Rc::new(Budget::new(16, 8));
         let neighbour = outbox_sharing(1024, &global);
-        neighbour.write_response(|encoder| encoder.bulk_string(b"0123456789"));
+        neighbour.reply(|encoder| encoder.bulk_string(b"0123456789"));
         let in_flight = spawn_one_take(&neighbour);
 
         let first = spawn_room_wait(&outbox_sharing(1024, &global));
@@ -457,9 +454,9 @@ mod tests {
     fn aborting_returns_every_unsent_byte_to_both_budgets() {
         let global = Rc::new(Budget::new(4096, 2048));
         let outbox = outbox_sharing(1024, &global);
-        outbox.write_response(|encoder| encoder.bulk_string(b"in flight"));
+        outbox.reply(|encoder| encoder.bulk_string(b"in flight"));
         let in_flight = spawn_one_take(&outbox);
-        outbox.write_response(|encoder| encoder.bulk_string(b"pending"));
+        outbox.reply(|encoder| encoder.bulk_string(b"pending"));
 
         outbox.abort();
         assert_eq!(outbox.connection_budget.used(), 0);
@@ -473,7 +470,7 @@ mod tests {
         outbox.confirm_sent(in_flight.borrow()[0].as_ref().unwrap().len());
         assert_eq!(global.used(), 0);
 
-        outbox.write_response(|encoder| encoder.simple_string("OK"));
+        outbox.reply(|encoder| encoder.simple_string("OK"));
         assert_eq!(outbox.buffered_bytes(), 0, "中止之后的响应无处可去");
         assert_eq!(global.used(), 0);
     }
@@ -487,7 +484,7 @@ mod tests {
         assert_eq!(*taken.borrow(), [None], "等数据的写出任务必须醒来退出");
 
         let loaded = outbox(1024, 4096);
-        loaded.write_response(|encoder| encoder.simple_string("OK"));
+        loaded.reply(|encoder| encoder.simple_string("OK"));
         loaded.abort();
         assert_eq!(
             *spawn_one_take(&loaded).borrow(),
@@ -501,7 +498,7 @@ mod tests {
         // 全局额度被别的连接占满：只归还本连接的额度唤不醒它。
         let global = Rc::new(Budget::new(16, 8));
         let neighbour = outbox_sharing(1024, &global);
-        neighbour.write_response(|encoder| encoder.bulk_string(b"0123456789"));
+        neighbour.reply(|encoder| encoder.bulk_string(b"0123456789"));
 
         let outbox = outbox_sharing(1024, &global);
         let room = spawn_room_wait(&outbox);

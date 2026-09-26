@@ -1,70 +1,140 @@
-//! 命令执行。
+//! 请求处理：解析、事务排队、执行、回复。
 
+use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::time::Instant;
 
-use super::outbox::Outbox;
-use super::session::{Session, TransactionError};
-use crate::command::{Command, ErrorReply, Owned, Payload, Request, TransactionControl};
-use crate::engine::{BlockingPop, Engine, KeyValueStore, PopOrWait};
-use crate::protocol::{ResponseEncoder, SUPPORTED_PROTOCOL_VERSION};
+use bytes::Bytes;
 
-/// 分发一条请求的结果。
-pub enum Dispatched {
-    /// 响应已经写进 outbox。
-    Responded,
-    /// 列表为空，`BLPOP` 已登记为等待者，需要真正阻塞。
+use super::session::{Session, TransactionError};
+use crate::command::{
+    Command, ErrorReply, Owned, Payload, Request, TransactionControl, parse_request,
+};
+use crate::engine::{BlockingPop, Engine, KeyValueStore, PopOrWait};
+use crate::protocol::{ProtocolError, RequestFrame, ResponseEncoder, SUPPORTED_PROTOCOL_VERSION};
+
+/// 回复的出口。
+pub trait ReplySink {
+    /// 编码**恰好一个**顶层回复值。
+    fn reply<R>(&self, encode: impl FnOnce(&mut ResponseEncoder<'_>) -> R) -> R;
+}
+
+/// 一条请求处理完之后的状态。
+pub enum Handled {
+    /// 回复已经写出。
+    Replied,
+    /// 回复要等 [`Suspended`] 完成才能写。
     ///
-    /// 同步的帧处理回调没法 await，所以把等待交回读取任务，由它在回调之外等待。
-    /// 这也顺带守住了顺序：该连接的后续帧在等待期间不会被处理。
-    MustBlock(BlockingPop),
+    /// 同步的帧处理回调没法 await，所以把等待交回调用方，由它在回调之外等待。
+    /// 等待期间该连接的后续请求不能处理，否则回复会乱序。
+    Suspended(Suspended),
+}
+
+/// 挂起中的请求：`BLPOP` 在空列表上等元素或等超时。
+pub struct Suspended {
+    blocking: BlockingPop,
+}
+
+impl Future for Suspended {
+    type Output = DeferredReply;
+
+    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+        let blocking = &mut self.get_mut().blocking;
+        Pin::new(&mut *blocking)
+            .poll(context)
+            .map(|element| DeferredReply {
+                key: blocking.key().clone(),
+                element,
+            })
+    }
+}
+
+/// 挂起结束后要写的回复。
+pub struct DeferredReply {
+    key: Bytes,
+    /// `None` 是超时。
+    element: Option<Bytes>,
+}
+
+impl DeferredReply {
+    pub fn write(self, sink: &impl ReplySink) {
+        sink.reply(|encoder| match &self.element {
+            Some(element) => write_popped(encoder, &self.key, element),
+            None => encoder.null(),
+        });
+    }
+}
+
+/// 处理一条请求。
+pub fn handle_request(
+    frame: &RequestFrame<'_>,
+    session: &mut Session,
+    engine: &Engine,
+    sink: &impl ReplySink,
+) -> Handled {
+    let (name, arguments) = frame.split_first();
+    match parse_request(name, arguments) {
+        Ok(request) => dispatch(request, session, engine, sink),
+        Err(error) => {
+            write_error(sink, &error);
+            // 排队期出错必须让 `EXEC` 整体拒绝，而不是执行剩下那些。
+            session.note_queueing_error();
+            Handled::Replied
+        }
+    }
+}
+
+/// 请求字节流错位时的回复。此后连接必须关闭。
+pub fn reply_protocol_error(sink: &impl ReplySink, error: &ProtocolError) {
+    sink.reply(|encoder| encoder.error("ERR", &error.to_string()));
 }
 
 /// 分发一条已校验的请求。
-pub fn dispatch(
+fn dispatch(
     request: Request<'_>,
     session: &mut Session,
     engine: &Engine,
-    outbox: &Outbox,
-) -> Dispatched {
+    sink: &impl ReplySink,
+) -> Handled {
     let command = match request {
         Request::Transaction(control) => {
-            control_transaction(control, session, engine, outbox);
-            return Dispatched::Responded;
+            control_transaction(control, session, engine, sink);
+            return Handled::Replied;
         }
         Request::Command(command) => command,
     };
 
     if session.is_queuing() {
         match session.enqueue(command) {
-            Ok(()) => outbox.write_response(|encoder| encoder.simple_string("QUEUED")),
-            Err(error) => write_error(outbox, &error),
+            Ok(()) => sink.reply(|encoder| encoder.simple_string("QUEUED")),
+            Err(error) => write_error(sink, &error),
         }
-        return Dispatched::Responded;
+        return Handled::Replied;
     }
 
     match command {
-        // `BLPOP` 是唯一可能挂起的命令，必须在创建 encoder 之前判定——阻塞时
-        // 不写任何响应，而 `ResponseEncoder` 要求恰好写一个顶层值。
+        // `BLPOP` 是唯一可能挂起的命令，必须在创建 encoder 之前判定——挂起时
+        // 不写任何回复，而 `ResponseEncoder` 要求恰好写一个顶层值。
         Command::PopFrontBlocking { key, timeout } => {
             match engine.pop_front_or_wait(key, timeout.deadline_from(Instant::now())) {
-                Err(_) => {
-                    outbox.write_response(write_wrong_type);
-                    Dispatched::Responded
-                }
+                Err(_) => sink.reply(write_wrong_type),
                 Ok(PopOrWait::Popped(element)) => {
-                    outbox.write_response(|encoder| write_popped(encoder, key, &element));
-                    Dispatched::Responded
+                    sink.reply(|encoder| write_popped(encoder, key, &element));
                 }
-                Ok(PopOrWait::Wait(blocking)) => Dispatched::MustBlock(blocking),
+                Ok(PopOrWait::Wait(blocking)) => {
+                    return Handled::Suspended(Suspended { blocking });
+                }
             }
+            Handled::Replied
         }
 
         immediate => {
             let client_id = session.client_id();
             engine.atomically(|store| {
-                outbox.write_response(|encoder| execute(&immediate, store, client_id, encoder));
+                sink.reply(|encoder| execute(&immediate, store, client_id, encoder));
             });
-            Dispatched::Responded
+            Handled::Replied
         }
     }
 }
@@ -74,22 +144,22 @@ fn control_transaction(
     control: TransactionControl,
     session: &mut Session,
     engine: &Engine,
-    outbox: &Outbox,
+    sink: &impl ReplySink,
 ) {
     match control {
-        TransactionControl::Begin => report(outbox, session.begin_transaction()),
-        TransactionControl::Discard => report(outbox, session.discard_transaction()),
+        TransactionControl::Begin => report(sink, session.begin_transaction()),
+        TransactionControl::Discard => report(sink, session.discard_transaction()),
         TransactionControl::Commit => match session.commit_transaction() {
-            Ok(queued) => commit(&queued, session.client_id(), engine, outbox),
-            Err(error) => write_error(outbox, &error),
+            Ok(queued) => commit(&queued, session.client_id(), engine, sink),
+            Err(error) => write_error(sink, &error),
         },
     }
 }
 
 /// `EXEC`：整个事务作为一个原子单元执行，整体作为一个数组回复。
-fn commit(queued: &[Command<Owned>], client_id: u64, engine: &Engine, outbox: &Outbox) {
+fn commit(queued: &[Command<Owned>], client_id: u64, engine: &Engine, sink: &impl ReplySink) {
     engine.atomically(|store| {
-        outbox.write_response(|encoder| {
+        sink.reply(|encoder| {
             encoder.array_header(queued.len());
             for command in queued {
                 execute(command, store, client_id, encoder);
@@ -99,10 +169,10 @@ fn commit(queued: &[Command<Owned>], client_id: u64, engine: &Engine, outbox: &O
 }
 
 /// 把 `Result<(), TransactionError>` 变成 `+OK` 或错误回复。
-fn report(outbox: &Outbox, outcome: Result<(), TransactionError>) {
+fn report(sink: &impl ReplySink, outcome: Result<(), TransactionError>) {
     match outcome {
-        Ok(()) => outbox.write_response(|encoder| encoder.simple_string("OK")),
-        Err(error) => write_error(outbox, &error),
+        Ok(()) => sink.reply(|encoder| encoder.simple_string("OK")),
+        Err(error) => write_error(sink, &error),
     }
 }
 
@@ -220,16 +290,8 @@ fn write_wrong_type(encoder: &mut ResponseEncoder<'_>) {
     );
 }
 
-pub fn write_error(outbox: &Outbox, error: &impl ErrorReply) {
-    outbox.write_response(|encoder| encoder.error(error.code(), &error.to_string()));
-}
-
-/// `BLPOP` 阻塞等待结束后的回复：拿到元素是 `[键, 元素]`，超时是 null。
-pub fn write_blocking_pop_reply(outbox: &Outbox, key: &[u8], element: Option<&[u8]>) {
-    outbox.write_response(|encoder| match element {
-        Some(element) => write_popped(encoder, key, element),
-        None => encoder.null(),
-    });
+fn write_error(sink: &impl ReplySink, error: &impl ErrorReply) {
+    sink.reply(|encoder| encoder.error(error.code(), &error.to_string()));
 }
 
 #[cfg(test)]
@@ -237,21 +299,35 @@ mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    use bytes::Bytes;
+    use bytes::{Bytes, BytesMut};
 
-    use super::{Dispatched, dispatch};
-    use crate::command::parse_request;
+    use super::{Handled, ReplySink, handle_request};
     use crate::config::BackpressureLimits;
     use crate::engine::{Engine, PopOrWait};
-    use crate::runtime::budget::Budget;
+    use crate::protocol::{AfterFrame, MAX_BULK_LENGTH, RequestAssembler, ResponseEncoder};
     use crate::runtime::executor::{run_ready_tasks, spawn};
-    use crate::server::outbox::Outbox;
     use crate::server::session::Session;
+
+    /// 把回复攒在内存里。
+    #[derive(Default)]
+    struct TestSink(RefCell<BytesMut>);
+
+    impl TestSink {
+        fn take(&self) -> Vec<u8> {
+            self.0.take().to_vec()
+        }
+    }
+
+    impl ReplySink for TestSink {
+        fn reply<R>(&self, encode: impl FnOnce(&mut ResponseEncoder<'_>) -> R) -> R {
+            encode(&mut ResponseEncoder::new(&mut self.0.borrow_mut()))
+        }
+    }
 
     struct Harness {
         engine: Engine,
         session: Session,
-        outbox: Outbox,
+        sink: TestSink,
     }
 
     /// 另一个客户端阻塞弹出的结果：外层 `None` 表示还在等。
@@ -266,21 +342,42 @@ mod tests {
             Self {
                 engine: Engine::new(),
                 session: Session::new(42, &limits),
-                outbox: Outbox::new(
-                    Rc::new(Budget::new(1 << 20, 1 << 19)),
-                    Rc::new(Budget::new(1 << 24, 1 << 23)),
-                ),
+                sink: TestSink::default(),
             }
         }
 
-        /// 执行 `"SET key value"` 这样的命令，返回写出的响应字节。
+        /// 执行 `"SET key value"` 这样的命令，返回写出的回复字节。
         #[track_caller]
         fn run(&mut self, request: &str) -> Vec<u8> {
             assert!(
-                matches!(self.dispatch(request), Dispatched::Responded),
-                "{request:?} 不该要求阻塞"
+                matches!(self.handle(request), Handled::Replied),
+                "{request:?} 不该挂起"
             );
-            self.outbox.drain_for_test().to_vec()
+            self.sink.take()
+        }
+
+        /// 把 `"SET key value"` 编码成请求帧交给 [`handle_request`]。
+        #[track_caller]
+        fn handle(&mut self, request: &str) -> Handled {
+            let words: Vec<&str> = request.split(' ').collect();
+            let mut wire = format!("*{}\r\n", words.len());
+            for word in words {
+                wire += &format!("${}\r\n{word}\r\n", word.len());
+            }
+
+            let mut handled = None;
+            RequestAssembler::new(MAX_BULK_LENGTH + 1)
+                .accept(wire.as_bytes(), |frame| {
+                    handled = Some(handle_request(
+                        &frame,
+                        &mut self.session,
+                        &self.engine,
+                        &self.sink,
+                    ));
+                    AfterFrame::Continue
+                })
+                .unwrap();
+            handled.expect("恰好一帧")
         }
 
         /// 让另一个客户端在空列表 `key` 上阻塞。
@@ -296,14 +393,6 @@ mod tests {
             .detach();
             run_ready_tasks();
             received
-        }
-
-        #[track_caller]
-        fn dispatch(&mut self, request: &str) -> Dispatched {
-            let arguments: Vec<&[u8]> = request.split(' ').map(str::as_bytes).collect();
-            let (name, rest) = arguments.split_first().expect("测试里的命令非空");
-            let request = parse_request(name, rest).expect("测试里的命令应当合法");
-            dispatch(request, &mut self.session, &self.engine, &self.outbox)
         }
     }
 
@@ -392,18 +481,36 @@ mod tests {
     }
 
     #[test]
-    fn blpop_on_an_empty_list_asks_to_block() {
+    fn blpop_on_an_empty_list_suspends_until_an_element_arrives() {
         let mut harness = Harness::new();
-        let outcome = harness.dispatch("BLPOP list 0");
-        assert!(
-            matches!(&outcome, Dispatched::MustBlock(blocking) if blocking.key() == &b"list"[..]),
-            "空列表上的 BLPOP 应当登记等待"
-        );
+        let Handled::Suspended(suspended) = harness.handle("BLPOP list 0") else {
+            panic!("空列表上的 BLPOP 应当挂起")
+        };
         assert_eq!(
-            harness.outbox.buffered_bytes(),
-            0,
-            "阻塞时不能写任何响应，否则响应会比请求多"
+            harness.sink.take(),
+            b"",
+            "挂起时不能写任何回复，否则回复会比请求多"
         );
+
+        let deferred = Rc::new(RefCell::new(None));
+        let slot = Rc::clone(&deferred);
+        spawn(async move {
+            *slot.borrow_mut() = Some(suspended.await);
+        })
+        .detach();
+        run_ready_tasks();
+        assert!(deferred.borrow().is_none());
+
+        harness
+            .engine
+            .atomically(|store| store.push_back(b"list", &[b"a"]))
+            .unwrap();
+        run_ready_tasks();
+        deferred
+            .take()
+            .expect("元素到达后应当恢复")
+            .write(&harness.sink);
+        assert_eq!(harness.sink.take(), b"*2\r\n$4\r\nlist\r\n$1\r\na\r\n");
     }
 
     // --- 连接命令 --------------------------------------------------------
@@ -465,7 +572,10 @@ mod tests {
         let mut harness = Harness::new();
         harness.run("MULTI");
         harness.run("SET a 1");
-        harness.session.note_queueing_error();
+        assert_eq!(
+            harness.run("GET"),
+            b"-ERR wrong number of arguments for 'get' command\r\n"
+        );
         assert_eq!(
             harness.run("EXEC"),
             b"-EXECABORT Transaction discarded because of previous errors.\r\n"
