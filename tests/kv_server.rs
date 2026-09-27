@@ -11,8 +11,8 @@ use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use phantasm::config::{BackpressureLimits, IoUringConfig, ServerConfig};
-use phantasm::server::Server;
+use phantasm::config::{BackpressureLimits, ConfigError, IoUringConfig, ServerConfig};
+use phantasm::server::{BindError, Server};
 
 /// 所有测试共享的服务实例。
 ///
@@ -31,9 +31,8 @@ fn start_server(config: ServerConfig) -> SocketAddr {
     .expect("绑定监听端口");
     let address = server.local_address();
     std::thread::spawn(move || {
-        if let Err(error) = server.run() {
-            eprintln!("服务退出: {error}");
-        }
+        let Err(error) = server.run();
+        eprintln!("服务退出: {error}");
     });
     address
 }
@@ -238,7 +237,7 @@ fn a_deep_pipeline_is_answered_completely_and_in_order() {
 
 #[test]
 fn a_deep_pipeline_of_tiny_responses_survives_many_yields() {
-    // 每条响应只有 3 字节，字节预算几乎不触发；推进靠的是条数预算反复让出。
+    // 每条响应只有 3 字节，输出额度远没用满；推进靠的是条数预算反复让出。
     // 把条数预算压到 4，强制走满让出-恢复路径。
     let address = start_server(ServerConfig {
         limits: BackpressureLimits {
@@ -561,6 +560,21 @@ fn a_client_that_vanishes_under_output_backpressure_frees_its_connection_slot() 
     next.expect(b"+PONG\r\n");
 }
 
+#[test]
+fn an_invalid_config_is_rejected_before_listening() {
+    let bound = Server::bind(ServerConfig {
+        listen_address: "127.0.0.1:0".parse().expect("字面量地址"),
+        max_connections: 0,
+        ..ServerConfig::default()
+    });
+    assert!(matches!(
+        bound,
+        Err(BindError::Config(ConfigError::Zero {
+            name: "max_connections"
+        }))
+    ));
+}
+
 // --- 互操作性 -------------------------------------------------------------
 
 #[test]
@@ -601,16 +615,4 @@ fn redis_cli_can_talk_to_the_server() {
     let rendered = String::from_utf8_lossy(&output.stdout);
     assert!(rendered.contains("proto"), "{rendered}");
     assert!(rendered.contains('3'), "{rendered}");
-}
-
-/// `BackpressureLimits` 的默认值必须自洽，否则服务起不来就会 panic。
-#[test]
-fn default_limits_are_self_consistent() {
-    let limits = BackpressureLimits::default();
-    assert!(
-        limits.per_connection_output_low_watermark < limits.per_connection_output_high_watermark
-    );
-    assert!(limits.per_connection_input_limit > phantasm::resp::wire::MAX_BULK_LENGTH);
-    assert!(limits.per_connection_received_buffer_limit > 0);
-    assert!(limits.global_output_byte_limit >= limits.per_connection_output_high_watermark);
 }

@@ -18,8 +18,8 @@ use crate::runtime::budget::Budget;
 ///
 /// 还没写出的字节——缓冲里的，以及交给写出任务但还没确认写出的——都计入两层
 /// [`Budget`]：每连接一层保证连接之间的公平，全局一层保证整机有界。写入时记账，
-/// 确认写出或中止作废时归还，每个字节恰好一次。只看缓冲长度会在 send 在飞期间
-/// 低估占用，于是读取任务会在内核尚未消化上一批时又灌进一批。
+/// 确认写出或中止作废时归还，每个字节恰好一次。在飞字节同样占着额度，读取任务
+/// 因此不会在内核消化上一批之前又灌进一批。
 ///
 /// # 批量合并
 ///
@@ -34,10 +34,9 @@ use crate::runtime::budget::Budget;
 ///   响应，写出任务冲干剩余字节后退出。
 /// * **中止**（[`abort`](Self::abort)）：收发出错，连接已经失效。剩余字节作废、
 ///   额度归还，两个任务停在哪个等待上都立即醒来退出。
-#[derive(Clone)]
 pub struct Outbox {
-    shared: Rc<RefCell<Shared>>,
-    connection_budget: Rc<Budget>,
+    state: RefCell<State>,
+    connection_budget: Budget,
     global_budget: Rc<Budget>,
 }
 
@@ -45,7 +44,7 @@ pub struct Outbox {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Aborted;
 
-struct Shared {
+struct State {
     /// 已编码、还没交给写出任务的响应。
     pending: BytesMut,
     /// 交给写出任务、还没确认写出的字节。短写剩下的部分留在这里，下一次先发它。
@@ -68,15 +67,15 @@ enum Phase {
 }
 
 impl Outbox {
-    pub fn new(connection_budget: Rc<Budget>, global_budget: Rc<Budget>) -> Self {
+    pub fn new(connection_budget: Budget, global_budget: Rc<Budget>) -> Self {
         Self {
-            shared: Rc::new(RefCell::new(Shared {
+            state: RefCell::new(State {
                 pending: BytesMut::new(),
                 unsent: Bytes::new(),
                 phase: Phase::Open,
                 writer: None,
                 reader: None,
-            })),
+            }),
             connection_budget,
             global_budget,
         }
@@ -94,8 +93,8 @@ impl Outbox {
     pub async fn wait_for_room(&self) -> Result<(), Aborted> {
         self.unless_aborted(async {
             // 两层依次各等一次即可：单连接额度只由本连接的读取任务记账，等全局额度
-            // 期间不会重新用满。获准即通过：复查水位会让刚获准的读取任务重新排到
-            // 队尾。
+            // 期间不会重新用满。获准即通过，不再复查水位，刚获准的读取任务因此不会
+            // 重新排到队尾。
             self.connection_budget.wait_for_headroom().await;
             self.global_budget.wait_for_headroom().await;
         })
@@ -110,11 +109,11 @@ impl Outbox {
         let mut future = pin!(future);
         poll_fn(|context| {
             {
-                let mut shared = self.shared.borrow_mut();
-                if shared.phase == Phase::Aborted {
+                let mut state = self.state.borrow_mut();
+                if state.phase == Phase::Aborted {
                     return Poll::Ready(Err(Aborted));
                 }
-                shared.reader = Some(context.waker().clone());
+                state.reader = Some(context.waker().clone());
             }
             future.as_mut().poll(context).map(Ok)
         })
@@ -132,13 +131,13 @@ impl Outbox {
     /// `bytes` 已真正写出：推进发送进度，释放两层额度。
     pub fn confirm_sent(&self, bytes: usize) {
         {
-            let mut shared = self.shared.borrow_mut();
+            let mut state = self.state.borrow_mut();
             // 中止时已经连同这些字节一起归还了额度。
-            if shared.phase == Phase::Aborted {
+            if state.phase == Phase::Aborted {
                 return;
             }
             // 发完时切出的是不引用原分配的空值，`pending` 因此能收回那块内存。
-            shared.unsent = shared.unsent.slice(bytes..);
+            state.unsent = state.unsent.slice(bytes..);
         }
         self.release(bytes);
     }
@@ -146,11 +145,11 @@ impl Outbox {
     /// 读取任务收尾：写出任务冲干剩余字节后退出。
     pub fn finish_reading(&self) {
         let writer = {
-            let mut shared = self.shared.borrow_mut();
-            if shared.phase == Phase::Open {
-                shared.phase = Phase::Draining;
+            let mut state = self.state.borrow_mut();
+            if state.phase == Phase::Open {
+                state.phase = Phase::Draining;
             }
-            shared.writer.take()
+            state.writer.take()
         };
         if let Some(writer) = writer {
             writer.wake();
@@ -160,25 +159,20 @@ impl Outbox {
     /// 连接已经失效：作废还没写出的字节并归还额度，唤醒两个任务各自退出。
     pub fn abort(&self) {
         let (discarded, wakers) = {
-            let mut shared = self.shared.borrow_mut();
-            if shared.phase == Phase::Aborted {
+            let mut state = self.state.borrow_mut();
+            if state.phase == Phase::Aborted {
                 return;
             }
-            shared.phase = Phase::Aborted;
-            let discarded = std::mem::take(&mut shared.pending).len()
-                + std::mem::take(&mut shared.unsent).len();
-            (discarded, [shared.writer.take(), shared.reader.take()])
+            state.phase = Phase::Aborted;
+            let discarded =
+                std::mem::take(&mut state.pending).len() + std::mem::take(&mut state.unsent).len();
+            (discarded, [state.writer.take(), state.reader.take()])
         };
         // 借用之外归还与唤醒：归还会唤醒等额度的其他连接。
         self.release(discarded);
         for waker in wakers.into_iter().flatten() {
             waker.wake();
         }
-    }
-
-    /// 尚未交给写出任务的字节数。
-    pub fn buffered_bytes(&self) -> usize {
-        self.shared.borrow().pending.len()
     }
 
     fn release(&self, bytes: usize) {
@@ -190,22 +184,17 @@ impl Outbox {
 impl ReplySink for Outbox {
     /// 编码一个顶层响应值，计入两层额度，并唤醒写出任务。
     ///
-    /// 连接已经中止时响应无处可去，直接丢弃；`encode` 照常执行，命令的副作用不受
-    /// 影响。
-    fn reply<R>(&self, encode: impl FnOnce(&mut ResponseEncoder<'_>) -> R) -> R {
-        let (result, written, writer) = {
-            let mut shared = self.shared.borrow_mut();
-            let before = shared.pending.len();
-            let result = {
-                let mut encoder = ResponseEncoder::new(&mut shared.pending);
-                encode(&mut encoder)
-            };
-            if shared.phase == Phase::Aborted {
-                shared.pending.truncate(before);
-                return result;
+    /// 连接已经中止时响应无处可去，编码之后丢弃。
+    fn reply(&self, encode: impl FnOnce(&mut ResponseEncoder<'_>)) {
+        let (written, writer) = {
+            let mut state = self.state.borrow_mut();
+            let before = state.pending.len();
+            encode(&mut ResponseEncoder::new(&mut state.pending));
+            if state.phase == Phase::Aborted {
+                state.pending.truncate(before);
+                return;
             }
-            let written = shared.pending.len() - before;
-            (result, written, shared.writer.take())
+            (state.pending.len() - before, state.writer.take())
         };
 
         self.connection_budget.charge(written);
@@ -213,7 +202,6 @@ impl ReplySink for Outbox {
         if let Some(writer) = writer {
             writer.wake();
         }
-        result
     }
 }
 
@@ -226,23 +214,23 @@ impl Future for NextToSend<'_> {
     type Output = Option<Bytes>;
 
     fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
-        let mut shared = self.outbox.shared.borrow_mut();
+        let mut state = self.outbox.state.borrow_mut();
 
-        if shared.phase == Phase::Aborted {
+        if state.phase == Phase::Aborted {
             return Poll::Ready(None);
         }
-        if shared.unsent.is_empty() && !shared.pending.is_empty() {
+        if state.unsent.is_empty() && !state.pending.is_empty() {
             // `split` 把已写内容切出去，剩余容量留在 pending 里继续复用；等切出
             // 去的那段发完并释放，`reserve` 还能把原分配收回来。
-            shared.unsent = shared.pending.split().freeze();
+            state.unsent = state.pending.split().freeze();
         }
-        if !shared.unsent.is_empty() {
-            return Poll::Ready(Some(shared.unsent.clone()));
+        if !state.unsent.is_empty() {
+            return Poll::Ready(Some(state.unsent.clone()));
         }
-        if shared.phase == Phase::Draining {
+        if state.phase == Phase::Draining {
             return Poll::Ready(None);
         }
-        shared.writer = Some(context.waker().clone());
+        state.writer = Some(context.waker().clone());
         Poll::Pending
     }
 }
@@ -258,28 +246,33 @@ mod tests {
     use super::{Aborted, Budget, Outbox, ReplySink};
     use crate::runtime::executor::{run_ready_tasks, spawn};
 
-    fn outbox(connection_limit: usize, global_limit: usize) -> Outbox {
+    fn outbox(connection_limit: usize, global_limit: usize) -> Rc<Outbox> {
         outbox_sharing(
             connection_limit,
             &Rc::new(Budget::new(global_limit, global_limit / 2)),
         )
     }
 
-    fn outbox_sharing(connection_limit: usize, global: &Rc<Budget>) -> Outbox {
-        Outbox::new(
-            Rc::new(Budget::new(connection_limit, connection_limit / 2)),
+    fn outbox_sharing(connection_limit: usize, global: &Rc<Budget>) -> Rc<Outbox> {
+        Rc::new(Outbox::new(
+            Budget::new(connection_limit, connection_limit / 2),
             Rc::clone(global),
-        )
+        ))
+    }
+
+    /// 尚未交给写出任务的字节数。
+    fn pending_len(outbox: &Outbox) -> usize {
+        outbox.state.borrow().pending.len()
     }
 
     /// 模拟写出任务：把每次取到的分段记下来。
     type SentChunks = Rc<RefCell<Vec<Option<Bytes>>>>;
 
     /// 启动一个只取一次的写出任务。
-    fn spawn_one_take(outbox: &Outbox) -> SentChunks {
+    fn spawn_one_take(outbox: &Rc<Outbox>) -> SentChunks {
         let chunks = SentChunks::default();
         let sink = Rc::clone(&chunks);
-        let outbox = outbox.clone();
+        let outbox = Rc::clone(outbox);
         spawn(async move {
             let chunk = outbox.next_to_send().await;
             sink.borrow_mut().push(chunk);
@@ -290,10 +283,10 @@ mod tests {
     }
 
     /// 启动一个等输出空间的读取任务，返回它等到的结果。
-    fn spawn_room_wait(outbox: &Outbox) -> Rc<RefCell<Option<Result<(), Aborted>>>> {
+    fn spawn_room_wait(outbox: &Rc<Outbox>) -> Rc<RefCell<Option<Result<(), Aborted>>>> {
         let outcome = Rc::new(RefCell::new(None));
         let sink = Rc::clone(&outcome);
-        let reader = outbox.clone();
+        let reader = Rc::clone(outbox);
         spawn(async move {
             let room = reader.wait_for_room().await;
             *sink.borrow_mut() = Some(room);
@@ -316,7 +309,7 @@ mod tests {
             chunks.borrow()[0].as_deref(),
             Some(&b"+OK\r\n+OK\r\n+OK\r\n"[..])
         );
-        assert_eq!(outbox.buffered_bytes(), 0);
+        assert_eq!(pending_len(&outbox), 0);
     }
 
     #[test]
@@ -359,7 +352,7 @@ mod tests {
 
         let chunks = SentChunks::default();
         let sink = Rc::clone(&chunks);
-        let writer = outbox.clone();
+        let writer = Rc::clone(&outbox);
         spawn(async move {
             // 一直取到 None，正是写出任务的真实循环形状。
             while let Some(chunk) = writer.next_to_send().await {
@@ -382,11 +375,11 @@ mod tests {
         outbox.reply(|encoder| encoder.bulk_string(b"hello"));
 
         let written = b"$5\r\nhello\r\n".len();
-        assert_eq!(outbox.buffered_bytes(), written);
+        assert_eq!(pending_len(&outbox), written);
 
         // 取走之后缓冲空了，但额度仍然占着——内核还没写完。
         let chunks = spawn_one_take(&outbox);
-        assert_eq!(outbox.buffered_bytes(), 0);
+        assert_eq!(pending_len(&outbox), 0);
         assert_eq!(
             outbox.connection_budget.used(),
             written,
@@ -471,7 +464,7 @@ mod tests {
         assert_eq!(global.used(), 0);
 
         outbox.reply(|encoder| encoder.simple_string("OK"));
-        assert_eq!(outbox.buffered_bytes(), 0, "中止之后的响应无处可去");
+        assert_eq!(pending_len(&outbox), 0, "中止之后的响应无处可去");
         assert_eq!(global.used(), 0);
     }
 
@@ -514,7 +507,7 @@ mod tests {
         let outbox = outbox(1024, 4096);
         let outcome = Rc::new(RefCell::new(None));
         let sink = Rc::clone(&outcome);
-        let reader = outbox.clone();
+        let reader = Rc::clone(&outbox);
         spawn(async move {
             let waited = reader.unless_aborted(pending::<()>()).await;
             *sink.borrow_mut() = Some(waited);

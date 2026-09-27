@@ -281,6 +281,7 @@ fn write_wrong_type(encoder: &mut ResponseEncoder<'_>) {
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
+    use std::ops::ControlFlow;
     use std::rc::Rc;
 
     use bytes::{Bytes, BytesMut};
@@ -288,7 +289,7 @@ mod tests {
     use super::{Handled, handle_request};
     use crate::config::BackpressureLimits;
     use crate::engine::{Engine, PopOrWait};
-    use crate::resp::wire::{AfterFrame, MAX_BULK_LENGTH, RequestAssembler, ResponseEncoder};
+    use crate::resp::wire::{MAX_BULK_LENGTH, RequestAssembler, ResponseEncoder};
     use crate::resp::{ReplySink, Session};
     use crate::runtime::executor::{run_ready_tasks, spawn};
 
@@ -303,8 +304,8 @@ mod tests {
     }
 
     impl ReplySink for TestSink {
-        fn reply<R>(&self, encode: impl FnOnce(&mut ResponseEncoder<'_>) -> R) -> R {
-            encode(&mut ResponseEncoder::new(&mut self.0.borrow_mut()))
+        fn reply(&self, encode: impl FnOnce(&mut ResponseEncoder<'_>)) {
+            encode(&mut ResponseEncoder::new(&mut self.0.borrow_mut()));
         }
     }
 
@@ -349,19 +350,20 @@ mod tests {
                 wire += &format!("${}\r\n{word}\r\n", word.len());
             }
 
-            let mut handled = None;
-            RequestAssembler::new(MAX_BULK_LENGTH + 1)
+            let flow = RequestAssembler::new(MAX_BULK_LENGTH + 1)
                 .accept(wire.as_bytes(), |frame| {
-                    handled = Some(handle_request(
+                    ControlFlow::Break(handle_request(
                         &frame,
                         &mut self.session,
                         &self.engine,
                         &self.sink,
-                    ));
-                    AfterFrame::Continue
+                    ))
                 })
                 .unwrap();
-            handled.expect("恰好一帧")
+            let ControlFlow::Break(handled) = flow else {
+                panic!("恰好一帧")
+            };
+            handled
         }
 
         /// 让另一个客户端在空列表 `key` 上阻塞。

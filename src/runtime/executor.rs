@@ -40,7 +40,7 @@ fn schedule(runnable: Runnable) {
 /// 在当前线程上启动一个任务。
 ///
 /// 返回的 [`Task`] 在 drop 时会**取消**该任务，fire-and-forget 需要
-/// [`Task::detach`]。连接任务应当把句柄留在注册表里，好让关机时能主动取消。
+/// [`Task::detach`]。
 pub fn spawn<F>(future: F) -> Task<F::Output>
 where
     F: Future + 'static,

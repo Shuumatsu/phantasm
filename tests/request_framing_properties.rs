@@ -6,7 +6,10 @@
 //! 2. **不丢不重**：帧的数量与顺序与编码时一致，参数字节逐一相等。
 //! 3. **永不 panic**：任意字节序列只能得到「帧」或「协议错误」，不能崩。
 
-use phantasm::resp::wire::{AfterFrame, MAX_BULK_LENGTH, RequestAssembler};
+use std::convert::Infallible;
+use std::ops::ControlFlow;
+
+use phantasm::resp::wire::{MAX_BULK_LENGTH, RequestAssembler};
 use proptest::prelude::*;
 
 fn encode_request(arguments: &[Vec<u8>]) -> Vec<u8> {
@@ -29,10 +32,10 @@ fn assemble_in_chunks(bytes: &[u8], chunk_sizes: &[usize]) -> Result<Vec<Vec<Vec
     while offset < bytes.len() {
         let size = chunk_sizes[size_index % chunk_sizes.len()].max(1);
         let end = (offset + size).min(bytes.len());
-        assembler
+        let ControlFlow::Continue(()) = assembler
             .accept(&bytes[offset..end], |frame| {
                 collected.push(frame.arguments().iter().map(|a| a.to_vec()).collect());
-                AfterFrame::Continue
+                ControlFlow::<Infallible>::Continue(())
             })
             .map_err(|error| error.to_string())?;
         offset = end;

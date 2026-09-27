@@ -1,13 +1,12 @@
 //! 监听、连接准入与服务入口。
 
+use std::convert::Infallible;
 use std::io;
 use std::net::SocketAddr;
 use std::rc::Rc;
 
-use super::connection::{self, ConnectionSetup, ConnectionSlot};
-use super::outbox::Outbox;
-use crate::config::ServerConfig;
-use crate::engine::Engine;
+use super::connection::{self, ConnectionSlot, ServerState};
+use crate::config::{ConfigError, ServerConfig};
 use crate::net::TcpListener;
 use crate::runtime::EventLoop;
 use crate::runtime::budget::Budget;
@@ -25,6 +24,15 @@ const LISTEN_BACKLOG: i32 = 1024;
 /// fd 可能超过 `max_connections`，超出量见 [`Acceptor`](crate::net::Acceptor)。
 const PENDING_CONNECTION_LIMIT: usize = 64;
 
+/// 服务无法启动。
+#[derive(Debug, thiserror::Error)]
+pub enum BindError {
+    #[error("配置无效：{0}")]
+    Config(#[from] ConfigError),
+    #[error("无法监听：{0}")]
+    Io(#[from] io::Error),
+}
+
 /// 服务入口。
 pub struct Server {
     config: ServerConfig,
@@ -32,11 +40,12 @@ pub struct Server {
 }
 
 impl Server {
-    /// 绑定监听端口。
+    /// 校验配置并绑定监听端口。
     ///
     /// 与 [`run`](Self::run) 分成两步，好让调用方用 0 号端口并读回内核实际分配
     /// 的地址。
-    pub fn bind(config: ServerConfig) -> io::Result<Self> {
+    pub fn bind(config: ServerConfig) -> Result<Self, BindError> {
+        config.validate()?;
         let listener = TcpListener::bind(config.listen_address, LISTEN_BACKLOG)?;
         Ok(Self { config, listener })
     }
@@ -45,24 +54,20 @@ impl Server {
         self.listener.local_address()
     }
 
-    /// 进入事件循环，直到出现无法恢复的错误。
-    pub fn run(self) -> io::Result<()> {
+    /// 进入事件循环，只在出现无法恢复的错误时返回。
+    pub fn run(self) -> io::Result<Infallible> {
         let Self { config, listener } = self;
         let mut event_loop = EventLoop::new(&config.io_uring)?;
         event_loop.block_on(accept_loop(listener, config))?
     }
 }
 
-async fn accept_loop(listener: TcpListener, config: ServerConfig) -> io::Result<()> {
-    let limits = Rc::new(config.limits.clone());
-    let engine = Rc::new(Engine::new());
+async fn accept_loop(listener: TcpListener, config: ServerConfig) -> io::Result<Infallible> {
+    let state = Rc::new(ServerState::new(config.limits));
+    // 名额逐个占用、逐个归还，空出一个就放行。
     let connection_slots = Rc::new(Budget::new(
         config.max_connections,
         config.max_connections - 1,
-    ));
-    let global_output = Rc::new(Budget::new(
-        limits.global_output_byte_limit,
-        limits.global_output_byte_limit - limits.global_output_byte_limit / 8,
     ));
     let mut next_client_id: u64 = 1;
 
@@ -72,7 +77,7 @@ async fn accept_loop(listener: TcpListener, config: ServerConfig) -> io::Result<
     loop {
         // 连接数到顶就不再取连接。待取连接攒满后多发 accept 停下，内核的 backlog
         // 替我们排队。
-        connection_slots.wait_for_headroom().await;
+        let slot = ConnectionSlot::acquire(&connection_slots).await;
 
         let stream = match acceptor.accept().await {
             Ok(stream) => stream,
@@ -84,7 +89,6 @@ async fn accept_loop(listener: TcpListener, config: ServerConfig) -> io::Result<
             Err(error) => return Err(error),
         };
 
-        connection_slots.charge(1);
         let client_id = next_client_id;
         next_client_id += 1;
 
@@ -93,20 +97,7 @@ async fn accept_loop(listener: TcpListener, config: ServerConfig) -> io::Result<
         }
         tracing::debug!(client_id, peer = ?stream.peer_address(), "接受连接");
 
-        connection::serve(ConnectionSetup {
-            stream,
-            engine: Rc::clone(&engine),
-            limits: Rc::clone(&limits),
-            outbox: Outbox::new(
-                Rc::new(Budget::new(
-                    limits.per_connection_output_high_watermark,
-                    limits.per_connection_output_low_watermark,
-                )),
-                Rc::clone(&global_output),
-            ),
-            client_id,
-            slot: Rc::new(ConnectionSlot::new(Rc::clone(&connection_slots))),
-        });
+        connection::serve(stream, slot, client_id, &state);
     }
 }
 

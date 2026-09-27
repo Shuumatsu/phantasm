@@ -1,21 +1,11 @@
 //! 把陆续到达的字节拼装成请求帧。
 
+use std::ops::ControlFlow;
+
 use bytes::BytesMut;
 
 use super::error::ProtocolError;
 use super::request::{RequestFrame, RequestFrameScanner, ScanOutcome, split_frame};
-
-/// 处理完一帧之后要不要继续解析这一批。
-///
-/// 背压与公平性的统一挂钩点：yield 预算用完、单连接输出超高水位、全局输出超限，
-/// 三者都表达为 `Pause`。未消费的字节会保留到下次 [`RequestAssembler::accept`]。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AfterFrame {
-    /// 继续解析本批里的下一帧。
-    Continue,
-    /// 停止解析。剩余字节留到下次。
-    Pause,
-}
 
 /// 每个连接一个：持有帧定界器和已到达、还没处理的字节。
 ///
@@ -56,32 +46,35 @@ impl RequestAssembler {
     }
 
     /// 是否停在帧边界上（没有半个帧悬着）。
-    ///
-    /// 连接被对端关闭时用它区分"客户端说完了"和"客户端说了半句就跑了"。
     pub fn is_at_frame_boundary(&self) -> bool {
         self.unprocessed.is_empty() && self.scanner.is_at_frame_boundary()
     }
 
-    /// 喂入一段新到达的字节，对其中每个完整帧调用 `handle`，返回交出去的帧数。
+    /// 喂入一段新到达的字节，对其中每个完整帧调用 `handle`，直到完整帧耗尽或
+    /// `handle` 要求停下。
     ///
-    /// 空帧（`*0\r\n`）静默消费，既不计数也不调用 `handle`：Redis 对它不执行也
-    /// 不回复，照做才能守住「每请求恰好一个响应」。
-    pub fn accept<Handle>(&mut self, arrived: &[u8], handle: Handle) -> Result<usize, ProtocolError>
+    /// `handle` 返回 `Break` 时原样交回调用方，剩余字节留到下次；返回 `Continue`
+    /// 表示完整帧已全部处理。空帧（`*0\r\n`）静默消费，不调用 `handle`：Redis 对它
+    /// 不执行也不回复，照做才能守住「每请求恰好一个响应」。
+    pub fn accept<B, Handle>(
+        &mut self,
+        arrived: &[u8],
+        handle: Handle,
+    ) -> Result<ControlFlow<B>, ProtocolError>
     where
-        Handle: FnMut(RequestFrame<'_>) -> AfterFrame,
+        Handle: FnMut(RequestFrame<'_>) -> ControlFlow<B>,
     {
         if self.unprocessed.is_empty() {
-            let (frames_handled, consumed) = drive_scanner(&mut self.scanner, arrived, handle)?;
+            let (flow, consumed) = drive_scanner(&mut self.scanner, arrived, handle)?;
             // 没消费完的尾巴必须拷走：`arrived` 是借来的 provided buffer，马上要
             // 归还缓冲池。正常情况下尾巴只有几十字节。
             self.stash(&arrived[consumed..])?;
-            Ok(frames_handled)
+            Ok(flow)
         } else {
             self.stash(arrived)?;
-            let (frames_handled, consumed) =
-                drive_scanner(&mut self.scanner, &self.unprocessed, handle)?;
+            let (flow, consumed) = drive_scanner(&mut self.scanner, &self.unprocessed, handle)?;
             self.compact_unprocessed(consumed);
-            Ok(frames_handled)
+            Ok(flow)
         }
     }
 
@@ -114,19 +107,18 @@ impl RequestAssembler {
     }
 }
 
-/// 在一段连续输入上反复定界 + 拆分，直到数据不够或 `handle` 要求暂停。
+/// 在一段连续输入上反复定界 + 拆分，直到数据不够或 `handle` 要求停下。
 ///
-/// 返回 `(交给 handle 的帧数, 已消费字节数)`。
-fn drive_scanner<Handle>(
+/// 返回 `(handle 的决定, 已消费字节数)`。
+fn drive_scanner<B, Handle>(
     scanner: &mut RequestFrameScanner,
     input: &[u8],
     mut handle: Handle,
-) -> Result<(usize, usize), ProtocolError>
+) -> Result<(ControlFlow<B>, usize), ProtocolError>
 where
-    Handle: FnMut(RequestFrame<'_>) -> AfterFrame,
+    Handle: FnMut(RequestFrame<'_>) -> ControlFlow<B>,
 {
     let mut consumed = 0;
-    let mut frames_handled = 0;
 
     while let ScanOutcome::Complete { frame_len } = scanner.scan(&input[consumed..])? {
         let frame_bytes = &input[consumed..consumed + frame_len];
@@ -136,11 +128,10 @@ where
             continue;
         };
 
-        frames_handled += 1;
-        if handle(frame) == AfterFrame::Pause {
-            break;
+        if let ControlFlow::Break(stop) = handle(frame) {
+            return Ok((ControlFlow::Break(stop), consumed));
         }
     }
 
-    Ok((frames_handled, consumed))
+    Ok((ControlFlow::Continue(()), consumed))
 }

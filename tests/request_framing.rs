@@ -1,6 +1,14 @@
 //! `RequestAssembler` 的行为测试，走的是 server 层会用的公开接口。
 
-use phantasm::resp::wire::{AfterFrame, MAX_BULK_LENGTH, ProtocolError, RequestAssembler};
+use std::convert::Infallible;
+use std::ops::ControlFlow;
+
+use phantasm::resp::wire::{MAX_BULK_LENGTH, ProtocolError, RequestAssembler};
+
+/// 处理完一帧后继续；类型保证从不停下。
+const CONTINUE: ControlFlow<Infallible> = ControlFlow::Continue(());
+/// 处理完一帧后停下，模拟 yield 预算耗尽、输出额度用满或请求挂起。
+const STOP: ControlFlow<()> = ControlFlow::Break(());
 
 fn encode(arguments: &[&[u8]]) -> Vec<u8> {
     let mut encoded = format!("*{}\r\n", arguments.len()).into_bytes();
@@ -21,9 +29,9 @@ fn assemble(chunks: &[&[u8]]) -> Result<Vec<Vec<Vec<u8>>>, ProtocolError> {
     let mut assembler = assembler();
     let mut collected = Vec::new();
     for chunk in chunks {
-        assembler.accept(chunk, |frame| {
+        let ControlFlow::Continue(()) = assembler.accept(chunk, |frame| {
             collected.push(frame.arguments().iter().map(|a| a.to_vec()).collect());
-            AfterFrame::Continue
+            CONTINUE
         })?;
     }
     Ok(collected)
@@ -104,24 +112,24 @@ fn pause_retains_unconsumed_bytes_for_the_next_call() {
     let mut assembler = assembler();
     let mut seen = Vec::new();
 
-    // 只处理一帧就暂停，模拟 yield 预算耗尽或输出水位到顶。
-    let handled = assembler
+    // 只处理一帧就停下。
+    let flow = assembler
         .accept(&wire, |frame| {
             seen.push(frame.argument(0).unwrap().to_vec());
-            AfterFrame::Pause
+            STOP
         })
         .unwrap();
-    assert_eq!(handled, 1);
+    assert_eq!(flow, STOP, "停下的决定原样交回调用方");
+    assert_eq!(seen, [b"PING".to_vec()]);
     assert!(assembler.buffered_bytes() > 0, "剩余字节必须被保留");
 
     // 恢复后剩下的帧照样按顺序出来，一个不丢。
-    let handled = assembler
+    let ControlFlow::Continue(()) = assembler
         .accept(&[], |frame| {
             seen.push(frame.argument(0).unwrap().to_vec());
-            AfterFrame::Continue
+            CONTINUE
         })
         .unwrap();
-    assert_eq!(handled, 2);
     assert_eq!(seen, [b"PING".to_vec(), b"GET".to_vec(), b"GET".to_vec()]);
     assert_eq!(assembler.buffered_bytes(), 0);
     assert!(assembler.is_at_frame_boundary());
@@ -135,22 +143,23 @@ fn stashed_bytes_wait_behind_the_paused_frame() {
 
     let mut assembler = assembler();
     let mut seen = Vec::new();
-    assembler
+    let flow = assembler
         .accept(&wire[..wire.len() - 3], |frame| {
             seen.push(frame.argument(0).unwrap().to_vec());
-            AfterFrame::Pause
+            STOP
         })
         .unwrap();
+    assert_eq!(flow, STOP);
 
     // 挂起期间到达的字节只收下，不定界；半个帧也照样接得上。
     assembler.stash(&wire[wire.len() - 3..]).unwrap();
     assembler.stash(&arriving).unwrap();
     assert_eq!(seen, [b"BLPOP".to_vec()]);
 
-    assembler
+    let ControlFlow::Continue(()) = assembler
         .accept(&[], |frame| {
             seen.push(frame.argument(0).unwrap().to_vec());
-            AfterFrame::Continue
+            CONTINUE
         })
         .unwrap();
     assert_eq!(seen, [b"BLPOP".to_vec(), b"GET".to_vec(), b"PING".to_vec()]);
@@ -175,14 +184,10 @@ fn frame_boundary_distinguishes_clean_from_truncated() {
     assert!(assembler.is_at_frame_boundary());
 
     let wire = encode(&[b"GET", b"key"]);
-    assembler
-        .accept(&wire[..5], |_| AfterFrame::Continue)
-        .unwrap();
+    let ControlFlow::Continue(()) = assembler.accept(&wire[..5], |_| CONTINUE).unwrap();
     assert!(!assembler.is_at_frame_boundary(), "半个帧悬着");
 
-    assembler
-        .accept(&wire[5..], |_| AfterFrame::Continue)
-        .unwrap();
+    let ControlFlow::Continue(()) = assembler.accept(&wire[5..], |_| CONTINUE).unwrap();
     assert!(assembler.is_at_frame_boundary());
 }
 
@@ -199,12 +204,10 @@ fn protocol_errors_surface_to_the_caller_for_connection_teardown() {
 fn rejects_requests_beyond_the_input_buffer_limit() {
     let mut assembler = RequestAssembler::new(MAX_BULK_LENGTH + 1024);
     let header = format!("*3\r\n$3\r\nSET\r\n$1\r\nk\r\n${}\r\n", MAX_BULK_LENGTH);
-    assembler
-        .accept(header.as_bytes(), |_| AfterFrame::Continue)
-        .unwrap();
+    let ControlFlow::Continue(()) = assembler.accept(header.as_bytes(), |_| CONTINUE).unwrap();
 
     let error = loop {
-        match assembler.accept(&vec![b'x'; 1024 * 1024], |_| AfterFrame::Continue) {
+        match assembler.accept(&vec![b'x'; 1024 * 1024], |_| CONTINUE) {
             Ok(_) => continue,
             Err(error) => break error,
         }

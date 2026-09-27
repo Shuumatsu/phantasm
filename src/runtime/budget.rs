@@ -21,8 +21,8 @@ use std::task::{Context, Poll, Waker};
 ///
 /// [`charge`](Self::charge) 从不拒绝：它记录的是已经发生的占用——执行过的命令
 /// 必须产出响应，内核写入过的 buffer 也收不回来。所以控制点在**占用之前**：
-/// 使用方先 [`wait_for_headroom`] 再占用。对输出字节而言，超支上限因此是单次
-/// 轮询的响应字节预算。
+/// 使用方先 [`wait_for_headroom`] 再占用。对输出字节而言，读取任务每处理完一帧
+/// 就检查一次是否用满，超支上限因此是一条响应。
 ///
 /// [`wait_for_headroom`]: Self::wait_for_headroom
 #[derive(Debug)]

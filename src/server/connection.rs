@@ -12,31 +12,47 @@ use super::outbox::{Aborted, Outbox};
 use crate::config::BackpressureLimits;
 use crate::engine::Engine;
 use crate::net::{Receiver, TcpStream};
-use crate::resp::wire::{AfterFrame, ProtocolError, RequestAssembler, RequestFrame};
+use crate::resp::wire::{ProtocolError, RequestAssembler, RequestFrame};
 use crate::resp::{Handled, Session, Suspended, handle_request, write_error};
 use crate::runtime::budget::Budget;
 use crate::runtime::executor::{spawn, yield_now};
 use crate::runtime::uring::ProvidedBuffer;
 
-/// 一条连接的运行参数。
-pub struct ConnectionSetup {
-    pub stream: TcpStream,
-    pub engine: Rc<Engine>,
-    pub limits: Rc<BackpressureLimits>,
-    pub outbox: Outbox,
-    pub client_id: u64,
-    /// 连接名额，两个任务都持有，最后一个退出时归还。
-    pub slot: Rc<ConnectionSlot>,
+/// 所有连接共享的状态。
+pub struct ServerState {
+    engine: Engine,
+    limits: BackpressureLimits,
+    /// 全部连接待发送字节的总额度。
+    global_output: Rc<Budget>,
 }
 
-/// 连接占用的准入名额。
+impl ServerState {
+    pub fn new(limits: BackpressureLimits) -> Self {
+        let global_output = Rc::new(Budget::new(
+            limits.global_output.high,
+            limits.global_output.low,
+        ));
+        Self {
+            engine: Engine::new(),
+            limits,
+            global_output,
+        }
+    }
+}
+
+/// 连接占用的准入名额，drop 时归还。
 pub struct ConnectionSlot {
     slots: Rc<Budget>,
 }
 
 impl ConnectionSlot {
-    pub fn new(slots: Rc<Budget>) -> Self {
-        Self { slots }
+    /// 等到有空名额并占用一个。
+    pub async fn acquire(slots: &Rc<Budget>) -> Self {
+        slots.wait_for_headroom().await;
+        slots.charge(1);
+        Self {
+            slots: Rc::clone(slots),
+        }
     }
 }
 
@@ -46,15 +62,23 @@ impl Drop for ConnectionSlot {
     }
 }
 
+/// 读取与写出两个任务共同持有的连接，最后一个任务退出时 fd 关闭、名额归还。
+struct Connection {
+    client_id: u64,
+    stream: TcpStream,
+    outbox: Outbox,
+    _slot: ConnectionSlot,
+}
+
 /// 为一条连接启动读取与写出两个任务。
 ///
 /// # 为什么是两个任务
 ///
-/// `BLPOP` 会让请求处理长时间挂起。单任务设计下，挂起期间已经生成的响应就冲
-/// 不出去，而客户端可能正等着那些响应才继续发送——直接死锁（crate 根文档不变量
-/// 6）。分成两个任务之后，读取侧可以放心地等任意久，写出侧照常排空。
+/// TCP 是全双工的：响应的发出与请求的到达互不依赖。读取任务会在输出空间、`BLPOP`、
+/// 让出上等待任意久，写出由独立的任务承担，已产出的响应才不受这些等待拖累（crate
+/// 根文档不变量 6）。
 ///
-/// 代价是每连接多一个任务分配，以及每个 flush 批次一次 waker 往返。因为
+/// 代价是每连接多一个任务分配，以及每批响应一次 waker 往返。因为
 /// [`run_ready_tasks`] 会把运行队列跑干，写出任务在**同一轮**里就能提交 send，
 /// 所以一次请求-响应往返仍然只有一次 `io_uring_enter`。
 ///
@@ -62,58 +86,31 @@ impl Drop for ConnectionSlot {
 ///
 /// 连接有两种结束方式，都经由 [`Outbox`] 通知另一个任务：对端关闭或请求字节流
 /// 错位时优雅关闭，冲干已有响应再断开；收发出错时中止，剩余响应作废（见
-/// [`ReadEnd`]）。两个任务都退出后，名额随最后一个引用归还，fd 随之关闭。
+/// [`ReadEnd`]）。
 ///
 /// [`run_ready_tasks`]: crate::runtime::executor::run_ready_tasks
-pub fn serve(setup: ConnectionSetup) {
-    let ConnectionSetup {
-        stream,
-        engine,
-        limits,
-        outbox,
+pub fn serve(stream: TcpStream, slot: ConnectionSlot, client_id: u64, state: &Rc<ServerState>) {
+    let output = state.limits.per_connection_output;
+    let connection = Rc::new(Connection {
         client_id,
-        slot,
-    } = setup;
-    let stream = Rc::new(stream);
+        stream,
+        outbox: Outbox::new(
+            Budget::new(output.high, output.low),
+            Rc::clone(&state.global_output),
+        ),
+        _slot: slot,
+    });
 
-    spawn(write_loop(
-        Rc::clone(&stream),
-        outbox.clone(),
-        Rc::clone(&slot),
-    ))
-    .detach();
-    spawn(read_loop(stream, engine, limits, outbox, client_id, slot)).detach();
-}
-
-/// 单轮轮询内的处理预算。
-///
-/// 两个单位都必需：只看字节挡不住"一百万条 `GET absent`"（每条响应 3 字节，
-/// 256 KiB 的字节预算要到八万多帧才触发），只看条数挡不住"一条 64 MiB 的 `GET`"。
-struct PollBudget {
-    frames_remaining: usize,
-    response_byte_limit: usize,
-}
-
-impl PollBudget {
-    fn new(limits: &BackpressureLimits) -> Self {
-        Self {
-            frames_remaining: limits.max_frames_per_poll,
-            response_byte_limit: limits.max_response_bytes_per_poll,
-        }
-    }
-
-    /// 记入一帧，返回本轮是否该停下来。`buffered_bytes` 是当前待发送字节数。
-    fn consume_frame(&mut self, buffered_bytes: usize) -> bool {
-        self.frames_remaining = self.frames_remaining.saturating_sub(1);
-        self.frames_remaining == 0 || buffered_bytes >= self.response_byte_limit
-    }
+    spawn(write_loop(Rc::clone(&connection))).detach();
+    spawn(read_loop(connection, Rc::clone(state))).detach();
 }
 
 /// 帧处理为什么停下来。
 enum Pause {
-    /// 单轮预算用完。让出 CPU 是连接之间唯一的公平机制——内存限额挡不住
-    /// "一个连接的百万条流水线在一次轮询里跑完"。
-    Budget,
+    /// 单轮帧数用完（见 [`BackpressureLimits::max_frames_per_poll`]）。
+    Yield,
+    /// 输出额度用满，等写出任务腾出空间。
+    Saturated,
     /// 请求挂起（`BLPOP` 等元素）。同步的帧处理回调没法 await，所以交回这里。
     Suspended(Suspended),
 }
@@ -143,23 +140,17 @@ impl From<Aborted> for ReadEnd {
 }
 
 /// 读取并执行，停下后按原因收尾。
-async fn read_loop(
-    stream: Rc<TcpStream>,
-    engine: Rc<Engine>,
-    limits: Rc<BackpressureLimits>,
-    outbox: Outbox,
-    client_id: u64,
-    _slot: Rc<ConnectionSlot>,
-) {
-    let Err(end) = Reader::new(&stream, &engine, &limits, &outbox, client_id)
-        .run()
-        .await;
+async fn read_loop(connection: Rc<Connection>, state: Rc<ServerState>) {
+    let Err(end) = Reader::new(&connection, &state).run().await;
+    let Connection {
+        client_id, outbox, ..
+    } = &*connection;
     match end {
         ReadEnd::PeerClosed => outbox.finish_reading(),
         ReadEnd::Malformed(error) => {
             tracing::debug!(client_id, %error, "协议错误，回复后关闭连接");
             // 字节流已经错位，回一条错误就必须关连接。
-            write_error(&outbox, &error);
+            write_error(outbox, &error);
             outbox.finish_reading();
         }
         ReadEnd::ReceiveFailed(error) => {
@@ -176,25 +167,22 @@ struct Reader<'connection> {
     assembler: RequestAssembler,
     session: Session,
     engine: &'connection Engine,
-    limits: &'connection BackpressureLimits,
     outbox: &'connection Outbox,
+    frames_per_poll: usize,
 }
 
 impl<'connection> Reader<'connection> {
-    fn new(
-        stream: &'connection TcpStream,
-        engine: &'connection Engine,
-        limits: &'connection BackpressureLimits,
-        outbox: &'connection Outbox,
-        client_id: u64,
-    ) -> Self {
+    fn new(connection: &'connection Connection, state: &'connection ServerState) -> Self {
+        let limits = &state.limits;
         Self {
-            receiver: stream.receiver(limits.per_connection_received_buffer_limit),
+            receiver: connection
+                .stream
+                .receiver(limits.per_connection_received_buffer_limit),
             assembler: RequestAssembler::new(limits.per_connection_input_limit),
-            session: Session::new(client_id, limits),
-            engine,
-            limits,
-            outbox,
+            session: Session::new(connection.client_id, limits),
+            engine: &state.engine,
+            outbox: &connection.outbox,
+            frames_per_poll: limits.max_frames_per_poll,
         }
     }
 
@@ -208,18 +196,20 @@ impl<'connection> Reader<'connection> {
 
             // 装配器会把没消费完的字节拷进自己的缓冲，所以 buffer 喂一次就能归还
             // 缓冲池，不随后面的让出或阻塞一起被钉住。
-            let mut pause = self.process_frames(&buffer)?;
+            let mut flow = self.process_frames(&buffer)?;
             drop(buffer);
 
-            // 这一批里的帧要处理干净，期间可能多次让出或阻塞。
-            while let Some(reason) = pause {
-                match reason {
-                    Pause::Budget => yield_now().await,
+            // 这一批里的帧要处理干净，期间可能多次让出或等待。
+            while let ControlFlow::Break(pause) = flow {
+                match pause {
+                    Pause::Yield => yield_now().await,
+                    // 等空间正是下面的 `wait_for_room`。
+                    Pause::Saturated => {}
                     Pause::Suspended(suspended) => self.resume(suspended).await?,
                 }
                 self.outbox.wait_for_room().await?;
                 // 后续轮次只消化装配器里还没处理的字节，不取新数据。
-                pause = self.process_frames(&[])?;
+                flow = self.process_frames(&[])?;
             }
         }
     }
@@ -233,23 +223,21 @@ impl<'connection> Reader<'connection> {
         }
     }
 
-    /// 把 `input`（接在装配器里还没处理的字节之后）里的帧逐个处理，直到数据耗尽
-    /// 或需要停下。
-    fn process_frames(&mut self, input: &[u8]) -> Result<Option<Pause>, ProtocolError> {
+    /// 把 `input`（接在装配器里还没处理的字节之后）里的帧逐个处理，直到完整帧
+    /// 耗尽或需要停下。
+    fn process_frames(&mut self, input: &[u8]) -> Result<ControlFlow<Pause>, ProtocolError> {
         let Self {
             assembler,
             session,
             engine,
-            limits,
             outbox,
+            frames_per_poll,
             ..
         } = self;
-        let mut budget = PollBudget::new(limits);
-        let mut pause = None;
+        let mut frames_left = *frames_per_poll;
         assembler.accept(input, |frame| {
-            handle_frame(frame, session, engine, outbox, &mut budget, &mut pause)
-        })?;
-        Ok(pause)
+            handle_frame(frame, session, engine, outbox, &mut frames_left)
+        })
     }
 
     /// 等挂起的请求完成，然后写它的回复。
@@ -286,32 +274,37 @@ impl<'connection> Reader<'connection> {
     }
 }
 
-/// 处理一帧，决定要不要停下来。
+/// 处理一帧，决定要不要停下来。`frames_left` 是本轮还能处理的帧数，至少为 1。
 fn handle_frame(
     frame: RequestFrame<'_>,
     session: &mut Session,
     engine: &Engine,
     outbox: &Outbox,
-    budget: &mut PollBudget,
-    pause: &mut Option<Pause>,
-) -> AfterFrame {
+    frames_left: &mut usize,
+) -> ControlFlow<Pause> {
     if let Handled::Suspended(suspended) = handle_request(&frame, session, engine, outbox) {
-        *pause = Some(Pause::Suspended(suspended));
-        return AfterFrame::Pause;
+        return ControlFlow::Break(Pause::Suspended(suspended));
     }
-
-    // 出错的帧同样计入：一百万条未知命令也能独占 CPU。
-    if budget.consume_frame(outbox.buffered_bytes()) || outbox.is_saturated() {
-        *pause = Some(Pause::Budget);
-        return AfterFrame::Pause;
+    if outbox.is_saturated() {
+        return ControlFlow::Break(Pause::Saturated);
     }
-    AfterFrame::Continue
+    *frames_left -= 1;
+    if *frames_left == 0 {
+        return ControlFlow::Break(Pause::Yield);
+    }
+    ControlFlow::Continue(())
 }
 
 /// 把累积的响应冲出去；发送失败就中止连接。
-async fn write_loop(stream: Rc<TcpStream>, outbox: Outbox, _slot: Rc<ConnectionSlot>) {
-    if let Err(error) = write_responses(&stream, &outbox).await {
-        tracing::debug!(%error, "发送失败，中止连接");
+async fn write_loop(connection: Rc<Connection>) {
+    let Connection {
+        client_id,
+        stream,
+        outbox,
+        ..
+    } = &*connection;
+    if let Err(error) = write_responses(stream, outbox).await {
+        tracing::debug!(client_id, %error, "发送失败，中止连接");
         outbox.abort();
     }
 }
@@ -334,77 +327,66 @@ async fn write_responses(stream: &TcpStream, outbox: &Outbox) -> io::Result<()> 
 
 #[cfg(test)]
 mod tests {
+    use std::ops::ControlFlow;
     use std::rc::Rc;
 
-    use super::{Outbox, Pause, PollBudget, Session, handle_frame};
+    use super::{Outbox, Pause, Session, handle_frame};
     use crate::config::BackpressureLimits;
     use crate::engine::Engine;
     use crate::resp::wire::RequestAssembler;
     use crate::runtime::budget::Budget;
 
-    fn limits(max_frames: usize, max_bytes: usize) -> BackpressureLimits {
-        BackpressureLimits {
-            max_frames_per_poll: max_frames,
-            max_response_bytes_per_poll: max_bytes,
-            ..BackpressureLimits::default()
-        }
-    }
-
-    #[test]
-    fn the_frame_count_stops_a_flood_of_tiny_responses() {
-        // 字节预算对每条 3 字节的响应几乎永不触发，条数预算才是这里的闸门。
-        let mut budget = PollBudget::new(&limits(4, 1 << 20));
-        for expected_frames in [3, 2, 1] {
-            assert!(!budget.consume_frame(3));
-            assert_eq!(budget.frames_remaining, expected_frames);
-        }
-        assert!(budget.consume_frame(3), "第四帧用完条数预算");
-    }
-
-    #[test]
-    fn the_byte_count_stops_a_single_huge_response() {
-        // 反过来：一条 64 MiB 的响应必须在条数预算耗尽之前就让出。
-        let mut budget = PollBudget::new(&limits(64, 256 * 1024));
-        assert!(budget.consume_frame(64 * 1024 * 1024));
-    }
-
-    #[test]
-    fn successfully_executed_frames_consume_the_frame_budget() {
-        let limits = limits(4, 1 << 20);
-        let engine = Engine::new();
-        let outbox = Outbox::new(
-            Rc::new(Budget::new(1 << 20, 1 << 19)),
+    fn outbox(connection_limit: usize) -> Outbox {
+        Outbox::new(
+            Budget::new(connection_limit, connection_limit / 2),
             Rc::new(Budget::new(1 << 24, 1 << 23)),
-        );
-        let mut session = Session::new(1, &limits);
-        let mut assembler = RequestAssembler::new(limits.per_connection_input_limit);
-        let mut budget = PollBudget::new(&limits);
-        let mut pause = None;
+        )
+    }
 
-        let pipeline = b"*2\r\n$3\r\nGET\r\n$6\r\nabsent\r\n".repeat(10);
-        let handled = assembler
-            .accept(&pipeline, |frame| {
-                handle_frame(
-                    frame,
-                    &mut session,
-                    &engine,
-                    &outbox,
-                    &mut budget,
-                    &mut pause,
-                )
+    /// 把 `pipeline` 逐帧处理，返回处理了几帧、为什么停下。
+    fn process(
+        pipeline: &[u8],
+        outbox: &Outbox,
+        frames_per_poll: usize,
+    ) -> (usize, ControlFlow<Pause>) {
+        let limits = BackpressureLimits::default();
+        let engine = Engine::new();
+        let mut session = Session::new(1, &limits);
+        let mut frames_left = frames_per_poll;
+        let mut handled = 0;
+        let flow = RequestAssembler::new(limits.per_connection_input_limit)
+            .accept(pipeline, |frame| {
+                handled += 1;
+                handle_frame(frame, &mut session, &engine, outbox, &mut frames_left)
             })
             .unwrap();
-
-        assert_eq!(handled, 4, "第四帧用完条数预算后必须停下");
-        assert!(matches!(pause, Some(Pause::Budget)));
+        (handled, flow)
     }
 
     #[test]
-    fn the_budget_does_not_underflow_when_reused() {
-        let mut budget = PollBudget::new(&limits(1, 1 << 20));
-        assert!(budget.consume_frame(0));
-        // 到点之后继续调用不能回绕。
-        assert!(budget.consume_frame(0));
-        assert_eq!(budget.frames_remaining, 0);
+    fn the_frame_budget_yields_after_a_fixed_number_of_frames() {
+        // 每条响应 3 字节，输出额度远没用满，让出只能由帧数触发。
+        let pipeline = b"*2\r\n$3\r\nGET\r\n$6\r\nabsent\r\n".repeat(10);
+        let (handled, flow) = process(&pipeline, &outbox(1 << 20), 4);
+        assert_eq!(handled, 4);
+        assert!(matches!(flow, ControlFlow::Break(Pause::Yield)));
+    }
+
+    #[test]
+    fn a_saturated_outbox_stops_before_the_next_frame() {
+        // 每条 `+PONG\r\n` 7 字节，第二条就越过 8 字节的额度。
+        let pipeline = b"*1\r\n$4\r\nPING\r\n".repeat(10);
+        let (handled, flow) = process(&pipeline, &outbox(8), 64);
+        assert_eq!(handled, 2);
+        assert!(matches!(flow, ControlFlow::Break(Pause::Saturated)));
+    }
+
+    #[test]
+    fn a_suspended_request_holds_back_the_frames_behind_it() {
+        let mut pipeline = b"*3\r\n$5\r\nBLPOP\r\n$4\r\nlist\r\n$1\r\n0\r\n".to_vec();
+        pipeline.extend(b"*1\r\n$4\r\nPING\r\n");
+        let (handled, flow) = process(&pipeline, &outbox(1 << 20), 64);
+        assert_eq!(handled, 1, "挂起的请求之后的帧必须等它的回复写出");
+        assert!(matches!(flow, ControlFlow::Break(Pause::Suspended(_))));
     }
 }

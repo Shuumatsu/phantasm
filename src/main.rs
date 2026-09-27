@@ -53,6 +53,6 @@ fn main() -> Result<()> {
     let config = CommandLine::parse().into_server_config();
     let server = phantasm::server::Server::bind(config)?;
     tracing::info!(address = %server.local_address(), "phantasm 启动");
-    server.run()?;
-    Ok(())
+    let Err(error) = server.run();
+    Err(error.into())
 }

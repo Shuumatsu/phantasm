@@ -7,4 +7,4 @@ mod connection;
 mod listen;
 mod outbox;
 
-pub use listen::Server;
+pub use listen::{BindError, Server};

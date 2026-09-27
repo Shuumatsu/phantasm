@@ -9,7 +9,7 @@ mod integer;
 mod request;
 mod response;
 
-pub use assembler::{AfterFrame, RequestAssembler};
+pub use assembler::RequestAssembler;
 pub use error::ProtocolError;
 pub use request::{MAX_ARGUMENT_COUNT, MAX_BULK_LENGTH, RequestFrame};
 pub use response::ResponseEncoder;
