@@ -185,16 +185,16 @@ impl ReplySink for Outbox {
     /// 编码一个顶层响应值，计入两层额度，并唤醒写出任务。
     ///
     /// 连接已经中止时响应无处可去，编码之后丢弃。
-    fn reply(&self, encode: impl FnOnce(&mut ResponseEncoder<'_>)) {
-        let (written, writer) = {
+    fn reply<R>(&self, encode: impl FnOnce(&mut ResponseEncoder<'_>) -> R) -> R {
+        let (result, written, writer) = {
             let mut state = self.state.borrow_mut();
             let before = state.pending.len();
-            encode(&mut ResponseEncoder::new(&mut state.pending));
+            let result = encode(&mut ResponseEncoder::new(&mut state.pending));
             if state.phase == Phase::Aborted {
                 state.pending.truncate(before);
-                return;
+                return result;
             }
-            (state.pending.len() - before, state.writer.take())
+            (result, state.pending.len() - before, state.writer.take())
         };
 
         self.connection_budget.charge(written);
@@ -202,6 +202,7 @@ impl ReplySink for Outbox {
         if let Some(writer) = writer {
             writer.wake();
         }
+        result
     }
 }
 

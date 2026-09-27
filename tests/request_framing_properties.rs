@@ -34,7 +34,12 @@ fn assemble_in_chunks(bytes: &[u8], chunk_sizes: &[usize]) -> Result<Vec<Vec<Vec
         let end = (offset + size).min(bytes.len());
         let ControlFlow::Continue(()) = assembler
             .accept(&bytes[offset..end], |frame| {
-                collected.push(frame.arguments().iter().map(|a| a.to_vec()).collect());
+                collected.push(
+                    std::iter::once(frame.name())
+                        .chain(frame.arguments().iter().copied())
+                        .map(<[u8]>::to_vec)
+                        .collect(),
+                );
                 ControlFlow::<Infallible>::Continue(())
             })
             .map_err(|error| error.to_string())?;

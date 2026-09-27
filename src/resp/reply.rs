@@ -6,11 +6,11 @@ use super::wire::{ProtocolError, ResponseEncoder};
 
 /// 回复的出口。
 pub trait ReplySink {
-    /// 编码**恰好一个**顶层回复值。
+    /// 编码一个顶层回复值。
     ///
-    /// 实现必须恰好调用一次 `encode`，回复无处可去时也一样：命令在 `encode` 里
-    /// 执行，读出的数据就地编码进回复，跳过它就跳过了命令的副作用。
-    fn reply(&self, encode: impl FnOnce(&mut ResponseEncoder<'_>));
+    /// 返回 `encode` 的结果：实现只能靠调用 `encode` 得到 `R`，而命令就在 `encode`
+    /// 里执行，由此保证它恰好执行一次。
+    fn reply<R>(&self, encode: impl FnOnce(&mut ResponseEncoder<'_>) -> R) -> R;
 }
 
 /// 能写成错误回复 `-<code> <message>\r\n` 的错误，`message` 取 [`fmt::Display`]，

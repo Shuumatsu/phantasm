@@ -111,7 +111,7 @@ enum Pause {
     Yield,
     /// 输出额度用满，等写出任务腾出空间。
     Saturated,
-    /// 请求挂起（`BLPOP` 等元素）。同步的帧处理回调没法 await，所以交回这里。
+    /// 请求挂起（`BLPOP` 等元素），见 [`Handled::Suspended`]。
     Suspended(Suspended),
 }
 
@@ -149,7 +149,7 @@ async fn read_loop(connection: Rc<Connection>, state: Rc<ServerState>) {
         ReadEnd::PeerClosed => outbox.finish_reading(),
         ReadEnd::Malformed(error) => {
             tracing::debug!(client_id, %error, "协议错误，回复后关闭连接");
-            // 字节流已经错位，回一条错误就必须关连接。
+            // 协议错误是致命的：回一条错误后关连接。
             write_error(outbox, &error);
             outbox.finish_reading();
         }

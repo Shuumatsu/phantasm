@@ -5,7 +5,7 @@ use std::ops::ControlFlow;
 use bytes::BytesMut;
 
 use super::error::ProtocolError;
-use super::request::{RequestFrame, RequestFrameScanner, ScanOutcome, split_frame};
+use super::request::{RequestFrame, RequestFrameScanner, ScanOutcome};
 
 /// 每个连接一个：持有帧定界器和已到达、还没处理的字节。
 ///
@@ -26,13 +26,7 @@ pub struct RequestAssembler {
 }
 
 impl RequestAssembler {
-    /// `unprocessed_limit` 必须大于 [`MAX_BULK_LENGTH`](super::MAX_BULK_LENGTH)：
-    /// 跨越多个 provided buffer 的大 bulk 要在这里攒齐。
     pub fn new(unprocessed_limit: usize) -> Self {
-        debug_assert!(
-            unprocessed_limit > super::MAX_BULK_LENGTH,
-            "未处理字节的上限必须容得下一个最大的 bulk，否则合法请求会被当成滥用"
-        );
         Self {
             scanner: RequestFrameScanner::new(),
             unprocessed: BytesMut::new(),
@@ -40,22 +34,11 @@ impl RequestAssembler {
         }
     }
 
-    /// 当前攒着的未处理字节数。
-    pub fn buffered_bytes(&self) -> usize {
-        self.unprocessed.len()
-    }
-
-    /// 是否停在帧边界上（没有半个帧悬着）。
-    pub fn is_at_frame_boundary(&self) -> bool {
-        self.unprocessed.is_empty() && self.scanner.is_at_frame_boundary()
-    }
-
-    /// 喂入一段新到达的字节，对其中每个完整帧调用 `handle`，直到完整帧耗尽或
+    /// 喂入一段新到达的字节，对其中每个完整的请求帧调用 `handle`，直到完整帧耗尽或
     /// `handle` 要求停下。
     ///
     /// `handle` 返回 `Break` 时原样交回调用方，剩余字节留到下次；返回 `Continue`
-    /// 表示完整帧已全部处理。空帧（`*0\r\n`）静默消费，不调用 `handle`：Redis 对它
-    /// 不执行也不回复，照做才能守住「每请求恰好一个响应」。
+    /// 表示完整帧已全部处理。
     pub fn accept<B, Handle>(
         &mut self,
         arrived: &[u8],
@@ -79,9 +62,6 @@ impl RequestAssembler {
     }
 
     /// 收下一段新到达的字节，不定界也不处理，留到下次 [`accept`](Self::accept)。
-    ///
-    /// 连接的请求处理挂起期间（`BLPOP`）仍要接收，否则看不到对端关闭；但后面的帧
-    /// 必须等挂起解除才能处理。
     pub fn stash(&mut self, arrived: &[u8]) -> Result<(), ProtocolError> {
         if self.unprocessed.len() + arrived.len() > self.unprocessed_limit {
             return Err(ProtocolError::InputBufferLimitExceeded);
@@ -107,7 +87,7 @@ impl RequestAssembler {
     }
 }
 
-/// 在一段连续输入上反复定界 + 拆分，直到数据不够或 `handle` 要求停下。
+/// 在一段连续输入上反复定界，直到数据不够或 `handle` 要求停下。
 ///
 /// 返回 `(handle 的决定, 已消费字节数)`。
 fn drive_scanner<B, Handle>(
@@ -119,19 +99,16 @@ where
     Handle: FnMut(RequestFrame<'_>) -> ControlFlow<B>,
 {
     let mut consumed = 0;
-
-    while let ScanOutcome::Complete { frame_len } = scanner.scan(&input[consumed..])? {
-        let frame_bytes = &input[consumed..consumed + frame_len];
-        consumed += frame_len;
-
-        let Some(frame) = split_frame(frame_bytes)? else {
-            continue;
-        };
-
-        if let ControlFlow::Break(stop) = handle(frame) {
-            return Ok((ControlFlow::Break(stop), consumed));
+    loop {
+        match scanner.scan(&input[consumed..])? {
+            ScanOutcome::NeedMoreData => return Ok((ControlFlow::Continue(()), consumed)),
+            ScanOutcome::Empty { frame_len } => consumed += frame_len,
+            ScanOutcome::Frame { frame, frame_len } => {
+                consumed += frame_len;
+                if let ControlFlow::Break(stop) = handle(frame) {
+                    return Ok((ControlFlow::Break(stop), consumed));
+                }
+            }
         }
     }
-
-    Ok((ControlFlow::Continue(()), consumed))
 }

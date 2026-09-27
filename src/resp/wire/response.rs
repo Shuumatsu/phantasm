@@ -1,7 +1,7 @@
 //! RESP3 响应编码。
 //!
-//! 编码器直接往连接的输出缓冲追加，不产生中间表示（没有 `ResponseValue` 这类
-//! 枚举）。命令执行时边算边编码，数据还在 L1 里就写成了线上字节。
+//! 编码器直接往连接的输出缓冲追加，不产生中间表示。命令执行时边算边编码，数据
+//! 还在 L1 里就写成了线上字节。
 
 use bytes::{BufMut, BytesMut};
 
@@ -9,7 +9,7 @@ use super::CRLF;
 
 /// 往输出缓冲里编码**恰好一个**顶层 RESP3 值。
 ///
-/// 容器类型（数组 / 映射 / push）用「先写头、再写元素」的方式发出：
+/// 容器类型（数组 / 映射）用「先写头、再写元素」的方式发出：
 ///
 /// ```
 /// # use bytes::BytesMut;
@@ -85,15 +85,6 @@ impl<'output> ResponseEncoder<'output> {
         self.write_marked_integer(b':', value);
     }
 
-    /// `#t\r\n` / `#f\r\n`。RESP3 专有。
-    pub fn boolean(&mut self, value: bool) {
-        self.account_for_one_value();
-        self.output.reserve(2 + CRLF.len());
-        self.output.put_u8(b'#');
-        self.output.put_u8(if value { b't' } else { b'f' });
-        self.output.put_slice(CRLF);
-    }
-
     /// `$5\r\nhello\r\n`。
     pub fn bulk_string(&mut self, bytes: &[u8]) {
         self.account_for_one_value();
@@ -110,7 +101,6 @@ impl<'output> ResponseEncoder<'output> {
     }
 
     /// `_\r\n`——RESP3 的 null，与 RESP2 的 `$-1\r\n` / `*-1\r\n` 不同编码。
-    /// 客户端必须先 `HELLO 3`。
     pub fn null(&mut self) {
         self.account_for_one_value();
         self.output.reserve(1 + CRLF.len());
@@ -133,16 +123,6 @@ impl<'output> ResponseEncoder<'output> {
         self.account_for_one_value();
         self.expect_nested_elements(pair_count * 2);
         self.write_marked_integer(b'%', pair_count as i64);
-    }
-
-    /// `><n>\r\n`——RESP3 的 out-of-band push 帧。
-    ///
-    /// push 帧不是对请求的回复，只能注入在完整帧的边界上（crate 根文档不变量
-    /// 1、2）。
-    pub fn push_header(&mut self, element_count: usize) {
-        self.account_for_one_value();
-        self.expect_nested_elements(element_count);
-        self.write_marked_integer(b'>', element_count as i64);
     }
 
     // --- 内部 ---------------------------------------------------------------
@@ -226,8 +206,6 @@ mod tests {
         assert_eq!(encode(|e| e.bulk_string(b"")), b"$0\r\n\r\n");
         assert_eq!(encode(|e| e.bulk_string(b"hello")), b"$5\r\nhello\r\n");
         assert_eq!(encode(|e| e.null()), b"_\r\n");
-        assert_eq!(encode(|e| e.boolean(true)), b"#t\r\n");
-        assert_eq!(encode(|e| e.boolean(false)), b"#f\r\n");
     }
 
     #[test]

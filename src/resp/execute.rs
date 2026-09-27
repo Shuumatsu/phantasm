@@ -7,7 +7,9 @@ use std::time::Instant;
 
 use bytes::Bytes;
 
-use super::command::{Command, Owned, Payload, Request, TransactionControl, parse_request};
+use super::command::{
+    Borrowed, Command, Owned, Payload, Request, TransactionControl, parse_request,
+};
 use super::reply::{ReplySink, write_error};
 use super::session::{Session, TransactionError};
 use super::wire::{RequestFrame, ResponseEncoder, SUPPORTED_PROTOCOL_VERSION};
@@ -19,8 +21,9 @@ pub enum Handled {
     Replied,
     /// 回复要等 [`Suspended`] 完成才能写。
     ///
-    /// 同步的帧处理回调没法 await，所以把等待交回调用方，由它在回调之外等待。
-    /// 等待期间该连接的后续请求不能处理，否则回复会乱序。
+    /// 挂起可能持续任意久，而请求帧活不过它所属的那一批处理（crate 根文档不变量
+    /// 4），所以挂起只带着拥有所有权的数据交回调用方，由它在帧处理之外等待。等待
+    /// 期间该连接的后续请求不能处理，否则回复会乱序。
     Suspended(Suspended),
 }
 
@@ -66,41 +69,39 @@ pub fn handle_request(
     engine: &Engine,
     sink: &impl ReplySink,
 ) -> Handled {
-    let (name, arguments) = frame.split_first();
-    match parse_request(name, arguments) {
-        Ok(request) => dispatch(request, session, engine, sink),
-        Err(error) => {
-            write_error(sink, &error);
-            // 排队期出错必须让 `EXEC` 整体拒绝，而不是执行剩下那些。
-            session.note_queueing_error();
-            Handled::Replied
-        }
-    }
-}
-
-/// 分发一条已校验的请求。
-fn dispatch(
-    request: Request<'_>,
-    session: &mut Session,
-    engine: &Engine,
-    sink: &impl ReplySink,
-) -> Handled {
-    let command = match request {
-        Request::Transaction(control) => {
+    let command = match parse_request(frame.name(), frame.arguments()) {
+        Ok(Request::Transaction(control)) => {
             control_transaction(control, session, engine, sink);
             return Handled::Replied;
         }
-        Request::Command(command) => command,
+        Ok(Request::Command(command)) => command,
+        Err(error) => {
+            write_error(sink, &error);
+            if let Some(queue) = session.queue() {
+                queue.abort();
+            }
+            return Handled::Replied;
+        }
     };
 
-    if session.is_queuing() {
-        match session.enqueue(command) {
+    if let Some(queue) = session.queue() {
+        match queue.push(command) {
             Ok(()) => sink.reply(|encoder| encoder.simple_string("QUEUED")),
             Err(error) => write_error(sink, &error),
         }
         return Handled::Replied;
     }
 
+    execute_now(command, session.client_id(), engine, sink)
+}
+
+/// 在事务之外执行一条命令。
+fn execute_now(
+    command: Command<Borrowed<'_>>,
+    client_id: u64,
+    engine: &Engine,
+    sink: &impl ReplySink,
+) -> Handled {
     match command {
         // `BLPOP` 是唯一可能挂起的命令，必须在创建 encoder 之前判定——挂起时
         // 不写任何回复，而 `ResponseEncoder` 要求恰好写一个顶层值。
@@ -118,7 +119,6 @@ fn dispatch(
         }
 
         immediate => {
-            let client_id = session.client_id();
             engine.atomically(|store| {
                 sink.reply(|encoder| execute(&immediate, store, client_id, encoder));
             });
@@ -240,7 +240,7 @@ fn execute<P: Payload>(
             Some(message) => encoder.bulk_string(message.as_ref()),
         },
 
-        Command::Hello { .. } => write_hello(encoder, client_id),
+        Command::Hello => write_hello(encoder, client_id),
     }
 }
 
@@ -289,7 +289,7 @@ mod tests {
     use super::{Handled, handle_request};
     use crate::config::BackpressureLimits;
     use crate::engine::{Engine, PopOrWait};
-    use crate::resp::wire::{MAX_BULK_LENGTH, RequestAssembler, ResponseEncoder};
+    use crate::resp::wire::{RequestAssembler, ResponseEncoder};
     use crate::resp::{ReplySink, Session};
     use crate::runtime::executor::{run_ready_tasks, spawn};
 
@@ -304,8 +304,8 @@ mod tests {
     }
 
     impl ReplySink for TestSink {
-        fn reply(&self, encode: impl FnOnce(&mut ResponseEncoder<'_>)) {
-            encode(&mut ResponseEncoder::new(&mut self.0.borrow_mut()));
+        fn reply<R>(&self, encode: impl FnOnce(&mut ResponseEncoder<'_>) -> R) -> R {
+            encode(&mut ResponseEncoder::new(&mut self.0.borrow_mut()))
         }
     }
 
@@ -350,7 +350,7 @@ mod tests {
                 wire += &format!("${}\r\n{word}\r\n", word.len());
             }
 
-            let flow = RequestAssembler::new(MAX_BULK_LENGTH + 1)
+            let flow = RequestAssembler::new(wire.len())
                 .accept(wire.as_bytes(), |frame| {
                     ControlFlow::Break(handle_request(
                         &frame,

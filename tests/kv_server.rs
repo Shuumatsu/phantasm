@@ -262,7 +262,7 @@ fn a_deep_pipeline_of_tiny_responses_survives_many_yields() {
 #[test]
 fn a_tiny_buffer_pool_serves_many_pipelining_connections() {
     // 池远小于并发需求，连接之间反复经历池耗尽、按 FIFO 等 buffer、重新提交；
-    // 每条请求又比一块 buffer 大，走跨 buffer 的残留拼接路径。
+    // 每条请求又比一块 buffer 大，走跨 buffer 的拼接路径。
     let address = start_server(ServerConfig {
         io_uring: IoUringConfig {
             provided_buffer_count: 8,

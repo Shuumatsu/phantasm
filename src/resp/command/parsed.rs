@@ -26,11 +26,8 @@ pub enum BlockingTimeout {
 }
 
 impl BlockingTimeout {
-    /// 从 `now` 起算的截止时刻，`None` 表示一直等。
-    ///
-    /// `Forever` 不登记定时器，因此不占定时器堆的槽位；连接总数上限已经约束了
-    /// 永久阻塞的客户端数量。超出 `Instant` 表示范围的截止时刻永远不会到来，
-    /// 同样是一直等。
+    /// 从 `now` 起算的截止时刻，`None` 表示一直等。超出 `Instant` 表示范围的截止
+    /// 时刻永远不会到来，同样是一直等。
     pub fn deadline_from(self, now: Instant) -> Option<Instant> {
         match self {
             Self::Forever => None,
@@ -109,9 +106,8 @@ pub enum Command<P: Payload> {
     },
     /// `PING [message]`
     Ping { message: Option<P::Bytes> },
-    /// `HELLO [protover]`。不带版本号时用当前协议回复；本服务只讲 RESP3，
-    /// 故两种形式回复相同。
-    Hello { protocol_version: Option<i64> },
+    /// `HELLO [protover]`。本服务只讲 RESP3，版本号只校验、不保留。
+    Hello,
 }
 
 impl<P: Payload> Command<P> {
@@ -129,7 +125,7 @@ impl<P: Payload> Command<P> {
             Self::SetMany { pairs } => total(pairs.as_ref()),
             Self::PushBack { key, elements } => key.as_ref().len() + total(elements.as_ref()),
             Self::Ping { message } => message.as_ref().map_or(0, |message| message.as_ref().len()),
-            Self::Hello { .. } => 0,
+            Self::Hello => 0,
         }
     }
 }
@@ -161,7 +157,7 @@ impl Command<Borrowed<'_>> {
             Self::Ping { message } => Command::Ping {
                 message: message.map(bytes),
             },
-            Self::Hello { protocol_version } => Command::Hello { protocol_version },
+            Self::Hello => Command::Hello,
         }
     }
 }
@@ -215,11 +211,14 @@ pub fn parse_request<'frame>(
         CommandName::Delete => Command::Delete {
             keys: at_least(arguments, 1, command_name)?,
         },
-        CommandName::PushBack => {
-            let arguments = at_least(arguments, 2, command_name)?;
-            let (&key, elements) = arguments.split_first().expect("至少两个参数");
-            Command::PushBack { key, elements }
-        }
+        CommandName::PushBack => match *arguments {
+            [key, ref elements @ ..] if !elements.is_empty() => Command::PushBack { key, elements },
+            _ => {
+                return Err(ParseError::WrongArgumentCount {
+                    command: command_name.canonical_name(),
+                });
+            }
+        },
         CommandName::PopFront => {
             let [key] = exactly(arguments, command_name)?;
             Command::PopFront { key }
@@ -242,17 +241,15 @@ pub fn parse_request<'frame>(
                 });
             }
         },
-        CommandName::Hello => match arguments {
-            [] => Command::Hello {
-                protocol_version: None,
-            },
-            [version] => Command::Hello {
-                protocol_version: Some(parse_protocol_version(version)?),
-            },
-            [_version, option, ..] => {
-                return Err(ParseError::unsupported_hello_option(option));
+        CommandName::Hello => {
+            if let [version, options @ ..] = arguments {
+                check_protocol_version(version)?;
+                if let [option, ..] = options {
+                    return Err(ParseError::unsupported_hello_option(option));
+                }
             }
-        },
+            Command::Hello
+        }
     };
     Ok(Request::Command(command))
 }
@@ -301,16 +298,16 @@ fn parse_blocking_timeout(text: &[u8]) -> Result<BlockingTimeout, ParseError> {
         .map_err(|_| ParseError::TimeoutNotAFloat)
 }
 
-/// 解析 `HELLO` 的版本号。
+/// 校验 `HELLO` 的版本号。
 ///
-/// 这里的整数规则与 RESP 长度头不同，两者不可共用一个解析函数：长度头允许前导
-/// 零（`$007` 等价于 `$7`），而 Redis 解析命令参数里的整数走 `string2ll`，它
-/// 拒绝前导零——`HELLO 03` 因此是 `NOPROTO` 而不是版本 3。
-fn parse_protocol_version(text: &[u8]) -> Result<i64, ParseError> {
-    if text != b"3" {
+/// 只认 [`SUPPORTED_PROTOCOL_VERSION`] 的规范十进制写法，其余一律 `NOPROTO`，包括
+/// Redis 按"不是整数"回 `ERR` 的输入——有意简化。
+fn check_protocol_version(text: &[u8]) -> Result<(), ParseError> {
+    let mut canonical = itoa::Buffer::new();
+    if text != canonical.format(SUPPORTED_PROTOCOL_VERSION).as_bytes() {
         return Err(ParseError::UnsupportedProtocolVersion);
     }
-    Ok(SUPPORTED_PROTOCOL_VERSION)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -501,24 +498,12 @@ mod tests {
 
     #[test]
     fn hello_accepts_only_resp3() {
-        with_parsed(&words("HELLO"), |parsed| {
-            assert_eq!(
-                parsed,
-                &Request::Command(Command::Hello {
-                    protocol_version: None
-                })
-            );
-        })
-        .unwrap();
-        with_parsed(&words("HELLO 3"), |parsed| {
-            assert_eq!(
-                parsed,
-                &Request::Command(Command::Hello {
-                    protocol_version: Some(3)
-                })
-            );
-        })
-        .unwrap();
+        for accepted in ["HELLO", "HELLO 3"] {
+            with_parsed(&words(accepted), |parsed| {
+                assert_eq!(parsed, &Request::Command(Command::Hello));
+            })
+            .unwrap();
+        }
 
         for rejected in ["2", "1", "4", "x", "3.0", "+3", "03"] {
             let error = expect_error(&[&b"HELLO"[..], rejected.as_bytes()]);
@@ -538,6 +523,11 @@ mod tests {
             ParseError::UnsupportedHelloOption {
                 option: "AUTH".to_owned()
             }
+        );
+        assert_eq!(
+            expect_error(&words("HELLO 2 AUTH user pass")),
+            ParseError::UnsupportedProtocolVersion,
+            "版本号先于选项校验"
         );
     }
 

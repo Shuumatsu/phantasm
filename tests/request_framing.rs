@@ -3,7 +3,7 @@
 use std::convert::Infallible;
 use std::ops::ControlFlow;
 
-use phantasm::resp::wire::{MAX_BULK_LENGTH, ProtocolError, RequestAssembler};
+use phantasm::resp::wire::{MAX_BULK_LENGTH, ProtocolError, RequestAssembler, RequestFrame};
 
 /// 处理完一帧后继续；类型保证从不停下。
 const CONTINUE: ControlFlow<Infallible> = ControlFlow::Continue(());
@@ -24,17 +24,47 @@ fn assembler() -> RequestAssembler {
     RequestAssembler::new(MAX_BULK_LENGTH + 1024)
 }
 
+/// 帧的全部参数（含命令名）。
+fn words(frame: &RequestFrame<'_>) -> Vec<Vec<u8>> {
+    std::iter::once(frame.name())
+        .chain(frame.arguments().iter().copied())
+        .map(<[u8]>::to_vec)
+        .collect()
+}
+
 /// 把 `chunks` 依次喂给装配器，收集所有帧的参数。
 fn assemble(chunks: &[&[u8]]) -> Result<Vec<Vec<Vec<u8>>>, ProtocolError> {
     let mut assembler = assembler();
     let mut collected = Vec::new();
     for chunk in chunks {
         let ControlFlow::Continue(()) = assembler.accept(chunk, |frame| {
-            collected.push(frame.arguments().iter().map(|a| a.to_vec()).collect());
+            collected.push(words(&frame));
             CONTINUE
         })?;
     }
     Ok(collected)
+}
+
+/// 把 `chunk` 喂给装配器并处理到底，返回各帧的命令名。
+fn feed(assembler: &mut RequestAssembler, chunk: &[u8]) -> Vec<Vec<u8>> {
+    let mut names = Vec::new();
+    let ControlFlow::Continue(()) = assembler
+        .accept(chunk, |frame| {
+            names.push(frame.name().to_vec());
+            CONTINUE
+        })
+        .unwrap();
+    names
+}
+
+/// 装配器停在帧边界上：再来一个完整帧，它必须单独、完整地出现。
+#[track_caller]
+fn assert_at_frame_boundary(assembler: &mut RequestAssembler) {
+    assert_eq!(
+        feed(assembler, &encode(&[b"PING"])),
+        [b"PING".to_vec()],
+        "不能有悬着的字节"
+    );
 }
 
 #[test]
@@ -115,24 +145,17 @@ fn pause_retains_unconsumed_bytes_for_the_next_call() {
     // 只处理一帧就停下。
     let flow = assembler
         .accept(&wire, |frame| {
-            seen.push(frame.argument(0).unwrap().to_vec());
+            seen.push(frame.name().to_vec());
             STOP
         })
         .unwrap();
     assert_eq!(flow, STOP, "停下的决定原样交回调用方");
     assert_eq!(seen, [b"PING".to_vec()]);
-    assert!(assembler.buffered_bytes() > 0, "剩余字节必须被保留");
 
     // 恢复后剩下的帧照样按顺序出来，一个不丢。
-    let ControlFlow::Continue(()) = assembler
-        .accept(&[], |frame| {
-            seen.push(frame.argument(0).unwrap().to_vec());
-            CONTINUE
-        })
-        .unwrap();
+    seen.extend(feed(&mut assembler, &[]));
     assert_eq!(seen, [b"PING".to_vec(), b"GET".to_vec(), b"GET".to_vec()]);
-    assert_eq!(assembler.buffered_bytes(), 0);
-    assert!(assembler.is_at_frame_boundary());
+    assert_at_frame_boundary(&mut assembler);
 }
 
 #[test]
@@ -145,7 +168,7 @@ fn stashed_bytes_wait_behind_the_paused_frame() {
     let mut seen = Vec::new();
     let flow = assembler
         .accept(&wire[..wire.len() - 3], |frame| {
-            seen.push(frame.argument(0).unwrap().to_vec());
+            seen.push(frame.name().to_vec());
             STOP
         })
         .unwrap();
@@ -156,21 +179,15 @@ fn stashed_bytes_wait_behind_the_paused_frame() {
     assembler.stash(&arriving).unwrap();
     assert_eq!(seen, [b"BLPOP".to_vec()]);
 
-    let ControlFlow::Continue(()) = assembler
-        .accept(&[], |frame| {
-            seen.push(frame.argument(0).unwrap().to_vec());
-            CONTINUE
-        })
-        .unwrap();
+    seen.extend(feed(&mut assembler, &[]));
     assert_eq!(seen, [b"BLPOP".to_vec(), b"GET".to_vec(), b"PING".to_vec()]);
-    assert!(assembler.is_at_frame_boundary());
+    assert_at_frame_boundary(&mut assembler);
 }
 
 #[test]
 fn stashing_counts_against_the_input_buffer_limit() {
-    let limit = MAX_BULK_LENGTH + 1024;
-    let mut assembler = RequestAssembler::new(limit);
-    assembler.stash(&vec![b'x'; limit]).unwrap();
+    let mut assembler = RequestAssembler::new(64);
+    assembler.stash(&[b'x'; 64]).unwrap();
     assert_eq!(
         assembler.stash(b"x"),
         Err(ProtocolError::InputBufferLimitExceeded),
@@ -179,16 +196,27 @@ fn stashing_counts_against_the_input_buffer_limit() {
 }
 
 #[test]
-fn frame_boundary_distinguishes_clean_from_truncated() {
+fn a_half_frame_waits_for_its_rest() {
     let mut assembler = assembler();
-    assert!(assembler.is_at_frame_boundary());
-
     let wire = encode(&[b"GET", b"key"]);
-    let ControlFlow::Continue(()) = assembler.accept(&wire[..5], |_| CONTINUE).unwrap();
-    assert!(!assembler.is_at_frame_boundary(), "半个帧悬着");
 
-    let ControlFlow::Continue(()) = assembler.accept(&wire[5..], |_| CONTINUE).unwrap();
-    assert!(assembler.is_at_frame_boundary());
+    assert!(feed(&mut assembler, &wire[..5]).is_empty(), "半个帧悬着");
+    assert_eq!(feed(&mut assembler, &wire[5..]), [b"GET".to_vec()]);
+    assert_at_frame_boundary(&mut assembler);
+}
+
+#[test]
+fn processed_bytes_do_not_accumulate() {
+    // 每帧都被切开，走拼接路径；上限只容得下两帧，处理过的字节不释放就会触顶。
+    let frame = encode(&[b"SET", b"key", b"value"]);
+    let stream = frame.repeat(1000);
+    let mut assembler = RequestAssembler::new(2 * frame.len());
+
+    let handled: usize = stream
+        .chunks(7)
+        .map(|chunk| feed(&mut assembler, chunk).len())
+        .sum();
+    assert_eq!(handled, 1000);
 }
 
 #[test]
@@ -202,15 +230,11 @@ fn protocol_errors_surface_to_the_caller_for_connection_teardown() {
 
 #[test]
 fn rejects_requests_beyond_the_input_buffer_limit() {
-    let mut assembler = RequestAssembler::new(MAX_BULK_LENGTH + 1024);
-    let header = format!("*3\r\n$3\r\nSET\r\n$1\r\nk\r\n${}\r\n", MAX_BULK_LENGTH);
-    let ControlFlow::Continue(()) = assembler.accept(header.as_bytes(), |_| CONTINUE).unwrap();
+    let wire = encode(&[b"SET", b"k", &[b'x'; 100]]);
+    let mut assembler = RequestAssembler::new(64);
 
-    let error = loop {
-        match assembler.accept(&vec![b'x'; 1024 * 1024], |_| CONTINUE) {
-            Ok(_) => continue,
-            Err(error) => break error,
-        }
-    };
-    assert_eq!(error, ProtocolError::InputBufferLimitExceeded);
+    let error = wire
+        .chunks(16)
+        .find_map(|chunk| assembler.accept(chunk, |_| CONTINUE).err());
+    assert_eq!(error, Some(ProtocolError::InputBufferLimitExceeded));
 }

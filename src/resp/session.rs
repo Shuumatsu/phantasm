@@ -34,41 +34,41 @@ impl ErrorReply for TransactionError {
 }
 
 /// 单连接的会话状态。
-///
-/// 不记录握手状态：本服务始终讲 RESP3，`HELLO` 只是一条返回服务端信息的普通
-/// 命令。客户端必须自己先发 `HELLO 3`（`redis-cli -3`），否则会按 RESP3 收到
-/// `_\r\n` 这类它读不懂的 null。
 #[derive(Debug)]
 pub struct Session {
     /// 分配给这条连接的编号，`HELLO` 要回给客户端。
     client_id: u64,
-    /// 事务队列的上限（条目数 / 字节数）。
-    queued_command_limit: usize,
-    queued_byte_limit: usize,
-    transaction: Transaction,
+    queue_limits: QueueLimits,
+    /// `MULTI` 之后的事务队列；`None` 表示不在事务里，命令立即执行。
+    transaction: Option<TransactionQueue>,
 }
 
-#[derive(Debug, Default)]
-enum Transaction {
-    /// 不在事务里：命令立即执行。
-    #[default]
-    Inactive,
-    /// `MULTI` 之后：命令排队并回 `+QUEUED`。
-    Queuing {
-        commands: Vec<Command<Owned>>,
-        queued_bytes: usize,
-        /// 排队期间有命令出错，`EXEC` 必须整体拒绝。
-        aborted: bool,
-    },
+/// 事务队列的上限（条目数 / 字节数）。
+#[derive(Debug, Clone, Copy)]
+struct QueueLimits {
+    commands: usize,
+    bytes: usize,
+}
+
+/// `MULTI` 之后排队等待 `EXEC` 的命令。
+#[derive(Debug)]
+pub struct TransactionQueue {
+    commands: Vec<Command<Owned>>,
+    queued_bytes: usize,
+    limits: QueueLimits,
+    /// 排队期间有命令被拒，`EXEC` 必须整体拒绝。
+    aborted: bool,
 }
 
 impl Session {
     pub fn new(client_id: u64, limits: &BackpressureLimits) -> Self {
         Self {
             client_id,
-            queued_command_limit: limits.per_connection_queued_command_limit,
-            queued_byte_limit: limits.per_connection_queued_byte_limit,
-            transaction: Transaction::default(),
+            queue_limits: QueueLimits {
+                commands: limits.per_connection_queued_command_limit,
+                bytes: limits.per_connection_queued_byte_limit,
+            },
+            transaction: None,
         }
     }
 
@@ -76,77 +76,66 @@ impl Session {
         self.client_id
     }
 
-    /// 命令是否应当排队而不是立即执行。
-    pub fn is_queuing(&self) -> bool {
-        matches!(self.transaction, Transaction::Queuing { .. })
+    /// 在事务里时交出事务队列：命令应当排队而不是立即执行。
+    pub fn queue(&mut self) -> Option<&mut TransactionQueue> {
+        self.transaction.as_mut()
     }
 
     /// `MULTI`
     pub fn begin_transaction(&mut self) -> Result<(), TransactionError> {
-        if self.is_queuing() {
+        if self.transaction.is_some() {
             return Err(TransactionError::Nested);
         }
-        self.transaction = Transaction::Queuing {
+        self.transaction = Some(TransactionQueue {
             commands: Vec::new(),
             queued_bytes: 0,
+            limits: self.queue_limits,
             aborted: false,
-        };
+        });
         Ok(())
-    }
-
-    /// 把一条命令排进事务队列。
-    ///
-    /// 命令拷贝成拥有所有权的形式：请求帧借用的是输入缓冲，而排队的命令要活到
-    /// `EXEC`，那时缓冲早已归还（crate 根文档不变量 4）。超限时标记中止而不只是
-    /// 回错误：截断的事务比拒绝执行的事务危险得多。
-    pub fn enqueue(&mut self, command: Command<Borrowed<'_>>) -> Result<(), TransactionError> {
-        let Transaction::Queuing {
-            commands,
-            queued_bytes,
-            aborted,
-        } = &mut self.transaction
-        else {
-            debug_assert!(false, "不在事务里却要求排队");
-            return Err(TransactionError::NotInTransaction { command: "MULTI" });
-        };
-
-        let size = command.payload_len();
-        if commands.len() >= self.queued_command_limit
-            || *queued_bytes + size > self.queued_byte_limit
-        {
-            *aborted = true;
-            return Err(TransactionError::QueueFull);
-        }
-
-        commands.push(command.into_owned());
-        *queued_bytes += size;
-        Ok(())
-    }
-
-    /// 排队期间有命令没通过校验，`EXEC` 必须整体拒绝。
-    pub fn note_queueing_error(&mut self) {
-        if let Transaction::Queuing { aborted, .. } = &mut self.transaction {
-            *aborted = true;
-        }
     }
 
     /// `EXEC`：取出排队的命令，会话回到非事务状态。
     pub fn commit_transaction(&mut self) -> Result<Vec<Command<Owned>>, TransactionError> {
-        let taken = std::mem::take(&mut self.transaction);
-        match taken {
-            Transaction::Inactive => Err(TransactionError::NotInTransaction { command: "EXEC" }),
-            Transaction::Queuing { aborted: true, .. } => Err(TransactionError::Aborted),
-            Transaction::Queuing { commands, .. } => Ok(commands),
+        match self.transaction.take() {
+            None => Err(TransactionError::NotInTransaction { command: "EXEC" }),
+            Some(TransactionQueue { aborted: true, .. }) => Err(TransactionError::Aborted),
+            Some(TransactionQueue { commands, .. }) => Ok(commands),
         }
     }
 
     /// `DISCARD`
     pub fn discard_transaction(&mut self) -> Result<(), TransactionError> {
-        if !self.is_queuing() {
-            return Err(TransactionError::NotInTransaction { command: "DISCARD" });
+        match self.transaction.take() {
+            None => Err(TransactionError::NotInTransaction { command: "DISCARD" }),
+            Some(_) => Ok(()),
         }
-        self.transaction = Transaction::Inactive;
+    }
+}
+
+impl TransactionQueue {
+    /// 把一条命令排进队列。
+    ///
+    /// 命令拷贝成拥有所有权的形式：请求帧借用的是输入缓冲，而排队的命令要活到
+    /// `EXEC`，那时缓冲早已归还（crate 根文档不变量 4）。超限时中止事务而不只是
+    /// 回错误：截断的事务比拒绝执行的事务危险得多。
+    pub fn push(&mut self, command: Command<Borrowed<'_>>) -> Result<(), TransactionError> {
+        let size = command.payload_len();
+        if self.commands.len() >= self.limits.commands
+            || self.queued_bytes + size > self.limits.bytes
+        {
+            self.abort();
+            return Err(TransactionError::QueueFull);
+        }
+
+        self.commands.push(command.into_owned());
+        self.queued_bytes += size;
         Ok(())
+    }
+
+    /// 排队期间有命令被拒：`EXEC` 必须整体拒绝，而不是执行剩下那些。
+    pub fn abort(&mut self) {
+        self.aborted = true;
     }
 }
 
@@ -167,23 +156,21 @@ mod tests {
 
     #[test]
     fn commands_execute_immediately_outside_a_transaction() {
-        let session = session();
-        assert!(!session.is_queuing());
+        assert!(session().queue().is_none());
     }
 
     #[test]
     fn multi_then_exec_replays_the_queue_in_order() {
         let mut session = session();
         session.begin_transaction().unwrap();
-        assert!(session.is_queuing());
-
-        session
-            .enqueue(Command::Set {
+        let queue = session.queue().expect("MULTI 之后应当排队");
+        queue
+            .push(Command::Set {
                 key: b"a",
                 value: b"1",
             })
             .unwrap();
-        session.enqueue(Command::Get { key: b"a" }).unwrap();
+        queue.push(Command::Get { key: b"a" }).unwrap();
 
         assert_eq!(
             session.commit_transaction().unwrap(),
@@ -197,7 +184,7 @@ mod tests {
                 },
             ]
         );
-        assert!(!session.is_queuing(), "EXEC 之后回到非事务状态");
+        assert!(session.queue().is_none(), "EXEC 之后回到非事务状态");
     }
 
     #[test]
@@ -212,7 +199,7 @@ mod tests {
         let mut session = session();
         session.begin_transaction().unwrap();
         assert_eq!(session.begin_transaction(), Err(TransactionError::Nested));
-        assert!(session.is_queuing(), "被拒的 MULTI 不能破坏已有事务");
+        assert!(session.queue().is_some(), "被拒的 MULTI 不能破坏已有事务");
     }
 
     #[test]
@@ -232,10 +219,10 @@ mod tests {
     fn discard_drops_the_queue() {
         let mut session = session();
         session.begin_transaction().unwrap();
-        session.enqueue(PING).unwrap();
+        session.queue().unwrap().push(PING).unwrap();
         session.discard_transaction().unwrap();
 
-        assert!(!session.is_queuing());
+        assert!(session.queue().is_none());
         assert_eq!(
             session.commit_transaction(),
             Err(TransactionError::NotInTransaction { command: "EXEC" })
@@ -247,13 +234,14 @@ mod tests {
         // Redis 语义：排队期出过错的事务必须整体拒绝，而不是执行剩下那些。
         let mut session = session();
         session.begin_transaction().unwrap();
-        session.enqueue(PING).unwrap();
-        session.note_queueing_error();
+        let queue = session.queue().unwrap();
+        queue.push(PING).unwrap();
+        queue.abort();
 
         let error = session.commit_transaction().unwrap_err();
         assert_eq!(error, TransactionError::Aborted);
         assert_eq!(error.code(), "EXECABORT");
-        assert!(!session.is_queuing(), "被拒的 EXEC 同样结束事务");
+        assert!(session.queue().is_none(), "被拒的 EXEC 同样结束事务");
     }
 
     #[test]
@@ -264,9 +252,10 @@ mod tests {
         };
         let mut session = Session::new(1, &limits);
         session.begin_transaction().unwrap();
-        session.enqueue(PING).unwrap();
-        session.enqueue(PING).unwrap();
-        assert_eq!(session.enqueue(PING), Err(TransactionError::QueueFull));
+        let queue = session.queue().unwrap();
+        queue.push(PING).unwrap();
+        queue.push(PING).unwrap();
+        assert_eq!(queue.push(PING), Err(TransactionError::QueueFull));
 
         assert_eq!(
             session.commit_transaction(),
@@ -284,7 +273,7 @@ mod tests {
         let mut session = Session::new(1, &limits);
         session.begin_transaction().unwrap();
         assert_eq!(
-            session.enqueue(Command::Set {
+            session.queue().unwrap().push(Command::Set {
                 key: b"key",
                 value: b"a-long-enough-value",
             }),
@@ -300,7 +289,9 @@ mod tests {
         {
             let scratch = b"keyvalue".to_vec();
             session
-                .enqueue(Command::Set {
+                .queue()
+                .unwrap()
+                .push(Command::Set {
                     key: &scratch[..3],
                     value: &scratch[3..],
                 })

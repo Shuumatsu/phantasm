@@ -28,11 +28,11 @@ pub struct BackpressureLimits {
     /// 数据；到上限就停止接收，数据留在 socket 缓冲里。没有这一层，一个只发不收
     /// 的客户端就能吃光整个池，其余连接全部拿不到 buffer。
     pub per_connection_received_buffer_limit: usize,
-    /// 单连接已收到、还没处理的字节上限：跨 recv 的不完整帧尾巴，以及 `BLPOP`
+    /// 单连接已收到、还没处理的字节上限，按整帧计（含长度头），也包括 `BLPOP`
     /// 阻塞期间继续收下的数据。超过即按协议错误关连接。
     ///
-    /// 必须大于 [`MAX_BULK_LENGTH`]：跨越多个 provided buffer 的大 `SET` 要在这里
-    /// 攒齐，上限设小了会把合法请求当成滥用。
+    /// 跨越多个 provided buffer 的帧要在这里攒齐，所以它同时是单个请求帧的大小上限。
+    /// 默认值容得下一个带最大 bulk（[`MAX_BULK_LENGTH`]）的请求。
     pub per_connection_input_limit: usize,
     /// 单连接 `MULTI` 事务队列的上限（条目数 / 字节数）。
     pub per_connection_queued_command_limit: usize,
@@ -89,9 +89,6 @@ pub enum ConfigError {
         high: usize,
         low: usize,
     },
-
-    #[error("per_connection_input_limit（{limit}）必须大于最大 bulk 长度 {MAX_BULK_LENGTH}")]
-    InputLimitBelowBulk { limit: usize },
 }
 
 impl ServerConfig {
@@ -111,13 +108,7 @@ impl BackpressureLimits {
             "per_connection_received_buffer_limit",
             self.per_connection_received_buffer_limit,
         )?;
-        at_least_one("max_frames_per_poll", self.max_frames_per_poll)?;
-        if self.per_connection_input_limit <= MAX_BULK_LENGTH {
-            return Err(ConfigError::InputLimitBelowBulk {
-                limit: self.per_connection_input_limit,
-            });
-        }
-        Ok(())
+        at_least_one("max_frames_per_poll", self.max_frames_per_poll)
     }
 }
 
@@ -187,7 +178,7 @@ impl Default for ServerConfig {
 
 #[cfg(test)]
 mod tests {
-    use super::{BackpressureLimits, ConfigError, MAX_BULK_LENGTH, ServerConfig, Watermarks};
+    use super::{BackpressureLimits, ConfigError, ServerConfig, Watermarks};
 
     fn with_limits(limits: BackpressureLimits) -> ServerConfig {
         ServerConfig {
@@ -244,20 +235,6 @@ mod tests {
                 name: "global_output",
                 high: 8,
                 low: 8,
-            })
-        );
-    }
-
-    #[test]
-    fn the_input_limit_must_hold_the_largest_bulk() {
-        let config = with_limits(BackpressureLimits {
-            per_connection_input_limit: MAX_BULK_LENGTH,
-            ..BackpressureLimits::default()
-        });
-        assert_eq!(
-            config.validate(),
-            Err(ConfigError::InputLimitBelowBulk {
-                limit: MAX_BULK_LENGTH
             })
         );
     }
