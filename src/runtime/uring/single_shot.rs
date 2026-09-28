@@ -44,10 +44,8 @@ pub(crate) struct SingleShotShared {
 }
 
 enum State {
-    /// SQE 已提交，还没有 future 登记 waker。
-    Submitted,
-    /// 有 future 在等。
-    Awaited(Waker),
+    /// 完成事件未到。`Some` 是最近一次轮询留下的 waker。
+    Waiting(Option<Waker>),
     /// 完成事件已到，future 还没来取。
     Ready(Completion),
     /// future 已 drop，内核可能仍在读写这些资源；等完成事件到达才释放。
@@ -55,9 +53,9 @@ enum State {
 }
 
 impl SingleShotShared {
-    pub(crate) fn submitted() -> Rc<Self> {
+    pub(crate) fn new() -> Rc<Self> {
         Rc::new(Self {
-            state: RefCell::new(State::Submitted),
+            state: RefCell::new(State::Waiting(None)),
         })
     }
 
@@ -65,10 +63,8 @@ impl SingleShotShared {
     ///
     /// 资源若寄存在此，会在返回前释放——此刻内核已经交还所有权。
     pub(crate) fn complete(&self, completion: Completion) -> Option<Waker> {
-        let previous = self.state.replace(State::Ready(completion));
-        match previous {
-            State::Submitted => None,
-            State::Awaited(waker) => Some(waker),
+        match self.state.replace(State::Ready(completion)) {
+            State::Waiting(waker) => waker,
             State::Abandoned(resources) => {
                 drop(resources);
                 None
@@ -82,13 +78,13 @@ impl SingleShotShared {
 
     /// future 轮询：取走完成事件，或登记 waker。
     fn poll(&self, waker: &Waker) -> Option<Completion> {
-        let mut state = self.state.borrow_mut();
-        match &*state {
+        match &mut *self.state.borrow_mut() {
             State::Ready(completion) => Some(*completion),
-            _ => {
-                *state = State::Awaited(waker.clone());
+            State::Waiting(registered) => {
+                *registered = Some(waker.clone());
                 None
             }
+            State::Abandoned(_) => unreachable!("future drop 之后不可能再被轮询"),
         }
     }
 

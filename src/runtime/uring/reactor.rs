@@ -84,7 +84,7 @@ pub(crate) unsafe fn start_single_shot<R: StableResources>(
     resources: R,
 ) -> SingleShot<R> {
     with_reactor(|reactor| {
-        let shared = SingleShotShared::submitted();
+        let shared = SingleShotShared::new();
         let target = CompletionTarget::SingleShot(Rc::clone(&shared));
         // SAFETY: 由本函数的调用方保证。
         unsafe { reactor.track(entry, target) };
