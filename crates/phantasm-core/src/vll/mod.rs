@@ -417,4 +417,195 @@ impl<P> Vll<P> {
             .value
             .key
     }
+
+    pub fn sweep(&mut self, budget: usize, granted: &mut impl Extend<RegistrationId>) {
+        self.departed_since_sweep = false;
+        let (mut cursor, mut blocked_before) = match self.suspended_sweep.take() {
+            Some(suspended) => (Some(suspended.cursor), suspended.blocked_before),
+            None => (self.order.head(&self.registrations), 0),
+        };
+        let mut scanned = 0;
+        let mut newly_granted = 0;
+        while let Some(ticket) = cursor {
+            if scanned == budget || self.queued == blocked_before {
+                break;
+            }
+            scanned += 1;
+            let registration = &mut self
+                .registrations
+                .get_mut(ticket)
+                .expect("游标指向在途的登记")
+                .value;
+            let contended = self.scratch.mark(&registration.access);
+            if registration.phase == Phase::Queued {
+                if contended {
+                    blocked_before += 1;
+                } else {
+                    grant(registration, &mut self.queued);
+                    newly_granted += 1;
+                    granted.extend([RegistrationId(ticket)]);
+                }
+            }
+            cursor = self.registrations.next(ticket);
+        }
+        self.suspended_sweep = cursor
+            .filter(|_| self.queued > blocked_before)
+            .map(|cursor| SuspendedSweep {
+                cursor,
+                cursor_key: self.key_of(cursor),
+                blocked_before,
+            });
+        if self.suspended_sweep.is_none() {
+            self.scratch.reset();
+        }
+        let scanned_count = scanned as u64;
+        self.counters.sweeps += 1;
+        self.counters.sweep_scanned += scanned_count;
+        self.counters.sweep_granted += newly_granted;
+        if self.suspended_sweep.is_some() {
+            self.counters.sweep_budget_exhausted += 1;
+        }
+        self.counters.sweep_max_scanned = self.counters.sweep_max_scanned.max(scanned_count);
+    }
+
+    pub fn needs_sweep(&self) -> bool {
+        self.departed_since_sweep
+    }
+
+    pub fn registration(&self, id: RegistrationId) -> Option<(SortKey, &P)> {
+        self.registrations
+            .get(id.0)
+            .map(|linked| (linked.value.key, &linked.value.payload))
+    }
+
+    pub(crate) fn registration_mut(&mut self, id: RegistrationId) -> Option<(SortKey, &mut P)> {
+        self.registrations
+            .get_mut(id.0)
+            .map(|linked| (linked.value.key, &mut linked.value.payload))
+    }
+
+    pub fn is_granted(&self, id: RegistrationId) -> bool {
+        self.registrations
+            .get(id.0)
+            .is_some_and(|linked| linked.value.phase == Phase::Granted)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.registrations.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn check_invariant(&self) {
+        assert_eq!(
+            self.order.check(&self.registrations),
+            self.registrations.len(),
+            "队列串起全部登记"
+        );
+        let registrations: Vec<&Registration<P>> = self
+            .order
+            .iter(&self.registrations)
+            .map(|(_, registration)| registration)
+            .collect();
+        assert!(
+            registrations
+                .windows(2)
+                .all(|pair| pair[0].key < pair[1].key),
+            "排序键沿队列严格递增"
+        );
+        if let Some(head) = registrations.first() {
+            assert_eq!(head.phase, Phase::Granted, "队首总是已授予");
+        }
+        for (position, granted) in registrations
+            .iter()
+            .enumerate()
+            .filter(|(_, registration)| registration.phase == Phase::Granted)
+        {
+            if let Some(earlier) = registrations[..position]
+                .iter()
+                .find(|earlier| earlier.access.conflicts(&granted.access))
+            {
+                panic!(
+                    "不变量 I：已授予的登记 {:?} 与排序键更小的在途登记 {:?} 冲突",
+                    granted.key, earlier.key
+                );
+            }
+        }
+        assert_eq!(
+            self.queued,
+            registrations
+                .iter()
+                .filter(|registration| registration.phase == Phase::Queued)
+                .count(),
+            "排队数与队列一致"
+        );
+        self.occupancy.check(
+            registrations
+                .iter()
+                .map(|registration| &registration.access),
+        );
+        assert!(
+            !self.departed_since_sweep || self.queued > 0,
+            "待扫描标记只在仍有排队的登记时置位"
+        );
+        let blocked = |position: usize| {
+            registrations[..position]
+                .iter()
+                .any(|earlier| earlier.access.conflicts(&registrations[position].access))
+        };
+        let queued_positions = || {
+            registrations
+                .iter()
+                .enumerate()
+                .filter(|(_, registration)| registration.phase == Phase::Queued)
+                .map(|(position, _)| position)
+        };
+        match self.suspended_sweep {
+            None => {
+                assert!(self.scratch.is_clear(), "挂起的扫描之外没有临时标记");
+                assert!(
+                    self.departed_since_sweep || queued_positions().all(blocked),
+                    "无需扫描也没有挂起的扫描时，每个排队的登记都与它之前的某个登记冲突"
+                );
+            }
+            Some(SuspendedSweep {
+                cursor,
+                cursor_key,
+                blocked_before,
+            }) => {
+                let scanned = self
+                    .order
+                    .iter(&self.registrations)
+                    .position(|(ticket, _)| ticket == cursor)
+                    .expect(CURSOR_IS_OUTSTANDING);
+                assert_eq!(
+                    registrations[scanned].key, cursor_key,
+                    "游标的排序键没有过时"
+                );
+                assert!(
+                    self.scratch.marks_exactly(
+                        registrations[..scanned]
+                            .iter()
+                            .map(|registration| &registration.access)
+                    ),
+                    "挂起的扫描保留的临时标记恰好是游标之前各登记的访问集"
+                );
+                let queued_before: Vec<usize> = queued_positions()
+                    .take_while(|&position| position < scanned)
+                    .collect();
+                assert!(
+                    queued_before.iter().all(|&position| blocked(position)),
+                    "游标之前每个排队的登记都与它之前的某个登记冲突"
+                );
+                assert_eq!(
+                    queued_before.len(),
+                    blocked_before,
+                    "游标之前排队的登记数与记账一致"
+                );
+                assert!(
+                    self.queued > blocked_before,
+                    "扫描挂起时游标及其之后仍有排队的登记"
+                );
+            }
+        }
+    }
 }
