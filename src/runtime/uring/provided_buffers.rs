@@ -1,8 +1,7 @@
 //! provided buffer 池（io_uring 的 buf_ring）。
 //!
 //! 读缓冲归池所有而不是归连接所有：内核在数据到达时才从池里挑一块写入，内存占用
-//! 因此与活跃流量成正比，而不是与连接数成正比。池的容量同时就是输入侧的全局背压
-//! 上限。
+//! 因此与活跃流量成正比，而不是与连接数成正比。池的容量限定池内的接收数据总量。
 //!
 //! # 所有权
 //!
@@ -26,7 +25,8 @@ use std::sync::atomic::{AtomicU16, Ordering};
 
 use io_uring::types::BufRingEntry;
 
-use crate::runtime::budget::Budget;
+use crate::config::Watermarks;
+use crate::runtime::watermark_gate::WatermarkGate;
 
 /// 本线程 reactor 唯一的 buffer 组号，选 buffer 的 SQE 用它指定从哪个池取。
 pub const PROVIDED_BUFFER_GROUP: u16 = 0;
@@ -45,7 +45,7 @@ pub(crate) struct ProvidedBufferPool {
     /// 下一个要写入的环位置。共享内存里的 tail 只写不读，这里是它的权威副本。
     tail: Cell<u16>,
     /// 租出的 buffer 数。池耗尽时连接在这里按 FIFO 等 buffer 归还。
-    leases: Budget,
+    leases: WatermarkGate,
 }
 
 impl ProvidedBufferPool {
@@ -74,7 +74,10 @@ impl ProvidedBufferPool {
             buffer_size,
             index_mask: buffer_count - 1,
             tail: Cell::new(0),
-            leases: Budget::new(count, count - reserve),
+            leases: WatermarkGate::new(
+                Watermarks::new(count, count - reserve)
+                    .expect("buffer 个数为正，reserve 在 1..=count 之内"),
+            ),
         };
         for id in 0..buffer_count {
             pool.put_on_ring(id);
@@ -99,7 +102,7 @@ impl ProvidedBufferPool {
 
     /// 等到池里攒回足够的 buffer。
     pub(crate) fn wait_for_free_buffers(&self) -> impl Future<Output = ()> + '_ {
-        self.leases.wait_for_headroom()
+        self.leases.wait_open()
     }
 
     /// 内核通过完成事件交回第 `id` 块 buffer，其中前 `len` 字节是它写入的数据。
@@ -234,7 +237,9 @@ fn invalid_input(message: String) -> io::Error {
 
 #[cfg(test)]
 mod tests {
+    use std::future::Future;
     use std::rc::Rc;
+    use std::task::{Context, Waker};
 
     use super::ProvidedBufferPool;
 
@@ -279,5 +284,39 @@ mod tests {
         }
         assert!(ProvidedBufferPool::new(4, 0).is_err());
         assert!(ProvidedBufferPool::new(4, u32::MAX as usize + 1).is_err());
+    }
+
+    #[test]
+    fn an_exhausted_pool_waits_for_one_eighth_to_be_returned() {
+        let pool = pool(64);
+        let mut leases: Vec<_> = (0..64).map(|id| pool.lease(id, 1)).collect();
+        drop(leases.pop());
+        assert_eq!(pool.in_use(), 63);
+        let mut wait = Box::pin(pool.wait_for_free_buffers());
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(wait.as_mut().poll(&mut context).is_pending());
+        for remaining in (57..=62).rev() {
+            drop(leases.pop());
+            assert_eq!(pool.in_use(), remaining);
+            assert!(wait.as_mut().poll(&mut context).is_pending());
+        }
+        drop(leases.pop());
+        assert_eq!(pool.in_use(), 56);
+        assert!(wait.as_mut().poll(&mut context).is_ready());
+        drop(leases);
+        assert_eq!(pool.in_use(), 0);
+    }
+
+    #[test]
+    fn small_pools_resume_after_one_buffer_returns() {
+        for count in [1, 2, 4] {
+            let pool = pool(count);
+            let mut leases: Vec<_> = (0..count).map(|id| pool.lease(id, 1)).collect();
+            let mut wait = Box::pin(pool.wait_for_free_buffers());
+            let mut context = Context::from_waker(Waker::noop());
+            assert!(wait.as_mut().poll(&mut context).is_pending());
+            drop(leases.pop());
+            assert!(wait.as_mut().poll(&mut context).is_ready());
+        }
     }
 }

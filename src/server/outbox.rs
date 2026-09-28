@@ -8,18 +8,18 @@ use std::task::{Context, Poll, Waker};
 
 use bytes::{Bytes, BytesMut};
 
+use crate::config::Watermarks;
 use crate::resp::ReplySink;
 use crate::resp::wire::ResponseEncoder;
-use crate::runtime::budget::Budget;
+use crate::runtime::watermark_gate::WatermarkGate;
 
 /// 读取任务与写出任务之间的响应缓冲，也是两者之间唯一的收尾通道。
 ///
 /// # 记账
 ///
-/// 还没写出的字节——缓冲里的，以及交给写出任务但还没确认写出的——都计入两层
-/// [`Budget`]：每连接一层保证连接之间的公平，全局一层保证整机有界。写入时记账，
-/// 确认写出或中止作废时归还，每个字节恰好一次。在飞字节同样占着额度，读取任务
-/// 因此不会在内核消化上一批之前又灌进一批。
+/// 本连接的占用就是缓冲中与交给写出任务后尚未确认的字节长度，全局占用由
+/// [`WatermarkGate`] 记账。编码后增加占用，确认写出或中止作废时归还，每个字节
+/// 恰好一次。两层水位共同控制读取任务开始下一项工作的时机。
 ///
 /// # 批量合并
 ///
@@ -36,8 +36,8 @@ use crate::runtime::budget::Budget;
 ///   额度归还，两个任务停在哪个等待上都立即醒来退出。
 pub struct Outbox {
     state: RefCell<State>,
-    connection_budget: Budget,
-    global_budget: Rc<Budget>,
+    watermarks: Watermarks,
+    global: Rc<WatermarkGate>,
 }
 
 /// 连接已经中止。
@@ -49,11 +49,18 @@ struct State {
     pending: BytesMut,
     /// 交给写出任务、还没确认写出的字节。短写剩下的部分留在这里，下一次先发它。
     unsent: Bytes,
+    open: bool,
     phase: Phase,
     /// 等待有数据可写的写出任务。每连接只有一个，所以不需要队列。
     writer: Option<Waker>,
-    /// 正在等待的读取任务，中止时唤醒它。
+    /// 正在等待的读取任务，本连接闸门重开或中止时唤醒它。
     reader: Option<Waker>,
+}
+
+impl State {
+    fn buffered(&self) -> usize {
+        self.pending.len() + self.unsent.len()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,36 +74,45 @@ enum Phase {
 }
 
 impl Outbox {
-    pub fn new(connection_budget: Budget, global_budget: Rc<Budget>) -> Self {
+    pub fn new(watermarks: Watermarks, global: Rc<WatermarkGate>) -> Self {
         Self {
             state: RefCell::new(State {
                 pending: BytesMut::new(),
                 unsent: Bytes::new(),
+                open: true,
                 phase: Phase::Open,
                 writer: None,
                 reader: None,
             }),
-            connection_budget,
-            global_budget,
+            watermarks,
+            global,
         }
     }
 
-    /// 两层额度里有任一层用满，读取任务据此在轮询中途暂停。
-    pub fn is_saturated(&self) -> bool {
-        self.connection_budget.is_saturated() || self.global_budget.is_saturated()
+    /// 两层闸门都开着时，读取任务可继续处理本轮的下一帧。
+    pub fn is_open(&self) -> bool {
+        let state = self.state.borrow();
+        state.phase != Phase::Aborted && state.open && self.global.is_open()
     }
 
-    /// 等到两层额度都获准。
+    /// 等到本连接闸门打开，并通过全局闸门的 FIFO 等待。
     ///
     /// 读取任务在取下一帧之前调用它——控制点必须在执行之前，因为已经执行过的
     /// 命令必须产出响应。
     pub async fn wait_for_room(&self) -> Result<(), Aborted> {
         self.unless_aborted(async {
-            // 两层依次各等一次即可：单连接额度只由本连接的读取任务记账，等全局额度
-            // 期间不会重新用满。获准即通过，不再复查水位，刚获准的读取任务因此不会
-            // 重新排到队尾。
-            self.connection_budget.wait_for_headroom().await;
-            self.global_budget.wait_for_headroom().await;
+            // 本连接只有读取任务会增加占用，等全局闸门期间本连接闸门保持打开。
+            poll_fn(|context| {
+                let mut state = self.state.borrow_mut();
+                if state.open {
+                    Poll::Ready(())
+                } else {
+                    state.reader = Some(context.waker().clone());
+                    Poll::Pending
+                }
+            })
+            .await;
+            self.global.wait_open().await;
         })
         .await
     }
@@ -128,9 +144,9 @@ impl Outbox {
         NextToSend { outbox: self }
     }
 
-    /// `bytes` 已真正写出：推进发送进度，释放两层额度。
+    /// `bytes` 已真正写出：推进发送进度，更新两层占用。
     pub fn confirm_sent(&self, bytes: usize) {
-        {
+        let reader = {
             let mut state = self.state.borrow_mut();
             // 中止时已经连同这些字节一起归还了额度。
             if state.phase == Phase::Aborted {
@@ -138,8 +154,18 @@ impl Outbox {
             }
             // 发完时切出的是不引用原分配的空值，`pending` 因此能收回那块内存。
             state.unsent = state.unsent.slice(bytes..);
+            let was_open = state.open;
+            state.open = self.watermarks.next_open(was_open, state.buffered());
+            if state.open && !was_open {
+                state.reader.take()
+            } else {
+                None
+            }
+        };
+        self.global.release(bytes);
+        if let Some(reader) = reader {
+            reader.wake();
         }
-        self.release(bytes);
     }
 
     /// 读取任务收尾：写出任务冲干剩余字节后退出。
@@ -166,23 +192,19 @@ impl Outbox {
             state.phase = Phase::Aborted;
             let discarded =
                 std::mem::take(&mut state.pending).len() + std::mem::take(&mut state.unsent).len();
+            state.open = self.watermarks.next_open(state.open, state.buffered());
             (discarded, [state.writer.take(), state.reader.take()])
         };
         // 借用之外归还与唤醒：归还会唤醒等额度的其他连接。
-        self.release(discarded);
+        self.global.release(discarded);
         for waker in wakers.into_iter().flatten() {
             waker.wake();
         }
     }
-
-    fn release(&self, bytes: usize) {
-        self.connection_budget.release(bytes);
-        self.global_budget.release(bytes);
-    }
 }
 
 impl ReplySink for Outbox {
-    /// 编码一个顶层响应值，计入两层额度，并唤醒写出任务。
+    /// 编码一个顶层响应值，更新两层占用，并唤醒写出任务。
     ///
     /// 连接已经中止时响应无处可去，编码之后丢弃。
     fn reply<R>(&self, encode: impl FnOnce(&mut ResponseEncoder<'_>) -> R) -> R {
@@ -194,11 +216,11 @@ impl ReplySink for Outbox {
                 state.pending.truncate(before);
                 return result;
             }
+            state.open = self.watermarks.next_open(state.open, state.buffered());
             (result, state.pending.len() - before, state.writer.take())
         };
 
-        self.connection_budget.charge(written);
-        self.global_budget.charge(written);
+        self.global.charge(written);
         if let Some(writer) = writer {
             writer.wake();
         }
@@ -244,19 +266,21 @@ mod tests {
 
     use bytes::Bytes;
 
-    use super::{Aborted, Budget, Outbox, ReplySink};
+    use super::{Aborted, Outbox, ReplySink, WatermarkGate, Watermarks};
     use crate::runtime::executor::{run_ready_tasks, spawn};
 
     fn outbox(connection_limit: usize, global_limit: usize) -> Rc<Outbox> {
         outbox_sharing(
             connection_limit,
-            &Rc::new(Budget::new(global_limit, global_limit / 2)),
+            &Rc::new(WatermarkGate::new(
+                Watermarks::new(global_limit, global_limit / 2).unwrap(),
+            )),
         )
     }
 
-    fn outbox_sharing(connection_limit: usize, global: &Rc<Budget>) -> Rc<Outbox> {
+    fn outbox_sharing(connection_limit: usize, global: &Rc<WatermarkGate>) -> Rc<Outbox> {
         Rc::new(Outbox::new(
-            Budget::new(connection_limit, connection_limit / 2),
+            Watermarks::new(connection_limit, connection_limit / 2).unwrap(),
             Rc::clone(global),
         ))
     }
@@ -382,32 +406,32 @@ mod tests {
         let chunks = spawn_one_take(&outbox);
         assert_eq!(pending_len(&outbox), 0);
         assert_eq!(
-            outbox.connection_budget.used(),
+            outbox.state.borrow().buffered(),
             written,
             "在飞字节必须继续计入额度，否则读取任务会在内核消化前又灌一批"
         );
 
         outbox.confirm_sent(chunks.borrow()[0].as_ref().unwrap().len());
-        assert_eq!(outbox.connection_budget.used(), 0);
-        assert_eq!(outbox.global_budget.used(), 0);
+        assert_eq!(outbox.state.borrow().buffered(), 0);
+        assert_eq!(outbox.global.used(), 0);
     }
 
     #[test]
-    fn saturating_either_layer_makes_the_reader_wait() {
+    fn closing_either_layer_makes_the_reader_wait() {
         let connection_saturated = outbox(8, 4096);
         connection_saturated.reply(|encoder| encoder.bulk_string(b"0123456789"));
-        assert!(connection_saturated.is_saturated(), "单连接额度用满");
+        assert!(!connection_saturated.is_open(), "单连接额度用满");
 
         let globally_saturated = outbox(4096, 8);
         globally_saturated.reply(|encoder| encoder.bulk_string(b"0123456789"));
-        assert!(globally_saturated.is_saturated(), "全局额度用满");
+        assert!(!globally_saturated.is_open(), "全局额度用满");
     }
 
     #[test]
-    fn a_saturated_reader_resumes_once_the_writer_confirms() {
+    fn a_paused_reader_resumes_once_the_writer_confirms() {
         let outbox = outbox(16, 4096);
         outbox.reply(|encoder| encoder.bulk_string(b"0123456789"));
-        assert!(outbox.is_saturated());
+        assert!(!outbox.is_open());
 
         let room = spawn_room_wait(&outbox);
         assert!(room.borrow().is_none(), "额度用满时读取任务必须停下");
@@ -419,8 +443,8 @@ mod tests {
     }
 
     #[test]
-    fn a_reader_queues_behind_one_already_waiting_for_the_global_budget() {
-        let global = Rc::new(Budget::new(16, 8));
+    fn a_reader_queues_behind_one_already_waiting_for_the_global_gate() {
+        let global = Rc::new(WatermarkGate::new(Watermarks::new(16, 8).unwrap()));
         let neighbour = outbox_sharing(1024, &global);
         neighbour.reply(|encoder| encoder.bulk_string(b"0123456789"));
         let in_flight = spawn_one_take(&neighbour);
@@ -428,7 +452,7 @@ mod tests {
         let first = spawn_room_wait(&outbox_sharing(1024, &global));
         assert!(first.borrow().is_none());
 
-        // 部分写出：全局水位落在两道阈值之间，没用满，但仍有人在排队。
+        // 部分写出：全局占用落在两道阈值之间，闸门保持关闭。
         neighbour.confirm_sent(5);
         run_ready_tasks();
         let second = spawn_room_wait(&outbox_sharing(1024, &global));
@@ -445,15 +469,15 @@ mod tests {
     }
 
     #[test]
-    fn aborting_returns_every_unsent_byte_to_both_budgets() {
-        let global = Rc::new(Budget::new(4096, 2048));
+    fn aborting_releases_every_unsent_byte() {
+        let global = Rc::new(WatermarkGate::new(Watermarks::new(4096, 2048).unwrap()));
         let outbox = outbox_sharing(1024, &global);
         outbox.reply(|encoder| encoder.bulk_string(b"in flight"));
         let in_flight = spawn_one_take(&outbox);
         outbox.reply(|encoder| encoder.bulk_string(b"pending"));
 
         outbox.abort();
-        assert_eq!(outbox.connection_budget.used(), 0);
+        assert_eq!(outbox.state.borrow().buffered(), 0);
         assert_eq!(
             global.used(),
             0,
@@ -488,9 +512,9 @@ mod tests {
     }
 
     #[test]
-    fn aborting_releases_a_reader_stuck_behind_the_global_budget() {
+    fn aborting_releases_a_reader_stuck_behind_the_global_gate() {
         // 全局额度被别的连接占满：只归还本连接的额度唤不醒它。
-        let global = Rc::new(Budget::new(16, 8));
+        let global = Rc::new(WatermarkGate::new(Watermarks::new(16, 8).unwrap()));
         let neighbour = outbox_sharing(1024, &global);
         neighbour.reply(|encoder| encoder.bulk_string(b"0123456789"));
 
@@ -501,6 +525,26 @@ mod tests {
         outbox.abort();
         run_ready_tasks();
         assert_eq!(*room.borrow(), Some(Err(Aborted)));
+    }
+
+    #[test]
+    fn aborting_the_notified_global_head_releases_the_next_reader() {
+        let global = Rc::new(WatermarkGate::new(Watermarks::new(16, 8).unwrap()));
+        let producer = outbox_sharing(1024, &global);
+        producer.reply(|encoder| encoder.bulk_string(b"0123456789"));
+        let first = outbox_sharing(1024, &global);
+        let first_room = spawn_room_wait(&first);
+        let second_room = spawn_room_wait(&outbox_sharing(1024, &global));
+        assert!(first_room.borrow().is_none());
+        assert!(second_room.borrow().is_none());
+
+        let in_flight = spawn_one_take(&producer);
+        producer.confirm_sent(in_flight.borrow()[0].as_ref().unwrap().len());
+        first.abort();
+        run_ready_tasks();
+        assert_eq!(*first_room.borrow(), Some(Err(Aborted)));
+        assert_eq!(*second_room.borrow(), Some(Ok(())));
+        assert_eq!(global.used(), 0);
     }
 
     #[test]
@@ -520,5 +564,91 @@ mod tests {
         outbox.abort();
         run_ready_tasks();
         assert_eq!(*outcome.borrow(), Some(Err(Aborted)));
+    }
+
+    #[test]
+    fn the_local_gate_counts_pending_and_unsent_until_the_low_watermark() {
+        let outbox = outbox(16, 4096);
+        outbox.reply(|encoder| encoder.simple_string("1234567"));
+        spawn_one_take(&outbox);
+        outbox.reply(|encoder| encoder.simple_string("1234567"));
+        assert_eq!(outbox.state.borrow().buffered(), 20);
+        assert!(!outbox.is_open());
+        let room = spawn_room_wait(&outbox);
+
+        outbox.confirm_sent(10);
+        run_ready_tasks();
+        assert_eq!(outbox.state.borrow().buffered(), 10);
+        assert!(!outbox.is_open());
+        assert!(room.borrow().is_none());
+
+        spawn_one_take(&outbox);
+        outbox.confirm_sent(2);
+        run_ready_tasks();
+        assert_eq!(outbox.state.borrow().buffered(), 8);
+        assert!(outbox.is_open());
+        assert_eq!(*room.borrow(), Some(Ok(())));
+    }
+
+    #[test]
+    fn the_global_gate_stays_closed_between_watermarks_without_waiters() {
+        let global = Rc::new(WatermarkGate::new(Watermarks::new(16, 8).unwrap()));
+        let producer = outbox_sharing(1024, &global);
+        producer.reply(|encoder| encoder.simple_string("1234567890123"));
+        spawn_one_take(&producer);
+        producer.confirm_sent(5);
+        let reader = outbox_sharing(1024, &global);
+        assert!(!reader.is_open());
+        let room = spawn_room_wait(&reader);
+        assert!(room.borrow().is_none());
+        producer.confirm_sent(3);
+        run_ready_tasks();
+        assert!(reader.is_open());
+        assert_eq!(*room.borrow(), Some(Ok(())));
+    }
+
+    #[test]
+    fn aborting_releases_a_reader_waiting_on_the_local_gate() {
+        let outbox = outbox(16, 4096);
+        outbox.reply(|encoder| encoder.bulk_string(b"0123456789"));
+        let room = spawn_room_wait(&outbox);
+        assert!(room.borrow().is_none());
+        outbox.abort();
+        outbox.abort();
+        run_ready_tasks();
+        assert_eq!(*room.borrow(), Some(Err(Aborted)));
+        assert_eq!(outbox.state.borrow().buffered(), 0);
+        assert_eq!(outbox.global.used(), 0);
+        assert!(!outbox.is_open());
+    }
+
+    #[test]
+    fn a_resumed_reader_closes_the_global_gate_before_the_next_reader_runs() {
+        let global = Rc::new(WatermarkGate::new(Watermarks::new(100, 50).unwrap()));
+        let producer = outbox_sharing(1024, &global);
+        producer.reply(|encoder| encoder.simple_string(&"x".repeat(97)));
+        spawn_one_take(&producer);
+        let readers = [outbox_sharing(1024, &global), outbox_sharing(1024, &global)];
+        let log = Rc::new(RefCell::new(Vec::new()));
+        for (index, reader) in readers.iter().enumerate() {
+            let reader = Rc::clone(reader);
+            let log = Rc::clone(&log);
+            spawn(async move {
+                reader.wait_for_room().await.unwrap();
+                reader.reply(|encoder| encoder.simple_string(&"x".repeat(57)));
+                log.borrow_mut().push(index);
+            })
+            .detach();
+        }
+        run_ready_tasks();
+        producer.confirm_sent(60);
+        run_ready_tasks();
+        assert_eq!(*log.borrow(), [0]);
+        assert_eq!(global.used(), 100);
+        spawn_one_take(&readers[0]);
+        readers[0].confirm_sent(60);
+        run_ready_tasks();
+        assert_eq!(*log.borrow(), [0, 1]);
+        assert_eq!(global.used(), 100);
     }
 }

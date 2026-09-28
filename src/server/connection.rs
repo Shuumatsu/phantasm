@@ -1,12 +1,13 @@
 //! 连接的读取与写出任务。
 
+use std::cell::Cell;
 use std::convert::Infallible;
 use std::future::{Future, poll_fn};
 use std::io;
 use std::ops::ControlFlow;
 use std::pin::pin;
 use std::rc::Rc;
-use std::task::Poll;
+use std::task::{Poll, Waker};
 
 use super::outbox::{Aborted, Outbox};
 use crate::config::BackpressureLimits;
@@ -14,24 +15,21 @@ use crate::engine::Engine;
 use crate::net::{Receiver, TcpStream};
 use crate::resp::wire::{ProtocolError, RequestAssembler, RequestFrame};
 use crate::resp::{Handled, Session, Suspended, handle_request, write_error};
-use crate::runtime::budget::Budget;
 use crate::runtime::executor::{spawn, yield_now};
 use crate::runtime::uring::ProvidedBuffer;
+use crate::runtime::watermark_gate::WatermarkGate;
 
 /// 所有连接共享的状态。
 pub struct ServerState {
     engine: Engine,
     limits: BackpressureLimits,
-    /// 全部连接待发送字节的总额度。
-    global_output: Rc<Budget>,
+    /// 全部连接待发送字节的水位闸门。
+    global_output: Rc<WatermarkGate>,
 }
 
 impl ServerState {
     pub fn new(limits: BackpressureLimits) -> Self {
-        let global_output = Rc::new(Budget::new(
-            limits.global_output.high,
-            limits.global_output.low,
-        ));
+        let global_output = Rc::new(WatermarkGate::new(limits.global_output));
         Self {
             engine: Engine::new(),
             limits,
@@ -40,25 +38,61 @@ impl ServerState {
     }
 }
 
-/// 连接占用的准入名额，drop 时归还。
-pub struct ConnectionSlot {
-    slots: Rc<Budget>,
+/// 连接名额池，只有 accept 循环一个获取者。
+pub struct ConnectionSlots {
+    shared: Rc<SlotState>,
 }
 
-impl ConnectionSlot {
-    /// 等到有空名额并占用一个。
-    pub async fn acquire(slots: &Rc<Budget>) -> Self {
-        slots.wait_for_headroom().await;
-        slots.charge(1);
+struct SlotState {
+    free: Cell<usize>,
+    acceptor: Cell<Option<Waker>>,
+}
+
+impl ConnectionSlots {
+    pub fn new(max_connections: usize) -> Self {
         Self {
-            slots: Rc::clone(slots),
+            shared: Rc::new(SlotState {
+                free: Cell::new(max_connections),
+                acceptor: Cell::new(None),
+            }),
         }
     }
+
+    /// 等到有空名额，当场占用一个；独占借用保证最多一位等待者。
+    pub async fn acquire(&mut self) -> ConnectionSlot {
+        poll_fn(|context| {
+            let free = self.shared.free.get();
+            if free == 0 {
+                self.shared.acceptor.set(Some(context.waker().clone()));
+                return Poll::Pending;
+            }
+            self.shared.free.set(free - 1);
+            self.shared.acceptor.take();
+            Poll::Ready(ConnectionSlot {
+                shared: Rc::clone(&self.shared),
+            })
+        })
+        .await
+    }
+}
+
+/// 连接占用的准入名额，drop 时归还。
+pub struct ConnectionSlot {
+    shared: Rc<SlotState>,
 }
 
 impl Drop for ConnectionSlot {
     fn drop(&mut self) {
-        self.slots.release(1);
+        self.shared.free.set(
+            self.shared
+                .free
+                .get()
+                .checked_add(1)
+                .expect("连接名额计数溢出"),
+        );
+        if let Some(acceptor) = self.shared.acceptor.take() {
+            acceptor.wake();
+        }
     }
 }
 
@@ -94,10 +128,7 @@ pub fn serve(stream: TcpStream, slot: ConnectionSlot, client_id: u64, state: &Rc
     let connection = Rc::new(Connection {
         client_id,
         stream,
-        outbox: Outbox::new(
-            Budget::new(output.high, output.low),
-            Rc::clone(&state.global_output),
-        ),
+        outbox: Outbox::new(output, Rc::clone(&state.global_output)),
         _slot: slot,
     });
 
@@ -109,8 +140,8 @@ pub fn serve(stream: TcpStream, slot: ConnectionSlot, client_id: u64, state: &Rc
 enum Pause {
     /// 单轮帧数用完（见 [`BackpressureLimits::max_frames_per_poll`]）。
     Yield,
-    /// 输出额度用满，等写出任务腾出空间。
-    Saturated,
+    /// 输出闸门关闭，等写出任务使占用降到低水位。
+    Closed,
     /// 请求挂起（`BLPOP` 等元素），见 [`Handled::Suspended`]。
     Suspended(Suspended),
 }
@@ -204,7 +235,7 @@ impl<'connection> Reader<'connection> {
                 match pause {
                     Pause::Yield => yield_now().await,
                     // 等空间正是下面的 `wait_for_room`。
-                    Pause::Saturated => {}
+                    Pause::Closed => {}
                     Pause::Suspended(suspended) => self.resume(suspended).await?,
                 }
                 self.outbox.wait_for_room().await?;
@@ -285,8 +316,8 @@ fn handle_frame(
     if let Handled::Suspended(suspended) = handle_request(&frame, session, engine, outbox) {
         return ControlFlow::Break(Pause::Suspended(suspended));
     }
-    if outbox.is_saturated() {
-        return ControlFlow::Break(Pause::Saturated);
+    if !outbox.is_open() {
+        return ControlFlow::Break(Pause::Closed);
     }
     *frames_left -= 1;
     if *frames_left == 0 {
@@ -327,19 +358,25 @@ async fn write_responses(stream: &TcpStream, outbox: &Outbox) -> io::Result<()> 
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+    use std::future::Future;
     use std::ops::ControlFlow;
     use std::rc::Rc;
+    use std::task::{Context, Poll, Waker};
 
-    use super::{Outbox, Pause, Session, handle_frame};
-    use crate::config::BackpressureLimits;
+    use super::{ConnectionSlot, ConnectionSlots, Outbox, Pause, Session, handle_frame};
+    use crate::config::{BackpressureLimits, Watermarks};
     use crate::engine::Engine;
     use crate::resp::wire::RequestAssembler;
-    use crate::runtime::budget::Budget;
+    use crate::runtime::executor::{run_ready_tasks, spawn};
+    use crate::runtime::watermark_gate::WatermarkGate;
 
     fn outbox(connection_limit: usize) -> Outbox {
         Outbox::new(
-            Budget::new(connection_limit, connection_limit / 2),
-            Rc::new(Budget::new(1 << 24, 1 << 23)),
+            Watermarks::new(connection_limit, connection_limit / 2).unwrap(),
+            Rc::new(WatermarkGate::new(
+                Watermarks::new(1 << 24, 1 << 23).unwrap(),
+            )),
         )
     }
 
@@ -373,12 +410,12 @@ mod tests {
     }
 
     #[test]
-    fn a_saturated_outbox_stops_before_the_next_frame() {
+    fn a_closed_outbox_stops_before_the_next_frame() {
         // 每条 `+PONG\r\n` 7 字节，第二条就越过 8 字节的额度。
         let pipeline = b"*1\r\n$4\r\nPING\r\n".repeat(10);
         let (handled, flow) = process(&pipeline, &outbox(8), 64);
         assert_eq!(handled, 2);
-        assert!(matches!(flow, ControlFlow::Break(Pause::Saturated)));
+        assert!(matches!(flow, ControlFlow::Break(Pause::Closed)));
     }
 
     #[test]
@@ -388,5 +425,83 @@ mod tests {
         let (handled, flow) = process(&pipeline, &outbox(1 << 20), 64);
         assert_eq!(handled, 1, "挂起的请求之后的帧必须等它的回复写出");
         assert!(matches!(flow, ControlFlow::Break(Pause::Suspended(_))));
+    }
+
+    fn acquire_now(slots: &mut ConnectionSlots) -> ConnectionSlot {
+        let Poll::Ready(slot) = Box::pin(slots.acquire())
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+        else {
+            panic!("应当有空闲连接名额");
+        };
+        slot
+    }
+
+    #[test]
+    fn dropping_one_slot_resumes_the_acceptor_at_capacity() {
+        let mut slots = ConnectionSlots::new(2);
+        let first = acquire_now(&mut slots);
+        let second = acquire_now(&mut slots);
+        let acquired = Rc::new(RefCell::new(None));
+        let result = Rc::clone(&acquired);
+        spawn(async move {
+            *result.borrow_mut() = Some(slots.acquire().await);
+        })
+        .detach();
+        run_ready_tasks();
+        assert!(acquired.borrow().is_none());
+        drop(first);
+        run_ready_tasks();
+        assert!(acquired.borrow().is_some());
+        drop(second);
+    }
+
+    #[test]
+    fn cancelling_an_acquisition_preserves_the_available_slots() {
+        let mut slots = ConnectionSlots::new(1);
+        drop(slots.acquire());
+        let first = acquire_now(&mut slots);
+        let mut waiting = Box::pin(slots.acquire());
+        assert!(
+            waiting
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        drop(waiting);
+        drop(first);
+        let second = acquire_now(&mut slots);
+        let mut waiting = Box::pin(slots.acquire());
+        assert!(
+            waiting
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        drop(waiting);
+        drop(second);
+    }
+
+    #[test]
+    fn a_pool_without_slots_keeps_the_acceptor_waiting() {
+        let mut slots = ConnectionSlots::new(0);
+        assert!(
+            Box::pin(slots.acquire())
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+    }
+
+    #[test]
+    fn a_global_gate_between_watermarks_stops_after_the_current_frame() {
+        let global = Rc::new(WatermarkGate::new(Watermarks::new(100, 50).unwrap()));
+        global.charge(100);
+        global.release(30);
+        let outbox = Outbox::new(Watermarks::new(1024, 512).unwrap(), global);
+        let pipeline = b"*1\r\n$4\r\nPING\r\n".repeat(10);
+        let (handled, flow) = process(&pipeline, &outbox, 64);
+        assert_eq!(handled, 1);
+        assert!(matches!(flow, ControlFlow::Break(Pause::Closed)));
     }
 }

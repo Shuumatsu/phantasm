@@ -5,11 +5,10 @@ use std::io;
 use std::net::SocketAddr;
 use std::rc::Rc;
 
-use super::connection::{self, ConnectionSlot, ServerState};
+use super::connection::{self, ConnectionSlots, ServerState};
 use crate::config::{ConfigError, ServerConfig};
 use crate::net::TcpListener;
 use crate::runtime::EventLoop;
-use crate::runtime::budget::Budget;
 
 /// 内核 accept 队列的长度。
 ///
@@ -64,11 +63,7 @@ impl Server {
 
 async fn accept_loop(listener: TcpListener, config: ServerConfig) -> io::Result<Infallible> {
     let state = Rc::new(ServerState::new(config.limits));
-    // 名额逐个占用、逐个归还，空出一个就放行。
-    let connection_slots = Rc::new(Budget::new(
-        config.max_connections,
-        config.max_connections - 1,
-    ));
+    let mut connection_slots = ConnectionSlots::new(config.max_connections);
     let mut next_client_id: u64 = 1;
 
     tracing::info!(address = %listener.local_address(), "开始监听");
@@ -77,7 +72,7 @@ async fn accept_loop(listener: TcpListener, config: ServerConfig) -> io::Result<
     loop {
         // 连接数到顶就不再取连接。待取连接攒满后多发 accept 停下，内核的 backlog
         // 替我们排队。
-        let slot = ConnectionSlot::acquire(&connection_slots).await;
+        let slot = connection_slots.acquire().await;
 
         let stream = match acceptor.accept().await {
             Ok(stream) => stream,
