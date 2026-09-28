@@ -246,4 +246,175 @@ impl<P> Vll<P> {
             granted: phase == Phase::Granted,
         }
     }
+
+    pub fn advance(
+        &mut self,
+        id: RegistrationId,
+        key: SortKey,
+    ) -> Result<Advanced, NotOutstanding> {
+        let (old_key, old_phase, access) = {
+            let current = &self.registrations.get(id.0).ok_or(NotOutstanding)?.value;
+            assert!(
+                current.key < key,
+                "前移的目标排序键 {key:?} 必须大于当前排序键 {:?}",
+                current.key
+            );
+            (current.key, current.phase, current.access.clone())
+        };
+        let resumption = self.resumption_after(old_key, Leave::Relocation);
+
+        let mut successor = None;
+        for (ticket, later) in self.order.iter_rev(&self.registrations) {
+            if later.key <= key {
+                debug_assert!(
+                    ticket == id.0 || later.key != key,
+                    "在途登记的排序键互不相同"
+                );
+                break;
+            }
+            debug_assert!(
+                later.phase != Phase::Granted || !later.access.conflicts(&access),
+                "守卫区间 ({old_key:?}, {key:?}] 内不存在冲突的已授予登记"
+            );
+            successor = Some(ticket);
+        }
+
+        let new_phase = if self.conflicts_before(successor, &access, Some(&access)) {
+            Phase::Queued
+        } else {
+            Phase::Granted
+        };
+
+        if old_phase == Phase::Queued && new_phase == Phase::Granted {
+            self.queued -= 1;
+        } else if old_phase == Phase::Granted && new_phase == Phase::Queued {
+            self.queued += 1;
+        }
+
+        let moved = self
+            .order
+            .relocate_before(&mut self.registrations, id.0, successor)
+            .expect("登记仍在途");
+        moved.key = key;
+        moved.phase = new_phase;
+
+        let mut unblocked = self.grant_queued_head();
+        let granted = self
+            .registrations
+            .get(id.0)
+            .expect("登记仍在途")
+            .value
+            .phase
+            == Phase::Granted;
+        if unblocked == Some(id) {
+            unblocked = None;
+        }
+        self.settle_sweep_after_leave(resumption);
+        self.counters.advanced += 1;
+
+        Ok(Advanced { granted, unblocked })
+    }
+
+    fn conflicts_before(
+        &self,
+        successor: Option<Ticket>,
+        access: &AccessIndices,
+        self_in_prefix: Option<&AccessIndices>,
+    ) -> bool {
+        access.iter().any(|index| {
+            let total = self.occupancy.contention(index);
+            if total == 0 {
+                return false;
+            }
+            let own =
+                usize::from(self_in_prefix.is_some_and(|own| own.conflicts_with_index(index)));
+            let suffix = self
+                .registrations
+                .iter_from(successor)
+                .filter(|(_, later)| later.access.conflicts_with_index(index))
+                .count();
+            total > own + suffix
+        })
+    }
+
+    pub fn depart(&mut self, id: RegistrationId) -> Result<Departed<P>, NotOutstanding> {
+        let leaving = self
+            .registrations
+            .get(id.0)
+            .ok_or(NotOutstanding)?
+            .value
+            .key;
+        let resumption = self.resumption_after(leaving, Leave::Departure);
+        let Registration {
+            key,
+            access,
+            phase,
+            payload,
+        } = self
+            .order
+            .remove(&mut self.registrations, id.0)
+            .expect("登记仍在途");
+        self.occupancy.release(&access);
+        if phase == Phase::Queued {
+            self.queued -= 1;
+        }
+        let granted = self.grant_queued_head();
+        self.settle_sweep_after_leave(resumption);
+        Ok(Departed {
+            key,
+            payload,
+            granted,
+        })
+    }
+
+    fn grant_queued_head(&mut self) -> Option<RegistrationId> {
+        let ticket = self.order.head(&self.registrations)?;
+        let head = &mut self.registrations.get_mut(ticket).expect("队首在途").value;
+        if head.phase == Phase::Granted {
+            return None;
+        }
+        grant(head, &mut self.queued);
+        Some(RegistrationId(ticket))
+    }
+
+    fn resumption_after(&mut self, leaving: SortKey, leave: Leave) -> Resumption {
+        let Some(suspended) = self.suspended_sweep.take() else {
+            return Resumption::FromHead;
+        };
+        match (leaving.cmp(&suspended.cursor_key), leave) {
+            (Ordering::Greater, _) => Resumption::From(suspended),
+            (Ordering::Equal, Leave::Departure) => {
+                match self.registrations.next(suspended.cursor) {
+                    Some(cursor) => Resumption::From(SuspendedSweep {
+                        cursor,
+                        cursor_key: self.key_of(cursor),
+                        blocked_before: suspended.blocked_before,
+                    }),
+                    None => Resumption::Nowhere,
+                }
+            }
+            (Ordering::Equal, Leave::Relocation) | (Ordering::Less, _) => Resumption::FromHead,
+        }
+    }
+
+    fn settle_sweep_after_leave(&mut self, resumption: Resumption) {
+        (self.suspended_sweep, self.departed_since_sweep) = match resumption {
+            Resumption::From(suspended) if self.queued > suspended.blocked_before => {
+                (Some(suspended), true)
+            }
+            Resumption::From(_) | Resumption::Nowhere => (None, false),
+            Resumption::FromHead => (None, self.queued > 0),
+        };
+        if self.suspended_sweep.is_none() {
+            self.scratch.reset();
+        }
+    }
+
+    fn key_of(&self, cursor: Ticket) -> SortKey {
+        self.registrations
+            .get(cursor)
+            .expect(CURSOR_IS_OUTSTANDING)
+            .value
+            .key
+    }
 }
