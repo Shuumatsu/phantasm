@@ -21,7 +21,7 @@ use crate::runtime::uring::{self, MultiShot, ProvidedBuffer, ResultKind};
 /// 停下期间没取走的数据留在 socket 缓冲里，不会丢失或乱序。
 pub struct Receiver<'stream> {
     stream: &'stream TcpStream,
-    /// 待取 buffer 的阈值，即这条连接最多占着多少块池内 buffer。
+    /// 待取 buffer 的阈值：已到达、还没取走的 buffer 达到这个数，reactor 就取消接收。
     unclaimed_buffer_threshold: usize,
     /// `None` 表示下次接收前要（重新）提交。
     operation: Option<MultiShot>,

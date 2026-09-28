@@ -1,7 +1,7 @@
 //! 单发操作：一次提交，恰好产出一个完成事件；提交期间调用方的缓冲由内核持有。
 //!
-//! readiness 式 runtime 里 future 一 drop 就等于取消；完成式不行——SQE 已经交给
-//! 内核，内核此刻可能正在读写我们的缓冲，提前释放就是 use-after-free。
+//! readiness 式 runtime 里 future 一 drop 就等于取消；完成式不行——drop 时 SQE 可能
+//! 已经交给内核，而内核随时会读写我们的缓冲，提前释放就是 use-after-free。
 //!
 //! 因此 [`SingleShot`] 的 `Drop` 不取消操作，而是把资源**寄存**到共享状态里，
 //! 等完成事件到达才真正释放。
@@ -35,7 +35,7 @@ unsafe impl StableResources for () {}
 // SAFETY: 两个分量各自满足，元组只是把它们放在一起。
 unsafe impl<A: StableResources, B: StableResources> StableResources for (A, B) {}
 
-/// 一个在飞单发操作的共享状态：future 与 reactor 各持一个 `Rc`。
+/// 一个单发操作的共享状态：future 与 reactor 各持一个 `Rc`。
 ///
 /// 状态由双方共享，future 的 `poll` 与 `drop` 因此无需访问 reactor，取消安全
 /// 收敛成对这一个 `RefCell` 的读写。
@@ -110,13 +110,13 @@ impl SingleShotShared {
     }
 }
 
-/// 一个在飞的单发操作。
+/// 一个单发操作。
 ///
 /// 完成时把资源交还给调用方，这样调用方可以复用缓冲。drop 不取消操作——见模块
 /// 文档。
 pub struct SingleShot<R: StableResources> {
     shared: Rc<SingleShotShared>,
-    /// 内核正在读写的资源。`None` 表示已经交还给调用方。
+    /// 随操作保留的资源。`None` 表示已经交还给调用方。
     resources: Option<R>,
 }
 

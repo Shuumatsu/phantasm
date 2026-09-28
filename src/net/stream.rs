@@ -43,7 +43,7 @@ impl TcpStream {
 
     /// 开始接收。一条流同一时刻只应有一个接收端，否则数据会在两者之间随机分配。
     ///
-    /// `unclaimed_buffer_threshold` 是这条连接最多占着的 provided buffer 块数，见
+    /// `unclaimed_buffer_threshold` 是已到达、还没取走的 provided buffer 块数阈值，见
     /// [`Receiver`]。
     pub fn receiver(&self, unclaimed_buffer_threshold: usize) -> Receiver<'_> {
         Receiver::new(self, unclaimed_buffer_threshold)

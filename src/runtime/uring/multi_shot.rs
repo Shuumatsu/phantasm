@@ -39,7 +39,7 @@ pub struct MultiShotEvent {
     pub file_descriptor: Option<OwnedFd>,
 }
 
-/// 一个在飞多发操作的共享状态：消费者与 reactor 各持一个 `Rc`。
+/// 一个多发操作的共享状态：消费者与 reactor 各持一个 `Rc`。
 pub(crate) struct MultiShotShared {
     result_kind: ResultKind,
     state: RefCell<State>,
@@ -162,7 +162,7 @@ impl MultiShotShared {
     }
 }
 
-/// 一个在飞的多发操作。drop 时若操作仍在运行就请求取消。
+/// 一个多发操作。drop 时若操作尚未结束就取消它。
 pub struct MultiShot {
     shared: Rc<MultiShotShared>,
     /// 取消请求靠它指认操作。

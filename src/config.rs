@@ -23,7 +23,7 @@ pub struct ServerConfig {
 pub struct BackpressureLimits {
     /// 单连接待发送响应字节的水位：到达高水位后停止处理该连接的新请求。
     pub per_connection_output: Watermarks,
-    /// 单连接已收到、尚未处理的 provided buffer 块数阈值。
+    /// 单连接已到达、还没取走的 provided buffer 块数阈值。
     ///
     /// 读取任务暂停（输出侧背压、让出）期间内核仍在往池里取 buffer 装这条连接的
     /// 数据；到阈值就停止接收，数据留在 socket 缓冲里。没有这一层，一个只发不收
