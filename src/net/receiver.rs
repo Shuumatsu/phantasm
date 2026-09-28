@@ -97,7 +97,7 @@ mod tests {
     use crate::config::IoUringConfig;
     use crate::runtime::EventLoop;
     use crate::runtime::executor::yield_now;
-    use crate::runtime::uring::{in_flight_count, provided_buffers_in_use};
+    use crate::runtime::uring::{provided_buffers_in_use, registered_operation_count};
 
     fn pair() -> (Socket, TcpStream) {
         let (peer, socket) = Socket::pair(Domain::UNIX, Type::STREAM, None).unwrap();
@@ -119,7 +119,7 @@ mod tests {
 
     async fn wait_until_idle() {
         for _ in 0..10_000 {
-            if in_flight_count() == 0 {
+            if registered_operation_count() == 0 {
                 return;
             }
             yield_now().await;
@@ -151,10 +151,14 @@ mod tests {
                 let mut newcomer = new_stream.receiver(usize::MAX);
                 let mut receiving = Box::pin(newcomer.receive());
                 assert!(poll(receiving.as_mut()).is_pending());
-                assert_eq!(in_flight_count(), 0, "闸门关闭时首次接收也应等待");
+                assert_eq!(
+                    registered_operation_count(),
+                    0,
+                    "闸门关闭时首次接收也应等待"
+                );
                 drop(held.pop());
                 assert!(poll(receiving.as_mut()).is_pending());
-                assert_eq!(in_flight_count(), 1, "达到低水位后才提交接收");
+                assert_eq!(registered_operation_count(), 1, "达到低水位后才提交接收");
 
                 drop(receiving);
                 drop(newcomer);
@@ -184,16 +188,20 @@ mod tests {
                 drop(cancelled);
                 let mut retried = Box::pin(source.receive());
                 assert!(poll(retried.as_mut()).is_pending());
-                assert_eq!(in_flight_count(), 0, "取消等待不能跳过闸门");
+                assert_eq!(registered_operation_count(), 0, "取消等待不能跳过闸门");
 
                 drop(held.pop());
                 drop(held.pop());
                 assert!(poll(retried.as_mut()).is_pending());
-                assert_eq!(in_flight_count(), 0, "重试者不能抢在队首之前提交");
+                assert_eq!(
+                    registered_operation_count(),
+                    0,
+                    "重试者不能抢在队首之前提交"
+                );
                 assert!(poll(first.as_mut()).is_pending());
-                assert_eq!(in_flight_count(), 1);
+                assert_eq!(registered_operation_count(), 1);
                 assert!(poll(retried.as_mut()).is_pending());
-                assert_eq!(in_flight_count(), 2);
+                assert_eq!(registered_operation_count(), 2);
 
                 drop(first);
                 drop(retried);
@@ -231,10 +239,14 @@ mod tests {
 
                 let mut next = Box::pin(receiver.receive());
                 assert!(poll(next.as_mut()).is_pending());
-                assert_eq!(in_flight_count(), 0, "背压取消后的重提也要等低水位");
+                assert_eq!(
+                    registered_operation_count(),
+                    0,
+                    "背压取消后的重提也要等低水位"
+                );
                 drop(held.pop());
                 assert!(poll(next.as_mut()).is_pending());
-                assert_eq!(in_flight_count(), 1);
+                assert_eq!(registered_operation_count(), 1);
 
                 drop(next);
                 drop(receiver);

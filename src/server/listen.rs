@@ -8,7 +8,7 @@ use std::rc::Rc;
 use super::connection::{self, ConnectionSlots, ServerState};
 use crate::config::{ConfigError, ServerConfig};
 use crate::net::TcpListener;
-use crate::runtime::EventLoop;
+use crate::runtime::{EventLoop, EventLoopError};
 
 /// 内核 accept 队列的长度。
 ///
@@ -30,6 +30,17 @@ pub enum BindError {
     Config(#[from] ConfigError),
     #[error("无法监听：{0}")]
     Io(#[from] io::Error),
+}
+
+/// 服务因无法恢复的错误停止。
+#[derive(Debug, thiserror::Error)]
+pub enum RunError {
+    #[error("无法建立事件循环：{0}")]
+    Setup(io::Error),
+    #[error("事件循环中止：{0}")]
+    EventLoop(#[from] EventLoopError),
+    #[error("accept 失败：{0}")]
+    Accept(io::Error),
 }
 
 /// 服务入口。
@@ -54,10 +65,11 @@ impl Server {
     }
 
     /// 进入事件循环，只在出现无法恢复的错误时返回。
-    pub fn run(self) -> io::Result<Infallible> {
+    pub fn run(self) -> Result<Infallible, RunError> {
         let Self { config, listener } = self;
-        let mut event_loop = EventLoop::new(&config.io_uring)?;
-        event_loop.block_on(accept_loop(listener, config))?
+        let mut event_loop = EventLoop::new(&config.io_uring).map_err(RunError::Setup)?;
+        let Err(error) = event_loop.block_on(accept_loop(listener, config))?;
+        Err(RunError::Accept(error))
     }
 }
 

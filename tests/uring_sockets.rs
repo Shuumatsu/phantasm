@@ -17,7 +17,7 @@ use phantasm::net::{Receiver, TcpListener, TcpStream};
 use phantasm::runtime::EventLoop;
 use phantasm::runtime::executor::{spawn, yield_now};
 use phantasm::runtime::timers::sleep_until;
-use phantasm::runtime::uring::{in_flight_count, provided_buffers_in_use};
+use phantasm::runtime::uring::{provided_buffers_in_use, registered_operation_count};
 
 /// 测试里不关心背压时给的待取上限。
 const UNBOUNDED: usize = usize::MAX;
@@ -78,11 +78,11 @@ async fn spin_until(condition: impl Fn() -> bool) {
     panic!("等待的条件始终没有成立");
 }
 
-/// 接受一条连接，撤掉接受端并等它的多发 accept 退场，此后的在飞操作只属于这条
+/// 接受一条连接，撤掉接受端并等它的多发 accept 退场，此后登记的操作只属于这条
 /// 连接。
 async fn accept_one(listener: &TcpListener) -> TcpStream {
     let stream = listener.acceptor(UNBOUNDED).accept().await.unwrap();
-    spin_until(|| in_flight_count() == 0).await;
+    spin_until(|| registered_operation_count() == 0).await;
     stream
 }
 
@@ -162,7 +162,11 @@ fn one_submission_keeps_receiving() {
             let mut receiver = stream.receiver(UNBOUNDED);
 
             assert_eq!(&receiver.receive().await.unwrap().unwrap()[..], b"first");
-            assert_eq!(in_flight_count(), 1, "多发接收交付数据之后仍然在飞");
+            assert_eq!(
+                registered_operation_count(),
+                1,
+                "多发接收交付数据之后仍未结束"
+            );
 
             let (sent, _) = stream.send(Bytes::from_static(b"!")).await;
             sent.unwrap();
@@ -187,7 +191,11 @@ fn one_submission_keeps_accepting_in_arrival_order() {
             for _ in 0..CONNECTION_COUNT {
                 streams.push(acceptor.accept().await.unwrap());
             }
-            assert_eq!(in_flight_count(), 1, "多发 accept 交出连接之后仍然在飞");
+            assert_eq!(
+                registered_operation_count(),
+                1,
+                "多发 accept 交出连接之后仍未结束"
+            );
 
             let mut numbers = Vec::new();
             for stream in &streams {
@@ -229,7 +237,7 @@ fn a_stalled_acceptor_stops_accepting_at_its_pending_limit() {
 
             sleep_for(Duration::from_millis(200)).await;
             assert_eq!(
-                in_flight_count(),
+                registered_operation_count(),
                 0,
                 "待取连接到上限后多发 accept 必须停下，其余连接留在 backlog"
             );
@@ -270,7 +278,7 @@ fn dropping_an_acceptor_closes_connections_it_has_not_handed_out() {
             sleep_for(Duration::from_millis(50)).await;
 
             drop(acceptor);
-            spin_until(|| in_flight_count() == 0).await;
+            spin_until(|| registered_operation_count() == 0).await;
             listener
         })
         .unwrap();
@@ -334,13 +342,13 @@ fn dropping_a_receiver_cancels_its_operation_and_releases_the_socket() {
             let stream = accept_one(&listener).await;
             let mut receiver = stream.receiver(UNBOUNDED);
             assert_eq!(&receiver.receive().await.unwrap().unwrap()[..], b"hello");
-            assert_eq!(in_flight_count(), 1);
+            assert_eq!(registered_operation_count(), 1);
 
             // 多发接收在飞时内核持有 socket 的引用，不取消的话 close 不会真正
             // 关闭连接，客户端会一直等下去。
             drop(receiver);
             drop(stream);
-            spin_until(|| in_flight_count() == 0).await;
+            spin_until(|| registered_operation_count() == 0).await;
             assert_eq!(provided_buffers_in_use(), 0);
         })
         .unwrap();

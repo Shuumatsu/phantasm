@@ -23,7 +23,7 @@ thiserror = "2.0"                                     # 错误类型派生
 async-task = "4.7"                                    # 任务分配与 waker（runtime::executor）
 tracing = "0.1"
 io-uring = "0.7"
-slab = "0.4"             # 在飞 io_uring 操作的登记表
+slab = "0.4"             # io_uring 操作的登记表
 pin-project-lite = "0.2" # 手写的完成式 IO future
 socket2 = { version = "0.6", features = ["all"] }
 libc = "0.2"

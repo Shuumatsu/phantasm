@@ -20,4 +20,4 @@ pub mod watermark_gate;
 mod event_loop;
 pub mod uring;
 
-pub use event_loop::EventLoop;
+pub use event_loop::{EventLoop, EventLoopError};
