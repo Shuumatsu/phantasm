@@ -23,9 +23,9 @@ const UNTRACKED: u64 = u64::MAX;
 /// 一个登记的操作的身份，即 SQE 的 `user_data`：低 32 位是登记表的键，高 32 位是
 /// 登记时的代数。
 ///
-/// 键会复用，身份不会。取消请求装进 SQ 之后未必随即被内核取走（enter 可能只提交了
-/// 一部分），其间目标操作可能已经结束、键已经交给了新操作。按键取消会误杀新操作；
-/// 按身份取消只会落空，内核回 `ENOENT`。
+/// 键会复用，身份不会。撤回一个尚未发布的操作只注销登记，它在待发布队列里的那一项
+/// 留到发布时才出队；其间键可能已经交给新操作，新操作的项排在后面。发布时按身份核对，
+/// 才能认出前一项已经失效，而不是把新操作提前装进 SQ、越过排在它前面的请求。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct OperationId(u64);
 
@@ -310,7 +310,7 @@ impl Reactor {
         };
         match registration.stage {
             Stage::Queued(_) => {
-                // 队列里的那一项发布时会发现登记已经不在。
+                // 队列里的那一项发布时身份对不上，被跳过。
                 self.operations.remove(id.key());
             }
             Stage::Published => self.unpublished.push_back(Publication::Cancellation(id)),
@@ -483,9 +483,8 @@ mod tests {
     use socket2::{Domain, SockAddr, Socket, Type};
 
     use super::{
-        DriveError, MultiShot, OperationId, PROVIDED_BUFFER_GROUP, Publication, ResultKind, Wait,
-        cancellation, registered_operation_count, submit_multi_shot, submit_single_shot,
-        with_reactor,
+        DriveError, MultiShot, OperationId, Publication, ResultKind, Stage, Wait,
+        registered_operation_count, submit_multi_shot, submit_single_shot, with_reactor,
     };
     use crate::config::IoUringConfig;
     use crate::runtime::executor::yield_now;
@@ -795,56 +794,42 @@ mod tests {
     }
 
     #[test]
-    fn a_stale_cancellation_misses_the_operation_that_reused_its_key() {
-        // 第一对 socket 上的多发接收读到 EOF 自然结束，腾出它的键；第二对上的
-        // 单发接收随即复用这个键。发给前者的取消请求此时已经过期。
-        let (first_peer, first) = Socket::pair(Domain::UNIX, Type::STREAM, None).unwrap();
-        let (second_peer, second) = Socket::pair(Domain::UNIX, Type::STREAM, None).unwrap();
+    fn a_withdrawn_entry_does_not_publish_the_operation_that_reused_its_key() {
+        // SQ 只有一格：一次发布只装得下队列里第一个有效的请求。
+        let config = IoUringConfig {
+            submission_queue_entries: 1,
+            ..IoUringConfig::default()
+        };
+        let listener = listening_socket();
 
-        let mut event_loop = event_loop();
-        let received = event_loop
+        let mut event_loop = EventLoop::new(&config).unwrap();
+        event_loop
             .block_on(async move {
-                let stale = next_operation_id();
-                let entry =
-                    opcode::RecvMulti::new(file_descriptor(&first), PROVIDED_BUFFER_GROUP).build();
-                // SAFETY: 选 buffer 的接收不引用调用方内存。
-                let mut ended =
-                    unsafe { submit_multi_shot(entry, ResultKind::ByteCount, usize::MAX) };
-                drop(first_peer);
-                let end_of_stream = ended.next_event().await.expect("EOF 事件");
-                assert_eq!(end_of_stream.completion.result, 0);
-                assert!(ended.next_event().await.is_none(), "EOF 之后操作结束");
+                let withdrawn = next_operation_id();
+                let withdrawn_operation = accept_multi(&listener);
+                let earlier = next_operation_id();
+                let earlier_operation = submit_nop();
+                drop(withdrawn_operation);
+                let reuser = next_operation_id();
+                assert_eq!(reuser.key(), withdrawn.key(), "键被复用");
+                let reuser_operation = submit_nop();
 
-                assert_eq!(next_operation_id().key(), stale.key(), "键被复用");
-                let buffer = vec![0_u8; 16];
-                let entry = opcode::Recv::new(
-                    file_descriptor(&second),
-                    buffer.as_ptr().cast_mut(),
-                    buffer.len() as u32,
-                )
-                .build();
-                // SAFETY: 缓冲在堆上且随操作移动。
-                let receive = unsafe { submit_single_shot(entry, buffer) };
-
-                // 先发布新操作，再绕过发布期的失效过滤，把带过期身份的取消直接装进 SQ，
-                // 验证内核按完整身份匹配。取消若排在新接收之前，会因目标还没进内核
-                // 而落空，证明不了身份隔离。
                 with_reactor(|reactor| {
                     reactor.publish();
-                    // SAFETY: 取消请求不引用任何用户内存。
-                    unsafe { reactor.ring.submission().push(&cancellation(stale)) }
-                        .expect("SQ 应有空间容纳测试取消请求");
+                    assert!(
+                        matches!(reactor.operations[earlier.key()].stage, Stage::Published),
+                        "排在前面的请求先装进 SQ"
+                    );
+                    assert!(
+                        matches!(reactor.operations[reuser.key()].stage, Stage::Queued(_)),
+                        "复用了键的操作不能借失效项提前发布"
+                    );
                 });
-                // 让取消请求先提交、落空，再给第二对 socket 发数据。
-                for _ in 0..8 {
-                    yield_now().await;
-                }
-                second_peer.send(b"x").unwrap();
-                let (completion, _) = receive.await;
-                completion.to_result()
+                earlier_operation.await;
+                reuser_operation.await;
             })
             .unwrap();
 
-        assert_eq!(received.expect("过期的取消请求不能误杀复用了键的操作"), 1);
+        assert_eq!(registered_operation_count(), 0);
     }
 }
