@@ -4,6 +4,7 @@
 
 mod completion;
 mod multi_shot;
+mod operation_table;
 mod provided_buffers;
 mod reactor;
 mod single_shot;

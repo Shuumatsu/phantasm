@@ -14,8 +14,8 @@ use std::rc::Rc;
 use std::task::{Poll, Waker};
 
 use super::completion::Completion;
+use super::operation_table::OperationId;
 use super::provided_buffers::ProvidedBuffer;
-use super::reactor::OperationId;
 
 /// 多发操作完成事件的非负结果是什么。
 ///

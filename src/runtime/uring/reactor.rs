@@ -8,41 +8,13 @@ use std::time::Instant;
 
 use io_uring::types::{SubmitArgs, Timespec};
 use io_uring::{IoUring, cqueue, opcode, squeue};
-use slab::Slab;
 
 use super::completion::Completion;
 use super::multi_shot::{MultiShot, MultiShotShared, ResultKind};
+use super::operation_table::{CompletionTarget, OperationId, OperationTable, Stage, UNTRACKED};
 use super::provided_buffers::{PROVIDED_BUFFER_GROUP, ProvidedBufferPool};
 use super::single_shot::{SingleShot, SingleShotShared, StableResources};
 use crate::config::IoUringConfig;
-
-/// 不需要路由完成事件的 SQE（取消请求）用这个 `user_data`。它解码出的键是
-/// `u32::MAX`，登记表不可能长到这么大，所以不会与任何 [`OperationId`] 相撞。
-const UNTRACKED: u64 = u64::MAX;
-
-/// 一个登记的操作的身份，即 SQE 的 `user_data`：低 32 位是登记表的键，高 32 位是
-/// 登记时的代数。
-///
-/// 键会复用；代数只有 32 位，回绕后同一槽位可能复用完整身份。撤回一个尚未发布的操作
-/// 只注销登记，它在待发布队列里的那一项留到发布时才出队；其间键可能已经交给新操作，
-/// 新操作的项排在后面。发布时按身份核对，才能认出前一项已经失效，而不是把新操作提前
-/// 装进 SQ、越过排在它前面的请求。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct OperationId(u64);
-
-impl OperationId {
-    fn new(key: usize, generation: u32) -> Self {
-        debug_assert!(
-            key < u32::MAX as usize,
-            "登记的操作数超出了 user_data 的编码范围"
-        );
-        Self(u64::from(generation) << 32 | key as u64)
-    }
-
-    fn key(self) -> usize {
-        (self.0 & u64::from(u32::MAX)) as usize
-    }
-}
 
 thread_local! {
     /// 本线程的 reactor。
@@ -132,7 +104,9 @@ pub(crate) fn cancel(id: OperationId) {
 }
 
 fn cancellation(id: OperationId) -> squeue::Entry {
-    opcode::AsyncCancel::new(id.0).build().user_data(UNTRACKED)
+    opcode::AsyncCancel::new(id.user_data())
+        .build()
+        .user_data(UNTRACKED)
 }
 
 /// 等到 provided buffer 池里攒回足够的 buffer。
@@ -192,36 +166,14 @@ fn with_reactor<T>(action: impl FnOnce(&mut Reactor) -> T) -> T {
 
 struct Reactor {
     ring: IoUring,
-    /// 登记表；键编码在 [`OperationId`] 里。
-    operations: Slab<Operation>,
-    /// 下一个登记的操作的代数。
-    next_generation: u32,
+    /// 登记表：已启动、还没结束的操作。
+    operations: OperationTable,
     /// 待发布队列：还没装进 SQ 的请求，按提交次序排列。取消请求只为已经发布的操作
     /// 生成，所以目标总是先于它的取消进入 SQ；队列为空时登记表里的操作都已发布。
     unpublished: VecDeque<Publication>,
     /// 必须排在 `ring` 之后：字段按声明顺序 drop，环先关闭、内核不再写入，buffer
     /// 内存才可能释放。
     provided_buffers: Rc<ProvidedBufferPool>,
-}
-
-struct Operation {
-    id: OperationId,
-    stage: Stage,
-    target: CompletionTarget,
-}
-
-/// 操作走到了哪一步。
-enum Stage {
-    /// 在待发布队列里，内核还不知道它，可以在用户态直接终止。
-    Unpublished(squeue::Entry),
-    /// 已经装进 SQ。内核可能正在使用它引用的资源，只有它的最后一个完成事件能结束它。
-    Published,
-}
-
-enum CompletionTarget {
-    SingleShot(Rc<SingleShotShared>),
-    /// 直到最后一个事件才注销，此前它的身份始终有效，取消请求才能指认它。
-    MultiShot(Rc<MultiShotShared>),
 }
 
 /// 待发布队列的一项。队列只记次序与身份，登记表是唯一数据源：操作的 SQE 留在登记表
@@ -268,8 +220,7 @@ impl Reactor {
 
         Ok(Self {
             ring,
-            operations: Slab::new(),
-            next_generation: 0,
+            operations: OperationTable::new(),
             unpublished: VecDeque::new(),
             provided_buffers,
         })
@@ -282,14 +233,7 @@ impl Reactor {
     /// `entry` 引用的内存在操作的最后一个完成事件到达前必须有效，见
     /// [`start_single_shot`]。
     unsafe fn track(&mut self, entry: squeue::Entry, target: CompletionTarget) -> OperationId {
-        let vacant = self.operations.vacant_entry();
-        let id = OperationId::new(vacant.key(), self.next_generation);
-        self.next_generation = self.next_generation.wrapping_add(1);
-        vacant.insert(Operation {
-            id,
-            stage: Stage::Unpublished(entry.user_data(id.0)),
-            target,
-        });
+        let id = self.operations.insert(entry, target);
         self.unpublished.push_back(Publication::Operation(id));
         id
     }
@@ -297,18 +241,14 @@ impl Reactor {
     /// 取消一个操作。尚未发布就撤回：只注销登记，内核从未见过它；已经发布才排一个
     /// 取消请求，此时目标已经进了 SQ，内核必然先见到目标。
     fn cancel(&mut self, id: OperationId) {
-        let Some(operation) = self
-            .operations
-            .get(id.key())
-            .filter(|operation| operation.id == id)
-        else {
+        let Some(operation) = self.operations.get(id) else {
             // 目标已经结束。
             return;
         };
         match operation.stage {
             Stage::Unpublished(_) => {
                 // 队列里的那一项发布时身份对不上，被跳过。
-                self.operations.remove(id.key());
+                self.operations.remove(id);
             }
             Stage::Published => self.unpublished.push_back(Publication::Cancellation(id)),
         }
@@ -345,10 +285,7 @@ impl Reactor {
         while let Some(&publication) = unpublished.front() {
             match publication {
                 Publication::Operation(id) => {
-                    let Some(operation) = operations
-                        .get_mut(id.key())
-                        .filter(|operation| operation.id == id)
-                    else {
+                    let Some(operation) = operations.get_mut(id) else {
                         unpublished.pop_front();
                         continue;
                     };
@@ -362,11 +299,10 @@ impl Reactor {
                     operation.stage = Stage::Published;
                 }
                 Publication::Cancellation(target) => {
-                    let is_tracked = operations
-                        .get(target.key())
-                        .is_some_and(|operation| operation.id == target);
                     // SAFETY: 取消请求不引用任何用户内存。
-                    if is_tracked && unsafe { submission.push(&cancellation(target)) }.is_err() {
+                    if operations.get(target).is_some()
+                        && unsafe { submission.push(&cancellation(target)) }.is_err()
+                    {
                         return;
                     }
                 }
@@ -428,21 +364,19 @@ impl Reactor {
                 let received = u32::try_from(completion.result).unwrap_or(0);
                 provided_buffers.lease(id, received)
             });
-            if event.user_data() == UNTRACKED {
+            let Some(id) = OperationId::from_user_data(event.user_data()) else {
                 continue;
-            }
-            let id = OperationId(event.user_data());
-            let key = id.key();
+            };
 
             // 已发布的操作只在最后一个完成事件时注销，所以带身份的事件一定找得到操作。
-            let Some(operation) = operations.get(key).filter(|operation| operation.id == id) else {
+            let Some(operation) = operations.get(id) else {
                 debug_assert!(false, "完成事件 {id:?} 找不到登记的操作");
                 continue;
             };
             let waker = match &operation.target {
                 CompletionTarget::SingleShot(shared) => {
                     let waker = shared.complete(completion);
-                    operations.remove(key);
+                    operations.remove(id);
                     waker
                 }
                 CompletionTarget::MultiShot(shared) => {
@@ -452,7 +386,7 @@ impl Reactor {
                         unpublished.push_back(Publication::Cancellation(id));
                     }
                     if is_last {
-                        operations.remove(key);
+                        operations.remove(id);
                     }
                     delivered.waker
                 }
@@ -492,9 +426,7 @@ mod tests {
 
     /// 下一个登记的操作将得到的身份。
     fn next_operation_id() -> OperationId {
-        with_reactor(|reactor| {
-            OperationId::new(reactor.operations.vacant_key(), reactor.next_generation)
-        })
+        with_reactor(|reactor| reactor.operations.next_id())
     }
 
     fn file_descriptor(socket: &Socket) -> types::Fd {
@@ -801,19 +733,28 @@ mod tests {
                 let earlier_operation = start_nop();
                 drop(withdrawn_operation);
                 let reuser = next_operation_id();
-                assert_eq!(reuser.key(), withdrawn.key(), "键被复用");
+                assert!(reuser.same_slot(withdrawn), "键被复用");
                 let reuser_operation = start_nop();
 
                 with_reactor(|reactor| {
                     reactor.publish();
                     assert!(
-                        matches!(reactor.operations[earlier.key()].stage, Stage::Published),
+                        matches!(
+                            reactor
+                                .operations
+                                .get(earlier)
+                                .map(|operation| &operation.stage),
+                            Some(Stage::Published)
+                        ),
                         "排在前面的请求先装进 SQ"
                     );
                     assert!(
                         matches!(
-                            reactor.operations[reuser.key()].stage,
-                            Stage::Unpublished(_)
+                            reactor
+                                .operations
+                                .get(reuser)
+                                .map(|operation| &operation.stage),
+                            Some(Stage::Unpublished(_))
                         ),
                         "复用了键的操作不能借失效项提前发布"
                     );
