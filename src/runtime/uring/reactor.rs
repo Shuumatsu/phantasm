@@ -52,25 +52,25 @@ thread_local! {
 }
 
 /// 在当前线程安装 reactor，guard drop 时卸载。
-pub(crate) fn install(config: &IoUringConfig) -> io::Result<Installed> {
+pub(crate) fn install(config: &IoUringConfig) -> io::Result<ReactorGuard> {
     let reactor = Reactor::new(config)?;
-    REACTOR.with_borrow_mut(|installed| {
-        assert!(installed.is_none(), "当前线程已经安装了 reactor");
-        *installed = Some(reactor);
+    REACTOR.with_borrow_mut(|slot| {
+        assert!(slot.is_none(), "当前线程已经安装了 reactor");
+        *slot = Some(reactor);
     });
-    Ok(Installed)
+    Ok(ReactorGuard)
 }
 
 /// 安装 reactor 的凭证。
-pub(crate) struct Installed;
+pub(crate) struct ReactorGuard;
 
-impl Drop for Installed {
+impl Drop for ReactorGuard {
     fn drop(&mut self) {
-        REACTOR.with_borrow_mut(|installed| *installed = None);
+        REACTOR.with_borrow_mut(|slot| *slot = None);
     }
 }
 
-/// 提交一个单发操作。
+/// 启动一个单发操作。
 ///
 /// `entry` 上的 `user_data` 会被覆盖成操作的身份。
 ///
@@ -78,20 +78,20 @@ impl Drop for Installed {
 ///
 /// `entry` 里的裸指针必须指向 `resources` 内部，且在操作完成前保持有效。
 /// 调用方应当把这个函数包装成针对具体操作的安全接口。
-pub(crate) unsafe fn submit_single_shot<R: StableResources>(
+pub(crate) unsafe fn start_single_shot<R: StableResources>(
     entry: squeue::Entry,
     resources: R,
 ) -> SingleShot<R> {
     with_reactor(|reactor| {
         let shared = SingleShotShared::submitted();
-        let operation = RegisteredOperation::SingleShot(Rc::clone(&shared));
+        let target = CompletionTarget::SingleShot(Rc::clone(&shared));
         // SAFETY: 由本函数的调用方保证。
-        unsafe { reactor.register(entry, operation) };
+        unsafe { reactor.track(entry, target) };
         SingleShot::new(shared, resources)
     })
 }
 
-/// 提交一个多发操作。未取事件达到 `pending_limit` 时自动请求取消，见
+/// 启动一个多发操作。未取事件达到 `unclaimed_event_threshold` 时自动请求取消，见
 /// [`MultiShot`] 所在模块的文档。
 ///
 /// `entry` 上的 `user_data` 会被覆盖成操作的身份。
@@ -104,16 +104,16 @@ pub(crate) unsafe fn submit_single_shot<R: StableResources>(
 /// `result_kind` 必须如实描述 `entry` 的非负结果：声明为
 /// [`ResultKind::FileDescriptor`] 时，每个非负结果都会被当作无主的新 fd 接管并
 /// 最终关闭。
-pub(crate) unsafe fn submit_multi_shot(
+pub(crate) unsafe fn start_multi_shot(
     entry: squeue::Entry,
     result_kind: ResultKind,
-    pending_limit: usize,
+    unclaimed_event_threshold: usize,
 ) -> MultiShot {
     with_reactor(|reactor| {
-        let shared = MultiShotShared::new(result_kind, pending_limit);
-        let operation = RegisteredOperation::MultiShot(Rc::clone(&shared));
+        let shared = MultiShotShared::new(result_kind, unclaimed_event_threshold);
+        let target = CompletionTarget::MultiShot(Rc::clone(&shared));
         // SAFETY: 由本函数的调用方保证。
-        let id = unsafe { reactor.register(entry, operation) };
+        let id = unsafe { reactor.track(entry, target) };
         MultiShot::new(shared, id)
     })
 }
@@ -123,8 +123,8 @@ pub(crate) unsafe fn submit_multi_shot(
 /// 在 drop 路径上调用，所以容忍 reactor 已经卸载（例如线程退出时任务晚于 reactor
 /// 析构）：环已经不在，操作自然也不在了。
 pub(crate) fn cancel(id: OperationId) {
-    let _ = REACTOR.try_with(|installed| {
-        if let Some(reactor) = installed.borrow_mut().as_mut() {
+    let _ = REACTOR.try_with(|slot| {
+        if let Some(reactor) = slot.borrow_mut().as_mut() {
             reactor.cancel(id);
         }
     });
@@ -173,7 +173,7 @@ pub(crate) fn drive(permit: Wait) -> Result<(), DriveError> {
 }
 
 /// 已登记、还没结束的操作数，含尚未发布的。操作全部结束后回到 0，可据此检查泄漏。
-pub fn registered_operation_count() -> usize {
+pub fn tracked_operation_count() -> usize {
     with_reactor(|reactor| reactor.operations.len())
 }
 
@@ -181,8 +181,8 @@ pub fn registered_operation_count() -> usize {
 ///
 /// 借用绝不允许跨越 await：所有调用点都是短函数，借用在返回前结束。
 fn with_reactor<T>(action: impl FnOnce(&mut Reactor) -> T) -> T {
-    REACTOR.with_borrow_mut(|installed| {
-        let reactor = installed
+    REACTOR.with_borrow_mut(|slot| {
+        let reactor = slot
             .as_mut()
             .expect("reactor 未安装：io_uring 操作只能在 EventLoop 内部发起");
         action(reactor)
@@ -192,7 +192,7 @@ fn with_reactor<T>(action: impl FnOnce(&mut Reactor) -> T) -> T {
 struct Reactor {
     ring: IoUring,
     /// 登记表；键编码在 [`OperationId`] 里。
-    operations: Slab<Registration>,
+    operations: Slab<Operation>,
     /// 下一个登记的操作的代数。
     next_generation: u32,
     /// 待发布队列：还没装进 SQ 的请求，按提交次序排列。取消请求只为已经发布的操作
@@ -203,21 +203,21 @@ struct Reactor {
     provided_buffers: Rc<ProvidedBufferPool>,
 }
 
-struct Registration {
+struct Operation {
     id: OperationId,
     stage: Stage,
-    operation: RegisteredOperation,
+    target: CompletionTarget,
 }
 
 /// 操作走到了哪一步。
 enum Stage {
     /// 在待发布队列里，内核还不知道它，可以在用户态直接终止。
-    Queued(squeue::Entry),
+    Unpublished(squeue::Entry),
     /// 已经装进 SQ。内核可能正在使用它引用的资源，只有它的最后一个完成事件能结束它。
     Published,
 }
 
-enum RegisteredOperation {
+enum CompletionTarget {
     SingleShot(Rc<SingleShotShared>),
     /// 直到最后一个事件才注销，此前它的身份始终有效，取消请求才能指认它。
     MultiShot(Rc<MultiShotShared>),
@@ -227,7 +227,7 @@ enum RegisteredOperation {
 /// 里，取消请求发布时才生成；发布时两种项都按完整身份核对登记表，对不上就跳过。
 #[derive(Clone, Copy)]
 enum Publication {
-    /// 登记表里处于 [`Stage::Queued`] 的操作。身份对不上，说明它在发布前已经终止，
+    /// 登记表里处于 [`Stage::Unpublished`] 的操作。身份对不上，说明它在发布前已经终止，
     /// 键可能也已复用。
     Operation(OperationId),
     /// 取消一个已经发布的操作。身份对不上，说明目标在发布前已经结束，没有东西可取消。
@@ -279,19 +279,15 @@ impl Reactor {
     /// # Safety
     ///
     /// `entry` 引用的内存在操作的最后一个完成事件到达前必须有效，见
-    /// [`submit_single_shot`]。
-    unsafe fn register(
-        &mut self,
-        entry: squeue::Entry,
-        operation: RegisteredOperation,
-    ) -> OperationId {
+    /// [`start_single_shot`]。
+    unsafe fn track(&mut self, entry: squeue::Entry, target: CompletionTarget) -> OperationId {
         let vacant = self.operations.vacant_entry();
         let id = OperationId::new(vacant.key(), self.next_generation);
         self.next_generation = self.next_generation.wrapping_add(1);
-        vacant.insert(Registration {
+        vacant.insert(Operation {
             id,
-            stage: Stage::Queued(entry.user_data(id.0)),
-            operation,
+            stage: Stage::Unpublished(entry.user_data(id.0)),
+            target,
         });
         self.unpublished.push_back(Publication::Operation(id));
         id
@@ -300,16 +296,16 @@ impl Reactor {
     /// 撤回一个操作：还没发布就在用户态直接终止，内核从未见过它；已经发布才排一个
     /// 取消请求，此时目标已经进了 SQ，内核必然先见到目标。
     fn cancel(&mut self, id: OperationId) {
-        let Some(registration) = self
+        let Some(operation) = self
             .operations
             .get(id.key())
-            .filter(|registration| registration.id == id)
+            .filter(|operation| operation.id == id)
         else {
             // 目标已经结束。
             return;
         };
-        match registration.stage {
-            Stage::Queued(_) => {
+        match operation.stage {
+            Stage::Unpublished(_) => {
                 // 队列里的那一项发布时身份对不上，被跳过。
                 self.operations.remove(id.key());
             }
@@ -348,28 +344,28 @@ impl Reactor {
         while let Some(&publication) = unpublished.front() {
             match publication {
                 Publication::Operation(id) => {
-                    let Some(registration) = operations
+                    let Some(operation) = operations
                         .get_mut(id.key())
-                        .filter(|registration| registration.id == id)
+                        .filter(|operation| operation.id == id)
                     else {
                         unpublished.pop_front();
                         continue;
                     };
-                    let Stage::Queued(entry) = &registration.stage else {
+                    let Stage::Unpublished(entry) = &operation.stage else {
                         unreachable!("操作 {id:?} 在待发布队列里出现了两次");
                     };
-                    // SAFETY: 由登记时 `register` 的调用方保证。
+                    // SAFETY: 由登记时 `track` 的调用方保证。
                     if unsafe { submission.push(entry) }.is_err() {
                         return;
                     }
-                    registration.stage = Stage::Published;
+                    operation.stage = Stage::Published;
                 }
                 Publication::Cancellation(target) => {
-                    let is_registered = operations
+                    let is_tracked = operations
                         .get(target.key())
-                        .is_some_and(|registration| registration.id == target);
+                        .is_some_and(|operation| operation.id == target);
                     // SAFETY: 取消请求不引用任何用户内存。
-                    if is_registered && unsafe { submission.push(&cancellation(target)) }.is_err() {
+                    if is_tracked && unsafe { submission.push(&cancellation(target)) }.is_err() {
                         return;
                     }
                 }
@@ -438,20 +434,17 @@ impl Reactor {
             let key = id.key();
 
             // 已发布的操作只在最后一个完成事件时注销，所以带身份的事件一定找得到操作。
-            let Some(registration) = operations
-                .get(key)
-                .filter(|registration| registration.id == id)
-            else {
+            let Some(operation) = operations.get(key).filter(|operation| operation.id == id) else {
                 debug_assert!(false, "完成事件 {id:?} 找不到登记的操作");
                 continue;
             };
-            let waker = match &registration.operation {
-                RegisteredOperation::SingleShot(shared) => {
+            let waker = match &operation.target {
+                CompletionTarget::SingleShot(shared) => {
                     let waker = shared.complete(completion);
                     operations.remove(key);
                     waker
                 }
-                RegisteredOperation::MultiShot(shared) => {
+                CompletionTarget::MultiShot(shared) => {
                     let is_last = !cqueue::more(completion.flags);
                     let delivered = shared.deliver(completion, buffer, is_last);
                     if delivered.cancel {
@@ -483,8 +476,8 @@ mod tests {
     use socket2::{Domain, SockAddr, Socket, Type};
 
     use super::{
-        DriveError, MultiShot, OperationId, Publication, ResultKind, Stage, Wait,
-        registered_operation_count, submit_multi_shot, submit_single_shot, with_reactor,
+        DriveError, MultiShot, OperationId, Publication, ResultKind, Stage, Wait, start_multi_shot,
+        start_single_shot, tracked_operation_count, with_reactor,
     };
     use crate::config::IoUringConfig;
     use crate::runtime::executor::yield_now;
@@ -522,13 +515,13 @@ mod tests {
     fn accept_multi(listener: &Socket) -> MultiShot {
         let entry = opcode::AcceptMulti::new(file_descriptor(listener)).build();
         // SAFETY: 不带地址输出参数，不引用调用方内存；非负结果是新连接的 fd。
-        unsafe { submit_multi_shot(entry, ResultKind::FileDescriptor, usize::MAX) }
+        unsafe { start_multi_shot(entry, ResultKind::FileDescriptor, usize::MAX) }
     }
 
-    /// 提交一个无操作，用于验证提交/收割回路本身。
-    fn submit_nop() -> super::SingleShot<()> {
+    /// 启动一个无操作，用于验证提交/收割回路本身。
+    fn start_nop() -> super::SingleShot<()> {
         // SAFETY: Nop 不引用任何内存。
-        unsafe { submit_single_shot(opcode::Nop::new().build(), ()) }
+        unsafe { start_single_shot(opcode::Nop::new().build(), ()) }
     }
 
     /// 反复让出直到 `condition` 成立，超过 `rounds` 轮就失败。
@@ -543,15 +536,15 @@ mod tests {
     }
 
     #[test]
-    fn a_submitted_operation_completes() {
+    fn a_started_operation_completes() {
         let mut event_loop = event_loop();
-        let completion = event_loop.block_on(async { submit_nop().await.0 }).unwrap();
+        let completion = event_loop.block_on(async { start_nop().await.0 }).unwrap();
         assert_eq!(completion.to_result().unwrap(), 0);
-        assert_eq!(registered_operation_count(), 0, "完成后登记必须注销");
+        assert_eq!(tracked_operation_count(), 0, "完成后登记必须注销");
     }
 
     #[rstest]
-    fn more_operations_than_the_submission_queue_holds_are_queued_not_dropped(
+    fn more_operations_than_the_submission_queue_holds_all_complete(
         #[values(1, 2, 8)] submission_queue_entries: u32,
     ) {
         let config = IoUringConfig {
@@ -564,7 +557,7 @@ mod tests {
         let completed = event_loop
             .block_on(async {
                 // 远超 SQ 深度：多出来的留在待发布队列里分批提交，而不是丢掉。
-                let operations: Vec<_> = (0..64).map(|_| submit_nop()).collect();
+                let operations: Vec<_> = (0..64).map(|_| start_nop()).collect();
                 let mut completed = 0;
                 for operation in operations {
                     operation.await.0.to_result().unwrap();
@@ -575,7 +568,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(completed, 64);
-        assert_eq!(registered_operation_count(), 0);
+        assert_eq!(tracked_operation_count(), 0);
     }
 
     #[test]
@@ -686,11 +679,7 @@ mod tests {
         let listener = event_loop
             .block_on(async move {
                 drop(accept_multi(&listener));
-                assert_eq!(
-                    registered_operation_count(),
-                    0,
-                    "未发布的操作在用户态直接终止"
-                );
+                assert_eq!(tracked_operation_count(), 0, "未发布的操作在用户态直接终止");
                 // 经过一次 enter：请求若还排在队列里，此时已经进了内核。
                 yield_now().await;
                 listener
@@ -709,15 +698,15 @@ mod tests {
                 let buffer = vec![0_u8; 4096];
                 // SAFETY: Nop 不读这块缓冲；这里只是要一个非空的 resources 来
                 // 验证寄存路径。
-                let operation = unsafe { submit_single_shot(opcode::Nop::new().build(), buffer) };
+                let operation = unsafe { start_single_shot(opcode::Nop::new().build(), buffer) };
                 drop(operation);
                 assert_eq!(
-                    registered_operation_count(),
+                    tracked_operation_count(),
                     1,
                     "内核可能仍持有资源，登记不能立刻注销"
                 );
 
-                spin_until(1000, || registered_operation_count() == 0).await;
+                spin_until(1000, || tracked_operation_count() == 0).await;
             })
             .unwrap();
     }
@@ -774,7 +763,7 @@ mod tests {
                     opcode::Send::new(sender_fd, payload.as_ptr(), payload.len() as u32).build();
                 // SAFETY: 指针指向 payload 的堆缓冲；payload 随操作一起移动，
                 // 而移动 `Bytes` 不移动它的内容（见 StableResources）。
-                let (completion, payload) = unsafe { submit_single_shot(entry, payload) }.await;
+                let (completion, payload) = unsafe { start_single_shot(entry, payload) }.await;
                 assert_eq!(completion.to_result().unwrap() as usize, payload.len());
 
                 let buffer = vec![0_u8; 64];
@@ -782,7 +771,7 @@ mod tests {
                     opcode::Recv::new(receiver_fd, buffer.as_ptr().cast_mut(), buffer.len() as u32)
                         .build();
                 // SAFETY: 同上，缓冲在堆上且随操作移动。
-                let (completion, mut buffer) = unsafe { submit_single_shot(entry, buffer) }.await;
+                let (completion, mut buffer) = unsafe { start_single_shot(entry, buffer) }.await;
                 let received = completion.to_result().unwrap() as usize;
                 buffer.truncate(received);
                 buffer
@@ -790,7 +779,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(received, b"*1\r\n$4\r\nPING\r\n");
-        assert_eq!(registered_operation_count(), 0);
+        assert_eq!(tracked_operation_count(), 0);
     }
 
     #[test]
@@ -808,11 +797,11 @@ mod tests {
                 let withdrawn = next_operation_id();
                 let withdrawn_operation = accept_multi(&listener);
                 let earlier = next_operation_id();
-                let earlier_operation = submit_nop();
+                let earlier_operation = start_nop();
                 drop(withdrawn_operation);
                 let reuser = next_operation_id();
                 assert_eq!(reuser.key(), withdrawn.key(), "键被复用");
-                let reuser_operation = submit_nop();
+                let reuser_operation = start_nop();
 
                 with_reactor(|reactor| {
                     reactor.publish();
@@ -821,7 +810,10 @@ mod tests {
                         "排在前面的请求先装进 SQ"
                     );
                     assert!(
-                        matches!(reactor.operations[reuser.key()].stage, Stage::Queued(_)),
+                        matches!(
+                            reactor.operations[reuser.key()].stage,
+                            Stage::Unpublished(_)
+                        ),
                         "复用了键的操作不能借失效项提前发布"
                     );
                 });
@@ -830,6 +822,6 @@ mod tests {
             })
             .unwrap();
 
-        assert_eq!(registered_operation_count(), 0);
+        assert_eq!(tracked_operation_count(), 0);
     }
 }

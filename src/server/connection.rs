@@ -208,7 +208,7 @@ impl<'connection> Reader<'connection> {
         Self {
             receiver: connection
                 .stream
-                .receiver(limits.per_connection_received_buffer_limit),
+                .receiver(limits.per_connection_unclaimed_buffer_threshold),
             assembler: RequestAssembler::new(limits.per_connection_input_limit),
             session: Session::new(connection.client_id, limits),
             engine: &state.engine,
@@ -220,7 +220,7 @@ impl<'connection> Reader<'connection> {
     /// 接收并执行请求，直到连接因某种原因停下。
     async fn run(&mut self) -> Result<Infallible, ReadEnd> {
         loop {
-            // 取数据之前先看输出侧有没有空间。不取就不收：待取 buffer 到上限后
+            // 取数据之前先看输出侧有没有空间。不取就不收：待取 buffer 到阈值后
             // 接收停止，TCP 窗口随之关闭，背压因此端到端传到客户端。
             self.outbox.wait_for_room().await?;
             let buffer = self.receive().await?;

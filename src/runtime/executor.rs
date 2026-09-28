@@ -58,14 +58,11 @@ where
 /// 造成的活锁。
 const MAX_TASK_RUNS_PER_ROUND: usize = 8192;
 
-/// 是否还有待推进的任务。事件循环据此决定能不能阻塞。
-pub fn has_pending_tasks() -> bool {
+/// 是否还有无需外部唤醒就能推进的任务：运行队列里的，以及主动让出的。事件循环据此
+/// 决定能不能阻塞。
+pub fn has_runnable_tasks() -> bool {
     RUN_QUEUE.with_borrow(|queue| !queue.is_empty())
         || YIELDED.with_borrow(|yielded| !yielded.is_empty())
-}
-
-pub fn ready_task_count() -> usize {
-    RUN_QUEUE.with_borrow(VecDeque::len)
 }
 
 /// 把上一轮让出的任务放回运行队列，返回放回的数量。
@@ -127,7 +124,7 @@ mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    use super::{has_pending_tasks, requeue_yielded_tasks, run_ready_tasks, spawn, yield_now};
+    use super::{has_runnable_tasks, requeue_yielded_tasks, run_ready_tasks, spawn, yield_now};
 
     /// 记录执行顺序的共享日志。用 `Rc` 顺带验证任务不要求 `Send`。
     type EventLog = Rc<RefCell<Vec<&'static str>>>;
@@ -146,7 +143,7 @@ mod tests {
 
         assert_eq!(run_ready_tasks(), 3);
         assert_eq!(*log.borrow(), ["first", "second", "third"]);
-        assert!(!has_pending_tasks());
+        assert!(!has_runnable_tasks());
     }
 
     #[test]
@@ -171,7 +168,7 @@ mod tests {
             "让出之后本轮不再轮询它，别的连接先跑完"
         );
 
-        assert!(has_pending_tasks(), "让出的任务仍待推进，事件循环不能阻塞");
+        assert!(has_runnable_tasks(), "让出的任务仍待推进，事件循环不能阻塞");
         assert_eq!(requeue_yielded_tasks(), 1);
         assert_eq!(run_ready_tasks(), 1);
         assert_eq!(

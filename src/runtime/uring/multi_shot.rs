@@ -2,7 +2,7 @@
 //!
 //! 与单发操作不同，消费者可能跟不上：事件到达得比消费者处理得快时，未取的事件
 //! 连同它们占着的资源会无限堆积——一条连接的接收就能吃光整个 provided buffer
-//! 池，accept 则不断打开新的 fd。所以每个多发操作都有待取上限，到达上限时 reactor
+//! 池，accept 则不断打开新的 fd。所以每个多发操作都有待取阈值，到达阈值时 reactor
 //! 请求取消。操作停下后，数据留在 socket 缓冲里（TCP 窗口随之关闭），连接留在
 //! backlog 里，背压都端到端传到对端；消费者取尽事件后自行重新提交。
 
@@ -49,7 +49,7 @@ struct State {
     /// 已到达、消费者还没取走的事件。
     events: VecDeque<MultiShotEvent>,
     /// 待取事件到这个数就请求取消。
-    pending_limit: usize,
+    unclaimed_event_threshold: usize,
     waker: Option<Waker>,
     /// 最后一个事件已到，不会再有新事件。
     finished: bool,
@@ -62,18 +62,21 @@ struct State {
 /// reactor 投递一个事件之后要做的事。
 pub(crate) struct Delivered {
     pub(crate) waker: Option<Waker>,
-    /// 待取事件到达上限，需要提交取消请求。
+    /// 待取事件到达阈值，需要提交取消请求。
     pub(crate) cancel: bool,
 }
 
 impl MultiShotShared {
-    pub(crate) fn new(result_kind: ResultKind, pending_limit: usize) -> Rc<Self> {
-        debug_assert!(pending_limit > 0, "待取上限为 0 会让每次投递都触发取消");
+    pub(crate) fn new(result_kind: ResultKind, unclaimed_event_threshold: usize) -> Rc<Self> {
+        debug_assert!(
+            unclaimed_event_threshold > 0,
+            "待取阈值为 0 会让每次投递都触发取消"
+        );
         Rc::new(Self {
             result_kind,
             state: RefCell::new(State {
                 events: VecDeque::new(),
-                pending_limit,
+                unclaimed_event_threshold,
                 waker: None,
                 finished: false,
                 cancel_requested: false,
@@ -95,7 +98,7 @@ impl MultiShotShared {
         let file_descriptor = match self.result_kind {
             ResultKind::FileDescriptor if completion.result >= 0 => {
                 // SAFETY: 提交方声明了非负结果是内核刚装入的 fd（见
-                // `submit_multi_shot`），此前没有任何值拥有它。
+                // `start_multi_shot`），此前没有任何值拥有它。
                 Some(unsafe { OwnedFd::from_raw_fd(completion.result) })
             }
             _ => None,
@@ -121,8 +124,9 @@ impl MultiShotShared {
         }
 
         state.events.push_back(event);
-        let cancel =
-            !is_last && !state.cancel_requested && state.events.len() >= state.pending_limit;
+        let cancel = !is_last
+            && !state.cancel_requested
+            && state.events.len() >= state.unclaimed_event_threshold;
         state.cancel_requested |= cancel;
         Delivered {
             waker: state.waker.take(),
@@ -227,7 +231,7 @@ mod tests {
     fn a_lagging_consumer_triggers_exactly_one_cancellation() {
         let shared = MultiShotShared::new(ResultKind::ByteCount, 2);
         assert!(!deliver(&shared, 1, false).cancel);
-        assert!(deliver(&shared, 2, false).cancel, "待取数到达上限");
+        assert!(deliver(&shared, 2, false).cancel, "待取数到达阈值");
         assert!(
             !deliver(&shared, 3, false).cancel,
             "取消落地之前的事件不能重复请求"

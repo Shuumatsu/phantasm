@@ -40,9 +40,9 @@ impl TcpListener {
 
     /// 开始接受连接。
     ///
-    /// `pending_connection_limit` 是已接受、还没取走的连接数上限，见 [`Acceptor`]。
-    pub fn acceptor(&self, pending_connection_limit: usize) -> Acceptor<'_> {
-        Acceptor::new(self, pending_connection_limit)
+    /// `unclaimed_connection_threshold` 是已接受、还没取走的连接数阈值，见 [`Acceptor`]。
+    pub fn acceptor(&self, unclaimed_connection_threshold: usize) -> Acceptor<'_> {
+        Acceptor::new(self, unclaimed_connection_threshold)
     }
 
     pub(super) fn file_descriptor(&self) -> types::Fd {

@@ -270,7 +270,7 @@ fn a_tiny_buffer_pool_serves_many_pipelining_connections() {
             ..IoUringConfig::default()
         },
         limits: BackpressureLimits {
-            per_connection_received_buffer_limit: 2,
+            per_connection_unclaimed_buffer_threshold: 2,
             ..BackpressureLimits::default()
         },
         ..ServerConfig::default()

@@ -34,7 +34,7 @@ impl From<DriveError> for EventLoopError {
 /// 构造时在当前线程安装 reactor，drop 时卸载，因此 io_uring 操作只能在
 /// [`block_on`](Self::block_on) 的调用栈内发起。
 pub struct EventLoop {
-    _reactor: uring::Installed,
+    _reactor: uring::ReactorGuard,
 }
 
 impl EventLoop {
@@ -83,7 +83,7 @@ impl EventLoop {
 
             timers::wake_expired(Instant::now());
 
-            let permit = match (executor::has_pending_tasks(), timers::next_deadline()) {
+            let permit = match (executor::has_runnable_tasks(), timers::next_deadline()) {
                 (true, _) => Wait::Never,
                 (false, Some(deadline)) => Wait::Until(deadline),
                 (false, None) => Wait::Indefinitely,

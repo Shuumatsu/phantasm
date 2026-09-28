@@ -16,12 +16,12 @@ use crate::runtime::{EventLoop, EventLoopError};
 /// [`max_connections`](ServerConfig::max_connections) 无关。
 const LISTEN_BACKLOG: i32 = 1024;
 
-/// 已接受、还没交给连接任务的连接数上限。
+/// 已接受、还没交给连接任务的连接数阈值。
 ///
 /// 连接名额用满时 accept 循环停止取连接，待取连接攒到这个数，多发 accept 就被
 /// 取消，此后的连接留在内核 backlog 里。这些连接已经占着 fd，所以同时打开的连接
 /// fd 可能超过 `max_connections`，超出量见 [`Acceptor`](crate::net::Acceptor)。
-const PENDING_CONNECTION_LIMIT: usize = 64;
+const UNCLAIMED_CONNECTION_THRESHOLD: usize = 64;
 
 /// 服务无法启动。
 #[derive(Debug, thiserror::Error)]
@@ -79,7 +79,7 @@ async fn accept_loop(listener: TcpListener, config: ServerConfig) -> io::Result<
     let mut next_client_id: u64 = 1;
 
     tracing::info!(address = %listener.local_address(), "开始监听");
-    let mut acceptor = listener.acceptor(PENDING_CONNECTION_LIMIT);
+    let mut acceptor = listener.acceptor(UNCLAIMED_CONNECTION_THRESHOLD);
 
     loop {
         // 连接数到顶就不再取连接。待取连接攒满后多发 accept 停下，内核的 backlog

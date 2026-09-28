@@ -17,9 +17,9 @@ use phantasm::net::{Receiver, TcpListener, TcpStream};
 use phantasm::runtime::EventLoop;
 use phantasm::runtime::executor::{spawn, yield_now};
 use phantasm::runtime::timers::sleep_until;
-use phantasm::runtime::uring::{provided_buffers_in_use, registered_operation_count};
+use phantasm::runtime::uring::{provided_buffers_in_use, tracked_operation_count};
 
-/// 测试里不关心背压时给的待取上限。
+/// 测试里不关心背压时给的待取阈值。
 const UNBOUNDED: usize = usize::MAX;
 
 fn loopback() -> SocketAddr {
@@ -82,7 +82,7 @@ async fn spin_until(condition: impl Fn() -> bool) {
 /// 连接。
 async fn accept_one(listener: &TcpListener) -> TcpStream {
     let stream = listener.acceptor(UNBOUNDED).accept().await.unwrap();
-    spin_until(|| registered_operation_count() == 0).await;
+    spin_until(|| tracked_operation_count() == 0).await;
     stream
 }
 
@@ -162,11 +162,7 @@ fn one_submission_keeps_receiving() {
             let mut receiver = stream.receiver(UNBOUNDED);
 
             assert_eq!(&receiver.receive().await.unwrap().unwrap()[..], b"first");
-            assert_eq!(
-                registered_operation_count(),
-                1,
-                "多发接收交付数据之后仍未结束"
-            );
+            assert_eq!(tracked_operation_count(), 1, "多发接收交付数据之后仍未结束");
 
             let (sent, _) = stream.send(Bytes::from_static(b"!")).await;
             sent.unwrap();
@@ -192,7 +188,7 @@ fn one_submission_keeps_accepting_in_arrival_order() {
                 streams.push(acceptor.accept().await.unwrap());
             }
             assert_eq!(
-                registered_operation_count(),
+                tracked_operation_count(),
                 1,
                 "多发 accept 交出连接之后仍未结束"
             );
@@ -210,8 +206,8 @@ fn one_submission_keeps_accepting_in_arrival_order() {
 }
 
 #[test]
-fn a_stalled_acceptor_stops_accepting_at_its_pending_limit() {
-    const PENDING_LIMIT: usize = 2;
+fn a_stalled_acceptor_stops_accepting_at_its_unclaimed_threshold() {
+    const UNCLAIMED_THRESHOLD: usize = 2;
     const LATE_COUNT: u8 = 8;
 
     let listener = TcpListener::bind(loopback(), 128).unwrap();
@@ -232,14 +228,14 @@ fn a_stalled_acceptor_stops_accepting_at_its_pending_limit() {
 
     let numbers = event_loop()
         .block_on(async move {
-            let mut acceptor = listener.acceptor(PENDING_LIMIT);
+            let mut acceptor = listener.acceptor(UNCLAIMED_THRESHOLD);
             let _first = acceptor.accept().await.unwrap();
 
             sleep_for(Duration::from_millis(200)).await;
             assert_eq!(
-                registered_operation_count(),
+                tracked_operation_count(),
                 0,
-                "待取连接到上限后多发 accept 必须停下，其余连接留在 backlog"
+                "待取连接到阈值后多发 accept 必须停下，其余连接留在 backlog"
             );
 
             let mut numbers = Vec::new();
@@ -278,7 +274,7 @@ fn dropping_an_acceptor_closes_connections_it_has_not_handed_out() {
             sleep_for(Duration::from_millis(50)).await;
 
             drop(acceptor);
-            spin_until(|| registered_operation_count() == 0).await;
+            spin_until(|| tracked_operation_count() == 0).await;
             listener
         })
         .unwrap();
@@ -342,13 +338,13 @@ fn dropping_a_receiver_cancels_its_operation_and_releases_the_socket() {
             let stream = accept_one(&listener).await;
             let mut receiver = stream.receiver(UNBOUNDED);
             assert_eq!(&receiver.receive().await.unwrap().unwrap()[..], b"hello");
-            assert_eq!(registered_operation_count(), 1);
+            assert_eq!(tracked_operation_count(), 1);
 
             // 多发接收在飞时内核持有 socket 的引用，不取消的话 close 不会真正
             // 关闭连接，客户端会一直等下去。
             drop(receiver);
             drop(stream);
-            spin_until(|| registered_operation_count() == 0).await;
+            spin_until(|| tracked_operation_count() == 0).await;
             assert_eq!(provided_buffers_in_use(), 0);
         })
         .unwrap();
@@ -357,20 +353,20 @@ fn dropping_a_receiver_cancels_its_operation_and_releases_the_socket() {
 }
 
 #[test]
-fn a_lagging_reader_stops_receiving_at_its_buffer_limit() {
+fn a_lagging_reader_stops_receiving_at_its_unclaimed_threshold() {
     const BUFFER_COUNT: u16 = 256;
-    const PENDING_LIMIT: usize = 2;
+    const UNCLAIMED_THRESHOLD: usize = 2;
 
     let listener = TcpListener::bind(loopback(), 128).unwrap();
     let address = listener.local_address();
-    // 远超整个池能装下的量：没有单连接上限的话，这一条连接会把池吃光。
+    // 远超整个池能装下的量：没有单连接阈值的话，这一条连接会把池吃光。
     let payload = patterned(1 << 20);
     let client = send_then_await_close(address, payload.clone());
 
     let received = event_loop_with_pool(BUFFER_COUNT, 256)
         .block_on(async move {
             let stream = accept_one(&listener).await;
-            let mut receiver = stream.receiver(PENDING_LIMIT);
+            let mut receiver = stream.receiver(UNCLAIMED_THRESHOLD);
             let mut collected = Vec::new();
             collected.extend_from_slice(&receiver.receive().await.unwrap().unwrap());
 
@@ -378,8 +374,8 @@ fn a_lagging_reader_stops_receiving_at_its_buffer_limit() {
             sleep_for(Duration::from_millis(100)).await;
             let held = provided_buffers_in_use();
             assert!(
-                (PENDING_LIMIT..usize::from(BUFFER_COUNT) / 2).contains(&held),
-                "单连接占用应当停在上限附近，实际占用 {held} 块"
+                (UNCLAIMED_THRESHOLD..usize::from(BUFFER_COUNT) / 2).contains(&held),
+                "单连接占用应当停在阈值附近，实际占用 {held} 块"
             );
 
             receive_to_end(&mut receiver, &mut collected).await;

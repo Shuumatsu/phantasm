@@ -13,7 +13,7 @@ use crate::runtime::uring::{self, MultiShot, ProvidedBuffer, ResultKind};
 /// 每块交出一份 [`ProvidedBuffer`] 租约。底层多发操作会因三种原因停下，这里都
 /// 自动恢复，调用方只看到一条连续的字节流：
 ///
-/// * 待取 buffer 达到上限（读取任务暂停期间数据仍在到达），reactor 取消了操作；
+/// * 待取 buffer 达到阈值（读取任务暂停期间数据仍在到达），reactor 取消了操作；
 /// * 池耗尽（`ENOBUFS`）；
 /// * 内核主动结束（例如完成队列溢出）。
 ///
@@ -21,17 +21,17 @@ use crate::runtime::uring::{self, MultiShot, ProvidedBuffer, ResultKind};
 /// 停下期间没取走的数据留在 socket 缓冲里，不会丢失或乱序。
 pub struct Receiver<'stream> {
     stream: &'stream TcpStream,
-    /// 待取 buffer 的上限，即这条连接最多占着多少块池内 buffer。
-    pending_buffer_limit: usize,
+    /// 待取 buffer 的阈值，即这条连接最多占着多少块池内 buffer。
+    unclaimed_buffer_threshold: usize,
     /// `None` 表示下次接收前要（重新）提交。
     operation: Option<MultiShot>,
 }
 
 impl<'stream> Receiver<'stream> {
-    pub(super) fn new(stream: &'stream TcpStream, pending_buffer_limit: usize) -> Self {
+    pub(super) fn new(stream: &'stream TcpStream, unclaimed_buffer_threshold: usize) -> Self {
         Self {
             stream,
-            pending_buffer_limit,
+            unclaimed_buffer_threshold,
             operation: None,
         }
     }
@@ -47,7 +47,7 @@ impl<'stream> Receiver<'stream> {
                 None => {
                     uring::wait_for_provided_buffers().await;
                     self.operation
-                        .insert(arm(self.stream, self.pending_buffer_limit))
+                        .insert(arm(self.stream, self.unclaimed_buffer_threshold))
                 }
             };
             let Some(event) = operation.next_event().await else {
@@ -77,12 +77,12 @@ impl<'stream> Receiver<'stream> {
     }
 }
 
-fn arm(stream: &TcpStream, pending_buffer_limit: usize) -> MultiShot {
+fn arm(stream: &TcpStream, unclaimed_buffer_threshold: usize) -> MultiShot {
     let entry =
         opcode::RecvMulti::new(stream.file_descriptor(), uring::PROVIDED_BUFFER_GROUP).build();
     // SAFETY: 选 buffer 的接收不引用调用方内存，数据只落进 reactor 持有的池；
     // 非负结果是字节数。
-    unsafe { uring::submit_multi_shot(entry, ResultKind::ByteCount, pending_buffer_limit) }
+    unsafe { uring::start_multi_shot(entry, ResultKind::ByteCount, unclaimed_buffer_threshold) }
 }
 
 #[cfg(test)]
@@ -97,7 +97,7 @@ mod tests {
     use crate::config::IoUringConfig;
     use crate::runtime::EventLoop;
     use crate::runtime::executor::yield_now;
-    use crate::runtime::uring::{provided_buffers_in_use, registered_operation_count};
+    use crate::runtime::uring::{provided_buffers_in_use, tracked_operation_count};
 
     fn pair() -> (Socket, TcpStream) {
         let (peer, socket) = Socket::pair(Domain::UNIX, Type::STREAM, None).unwrap();
@@ -119,7 +119,7 @@ mod tests {
 
     async fn wait_until_idle() {
         for _ in 0..10_000 {
-            if registered_operation_count() == 0 {
+            if tracked_operation_count() == 0 {
                 return;
             }
             yield_now().await;
@@ -151,14 +151,10 @@ mod tests {
                 let mut newcomer = new_stream.receiver(usize::MAX);
                 let mut receiving = Box::pin(newcomer.receive());
                 assert!(poll(receiving.as_mut()).is_pending());
-                assert_eq!(
-                    registered_operation_count(),
-                    0,
-                    "闸门关闭时首次接收也应等待"
-                );
+                assert_eq!(tracked_operation_count(), 0, "闸门关闭时首次接收也应等待");
                 drop(held.pop());
                 assert!(poll(receiving.as_mut()).is_pending());
-                assert_eq!(registered_operation_count(), 1, "达到低水位后才提交接收");
+                assert_eq!(tracked_operation_count(), 1, "达到低水位后才提交接收");
 
                 drop(receiving);
                 drop(newcomer);
@@ -188,20 +184,16 @@ mod tests {
                 drop(cancelled);
                 let mut retried = Box::pin(source.receive());
                 assert!(poll(retried.as_mut()).is_pending());
-                assert_eq!(registered_operation_count(), 0, "取消等待不能跳过闸门");
+                assert_eq!(tracked_operation_count(), 0, "取消等待不能跳过闸门");
 
                 drop(held.pop());
                 drop(held.pop());
                 assert!(poll(retried.as_mut()).is_pending());
-                assert_eq!(
-                    registered_operation_count(),
-                    0,
-                    "重试者不能抢在队首之前提交"
-                );
+                assert_eq!(tracked_operation_count(), 0, "重试者不能抢在队首之前提交");
                 assert!(poll(first.as_mut()).is_pending());
-                assert_eq!(registered_operation_count(), 1);
+                assert_eq!(tracked_operation_count(), 1);
                 assert!(poll(retried.as_mut()).is_pending());
-                assert_eq!(registered_operation_count(), 2);
+                assert_eq!(tracked_operation_count(), 2);
 
                 drop(first);
                 drop(retried);
@@ -239,14 +231,10 @@ mod tests {
 
                 let mut next = Box::pin(receiver.receive());
                 assert!(poll(next.as_mut()).is_pending());
-                assert_eq!(
-                    registered_operation_count(),
-                    0,
-                    "背压取消后的重提也要等低水位"
-                );
+                assert_eq!(tracked_operation_count(), 0, "背压取消后的重提也要等低水位");
                 drop(held.pop());
                 assert!(poll(next.as_mut()).is_pending());
-                assert_eq!(registered_operation_count(), 1);
+                assert_eq!(tracked_operation_count(), 1);
 
                 drop(next);
                 drop(receiver);

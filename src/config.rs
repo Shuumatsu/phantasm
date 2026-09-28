@@ -23,12 +23,12 @@ pub struct ServerConfig {
 pub struct BackpressureLimits {
     /// 单连接待发送响应字节的水位：到达高水位后停止处理该连接的新请求。
     pub per_connection_output: Watermarks,
-    /// 单连接已收到、尚未处理的 provided buffer 块数上限。
+    /// 单连接已收到、尚未处理的 provided buffer 块数阈值。
     ///
     /// 读取任务暂停（输出侧背压、让出）期间内核仍在往池里取 buffer 装这条连接的
-    /// 数据；到上限就停止接收，数据留在 socket 缓冲里。没有这一层，一个只发不收
+    /// 数据；到阈值就停止接收，数据留在 socket 缓冲里。没有这一层，一个只发不收
     /// 的客户端就能吃光整个池，其余连接全部拿不到 buffer。
-    pub per_connection_received_buffer_limit: usize,
+    pub per_connection_unclaimed_buffer_threshold: usize,
     /// 单连接已收到、还没处理的字节上限，按整帧计（含长度头），也包括 `BLPOP`
     /// 阻塞期间继续收下的数据。超过即按协议错误关连接。
     ///
@@ -122,8 +122,8 @@ impl ServerConfig {
 impl BackpressureLimits {
     fn validate(&self) -> Result<(), ConfigError> {
         at_least_one(
-            "per_connection_received_buffer_limit",
-            self.per_connection_received_buffer_limit,
+            "per_connection_unclaimed_buffer_threshold",
+            self.per_connection_unclaimed_buffer_threshold,
         )?;
         at_least_one("max_frames_per_poll", self.max_frames_per_poll)
     }
@@ -144,7 +144,7 @@ impl Default for BackpressureLimits {
             valid(Watermarks::new(256 * 1024 * 1024, 224 * 1024 * 1024));
         Self {
             per_connection_output: PER_CONNECTION_OUTPUT,
-            per_connection_received_buffer_limit: 8,
+            per_connection_unclaimed_buffer_threshold: 8,
             per_connection_input_limit: MAX_BULK_LENGTH + 1024 * 1024,
             per_connection_queued_command_limit: 16 * 1024,
             per_connection_queued_byte_limit: 16 * 1024 * 1024,

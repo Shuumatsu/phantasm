@@ -43,10 +43,10 @@ impl TcpStream {
 
     /// 开始接收。一条流同一时刻只应有一个接收端，否则数据会在两者之间随机分配。
     ///
-    /// `pending_buffer_limit` 是这条连接最多占着的 provided buffer 块数，见
+    /// `unclaimed_buffer_threshold` 是这条连接最多占着的 provided buffer 块数，见
     /// [`Receiver`]。
-    pub fn receiver(&self, pending_buffer_limit: usize) -> Receiver<'_> {
-        Receiver::new(self, pending_buffer_limit)
+    pub fn receiver(&self, unclaimed_buffer_threshold: usize) -> Receiver<'_> {
+        Receiver::new(self, unclaimed_buffer_threshold)
     }
 
     /// 发送 `payload`，返回实际写出的字节数与 payload。
@@ -65,7 +65,7 @@ impl TcpStream {
         .build();
 
         // SAFETY: 指针指向 payload 的堆缓冲，移动 `Bytes` 不移动内容。
-        let (completion, payload) = unsafe { uring::submit_single_shot(entry, payload) }.await;
+        let (completion, payload) = unsafe { uring::start_single_shot(entry, payload) }.await;
         (completion.to_result().map(|sent| sent as usize), payload)
     }
 
@@ -77,7 +77,7 @@ impl TcpStream {
     async fn shutdown(&self, how: libc::c_int) -> io::Result<()> {
         let entry = opcode::Shutdown::new(self.file_descriptor(), how).build();
         // SAFETY: Shutdown 不引用任何用户内存。
-        let (completion, ()) = unsafe { uring::submit_single_shot(entry, ()) }.await;
+        let (completion, ()) = unsafe { uring::start_single_shot(entry, ()) }.await;
         completion.to_result().map(drop)
     }
 

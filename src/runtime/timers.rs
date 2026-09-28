@@ -104,14 +104,14 @@ struct TimerState {
 
 struct TimerQueue {
     /// 小顶堆（靠 [`Reverse`]）。持有 `Weak`，因此 [`Sleep`] 一 drop 条目就失效。
-    pending: BinaryHeap<Reverse<PendingTimer>>,
+    entries: BinaryHeap<Reverse<TimerEntry>>,
     /// 已取消但仍留在堆里的条目数。
     cancelled: usize,
     next_sequence: u64,
 }
 
 /// 堆里的一个条目。
-struct PendingTimer {
+struct TimerEntry {
     deadline: Instant,
     /// 到期时间相同时的确定性次序。
     sequence: u64,
@@ -121,7 +121,7 @@ struct PendingTimer {
 impl TimerQueue {
     fn new() -> Self {
         Self {
-            pending: BinaryHeap::new(),
+            entries: BinaryHeap::new(),
             cancelled: 0,
             next_sequence: 0,
         }
@@ -130,7 +130,7 @@ impl TimerQueue {
     fn register(&mut self, deadline: Instant, state: &Rc<TimerState>) {
         let sequence = self.next_sequence;
         self.next_sequence += 1;
-        self.pending.push(Reverse(PendingTimer {
+        self.entries.push(Reverse(TimerEntry {
             deadline,
             sequence,
             state: Rc::downgrade(state),
@@ -142,13 +142,13 @@ impl TimerQueue {
         // 死条目会一直占着堆直到它原本的到期时间。客户端要求长超时又很快被满足
         // 时（`BLPOP key 3600` 立刻拿到元素），这些条目会堆积，所以在它们占多数
         // 时整理一次，摊销成 O(1)。
-        if self.cancelled > self.pending.len() / 2 {
+        if self.cancelled > self.entries.len() / 2 {
             self.drop_cancelled();
         }
     }
 
     fn drop_cancelled(&mut self) {
-        self.pending
+        self.entries
             .retain(|entry| entry.0.state.strong_count() > 0);
         self.cancelled = 0;
     }
@@ -156,38 +156,38 @@ impl TimerQueue {
     /// 丢弃堆顶所有已取消的条目，返回最早的有效到期时间。
     fn next_deadline(&mut self) -> Option<Instant> {
         loop {
-            let top = self.pending.peek()?;
+            let top = self.entries.peek()?;
             if top.0.state.strong_count() > 0 {
                 return Some(top.0.deadline);
             }
-            self.pending.pop();
+            self.entries.pop();
             self.cancelled = self.cancelled.saturating_sub(1);
         }
     }
 
     /// 摘下所有到期的定时器，标记为已触发，返回它们的 waker。
     fn take_expired(&mut self, now: Instant) -> Vec<Waker> {
-        let mut woken = Vec::new();
+        let mut wakers = Vec::new();
 
-        while let Some(top) = self.pending.peek() {
+        while let Some(top) = self.entries.peek() {
             if top.0.deadline > now {
                 break;
             }
-            let Reverse(expired) = self.pending.pop().expect("刚刚 peek 到");
+            let Reverse(expired) = self.entries.pop().expect("刚刚 peek 到");
             let Some(state) = expired.state.upgrade() else {
                 self.cancelled = self.cancelled.saturating_sub(1);
                 continue;
             };
             state.fired.set(true);
             if let Some(waker) = state.waker.take() {
-                woken.push(waker);
+                wakers.push(waker);
             }
         }
-        woken
+        wakers
     }
 }
 
-impl Ord for PendingTimer {
+impl Ord for TimerEntry {
     fn cmp(&self, other: &Self) -> Ordering {
         self.deadline
             .cmp(&other.deadline)
@@ -195,23 +195,23 @@ impl Ord for PendingTimer {
     }
 }
 
-impl PartialOrd for PendingTimer {
+impl PartialOrd for TimerEntry {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
 
-impl PartialEq for PendingTimer {
+impl PartialEq for TimerEntry {
     fn eq(&self, other: &Self) -> bool {
         self.cmp(other) == Ordering::Equal
     }
 }
 
-impl Eq for PendingTimer {}
+impl Eq for TimerEntry {}
 
 #[cfg(test)]
-fn pending_entry_count() -> usize {
-    TIMERS.with_borrow(|timers| timers.pending.len())
+fn entry_count() -> usize {
+    TIMERS.with_borrow(|timers| timers.entries.len())
 }
 
 #[cfg(test)]
@@ -223,7 +223,7 @@ mod tests {
     use std::task::{Context, Poll, Waker};
     use std::time::{Duration, Instant};
 
-    use super::{next_deadline, pending_entry_count, sleep_until, wake_expired};
+    use super::{entry_count, next_deadline, sleep_until, wake_expired};
     use crate::runtime::executor::{run_ready_tasks, spawn};
 
     /// 轮询一次 future，用于不需要执行器的定时器登记/取消测试。
@@ -237,7 +237,7 @@ mod tests {
     fn a_deadline_already_in_the_past_resolves_without_registering() {
         let mut sleep = Box::pin(sleep_until(Instant::now() - Duration::from_secs(1)));
         assert!(poll_once(&mut sleep).is_ready());
-        assert_eq!(pending_entry_count(), 0, "过期的 deadline 不该占用槽位");
+        assert_eq!(entry_count(), 0, "过期的 deadline 不该占用槽位");
     }
 
     #[test]
@@ -314,7 +314,7 @@ mod tests {
             assert!(poll_once(&mut doomed).is_pending());
         }
 
-        let entries = pending_entry_count();
+        let entries = entry_count();
         assert!(entries <= 4, "死条目必须被整理，实际残留 {entries} 个");
         assert_eq!(next_deadline(), Some(live.deadline()));
     }
