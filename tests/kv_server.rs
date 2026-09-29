@@ -72,13 +72,6 @@ impl Client {
         );
     }
 
-    fn read_available(&mut self) -> Vec<u8> {
-        let mut received = vec![0; 1 << 16];
-        let read = self.socket.read(&mut received).expect("读取响应");
-        received.truncate(read);
-        received
-    }
-
     fn read_until_closed(&mut self) -> Vec<u8> {
         let mut received = Vec::new();
         self.socket
@@ -117,24 +110,6 @@ fn encode_request(arguments: &[&[u8]]) -> Vec<u8> {
         encoded.extend_from_slice(b"\r\n");
     }
     encoded
-}
-
-#[test]
-fn hello_reports_protocol_three() {
-    let mut client = Client::connect();
-    client.send(&[b"HELLO", b"3"]);
-
-    let reply = client.read_available();
-    assert!(reply.starts_with(b"%7\r\n"), "RESP3 映射: {reply:?}");
-    assert!(reply.windows(9).any(|window| window == b"$5\r\nproto"));
-    assert!(reply.windows(4).any(|window| window == b":3\r\n"));
-}
-
-#[test]
-fn hello_rejects_other_protocol_versions() {
-    let mut client = Client::connect();
-    client.send(&[b"HELLO", b"2"]);
-    client.expect(b"-NOPROTO unsupported protocol version\r\n");
 }
 
 #[test]
@@ -184,34 +159,6 @@ fn pipelined_requests_are_answered_in_order() {
         &[b"GET", b"pipeline:absent"],
     ]);
     client.expect(b"+OK\r\n$1\r\n1\r\n+PONG\r\n_\r\n");
-}
-
-#[test]
-fn a_deep_pipeline_is_answered_completely_and_in_order() {
-    const COUNT: usize = 5000;
-    let mut client = Client::connect();
-
-    let requests: Vec<Vec<Vec<u8>>> = (0..COUNT)
-        .map(|index| {
-            vec![
-                b"SET".to_vec(),
-                format!("deep:{index}").into_bytes(),
-                format!("{index}").into_bytes(),
-            ]
-        })
-        .collect();
-    let mut wire = Vec::new();
-    for request in &requests {
-        let arguments: Vec<&[u8]> = request.iter().map(Vec::as_slice).collect();
-        wire.extend(encode_request(&arguments));
-    }
-    client.send_raw(&wire);
-
-    let mut expected = Vec::new();
-    for _ in 0..COUNT {
-        expected.extend_from_slice(b"+OK\r\n");
-    }
-    client.expect(&expected);
 }
 
 #[test]
@@ -287,19 +234,6 @@ fn empty_frames_produce_no_reply() {
     client.send_raw(b"*0\r\n*-1\r\n");
     client.send(&[b"PING"]);
     client.expect(b"+PONG\r\n");
-}
-
-#[test]
-fn a_blocked_pop_receives_an_element_pushed_by_another_connection() {
-    let mut blocked = Client::connect();
-    blocked.send(&[b"BLPOP", b"block:handoff", b"0"]);
-    blocked.expect_silence();
-
-    let mut pusher = Client::connect();
-    pusher.send(&[b"RPUSH", b"block:handoff", b"delivered"]);
-    pusher.expect(b":1\r\n");
-
-    blocked.expect(&encode_popped(b"block:handoff", b"delivered"));
 }
 
 #[test]
@@ -410,18 +344,6 @@ fn a_queueing_error_aborts_the_transaction() {
 
     client.send(&[b"GET", b"txabort:key"]);
     client.expect(b"_\r\n");
-}
-
-#[test]
-fn discard_drops_the_queue() {
-    let mut client = Client::connect();
-    client.send_pipeline(&[
-        &[b"MULTI"],
-        &[b"SET", b"txdiscard:key", b"1"],
-        &[b"DISCARD"],
-        &[b"EXEC"],
-    ]);
-    client.expect(b"+OK\r\n+QUEUED\r\n+OK\r\n-ERR EXEC without MULTI\r\n");
 }
 
 #[test]

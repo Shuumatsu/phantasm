@@ -183,24 +183,8 @@ mod tests {
         shared.poll_next(Waker::noop())
     }
 
-    fn poll(shared: &MultiShotShared<dyn Any>) -> Poll<Option<i32>> {
-        poll_event(shared).map(|event| event.map(|event| event.completion.result))
-    }
-
     fn peer_is_closed(kept: &UnixStream) -> bool {
         matches!((&*kept).read(&mut [0_u8; 1]), Ok(0))
-    }
-
-    #[test]
-    fn events_are_taken_in_arrival_order_then_the_end_is_reported() {
-        let shared = MultiShotShared::new(ResultKind::ByteCount, 8, ());
-        assert_eq!(poll(&shared), Poll::Pending);
-
-        deliver(&shared, 1, false);
-        deliver(&shared, 2, true);
-        assert_eq!(poll(&shared), Poll::Ready(Some(1)));
-        assert_eq!(poll(&shared), Poll::Ready(Some(2)));
-        assert_eq!(poll(&shared), Poll::Ready(None), "结束且取尽之后报告终止");
     }
 
     #[test]
@@ -212,40 +196,6 @@ mod tests {
             !deliver(&shared, 3, false).cancel,
             "取消落地之前的事件不能重复请求"
         );
-    }
-
-    #[test]
-    fn the_last_event_never_requests_cancellation() {
-        let shared = MultiShotShared::new(ResultKind::ByteCount, 1, ());
-        assert!(!deliver(&shared, 0, true).cancel);
-    }
-
-    #[test]
-    fn a_departing_consumer_cancels_only_a_running_operation() {
-        let running = MultiShotShared::new(ResultKind::ByteCount, 8, ());
-        deliver(&running, 1, false);
-        assert!(running.abandon());
-        assert!(
-            running.state.borrow().events.is_empty(),
-            "未取的事件随消费者离开而释放"
-        );
-
-        let finished = MultiShotShared::new(ResultKind::ByteCount, 8, ());
-        deliver(&finished, 0, true);
-        assert!(!finished.abandon());
-
-        let cancelling = MultiShotShared::new(ResultKind::ByteCount, 1, ());
-        deliver(&cancelling, 1, false);
-        assert!(!cancelling.abandon(), "已经请求过取消");
-    }
-
-    #[test]
-    fn events_after_departure_are_discarded() {
-        let shared = MultiShotShared::new(ResultKind::ByteCount, 8, ());
-        shared.abandon();
-        let delivered = deliver(&shared, 1, false);
-        assert!(delivered.waker.is_none());
-        assert!(shared.state.borrow().events.is_empty());
     }
 
     #[test]

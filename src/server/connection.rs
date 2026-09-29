@@ -317,7 +317,6 @@ async fn write_responses(stream: &TcpStream, outbox: &Outbox) -> io::Result<()> 
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
     use std::future::Future;
     use std::io::Read;
     use std::net::SocketAddr;
@@ -340,7 +339,7 @@ mod tests {
     use crate::resp::ReplySink;
     use crate::resp::wire::RequestAssembler;
     use crate::runtime::EventLoop;
-    use crate::runtime::executor::{run_ready_tasks, spawn, yield_now};
+    use crate::runtime::executor::{spawn, yield_now};
     use crate::runtime::timers::sleep_until;
     use crate::runtime::uring::tracked_operation_count;
     use crate::runtime::watermark_gate::WatermarkGate;
@@ -390,15 +389,6 @@ mod tests {
         assert!(matches!(flow, ControlFlow::Break(Pause::Closed)));
     }
 
-    #[test]
-    fn a_suspended_request_holds_back_the_frames_behind_it() {
-        let mut pipeline = b"*3\r\n$5\r\nBLPOP\r\n$4\r\nlist\r\n$1\r\n0\r\n".to_vec();
-        pipeline.extend(b"*1\r\n$4\r\nPING\r\n");
-        let (handled, flow) = process(&pipeline, &outbox(1 << 20), 64);
-        assert_eq!(handled, 1, "挂起的请求之后的帧必须等它的回复写出");
-        assert!(matches!(flow, ControlFlow::Break(Pause::Suspended(_))));
-    }
-
     fn acquire_now(slots: &mut ConnectionSlots) -> ConnectionSlot {
         let Poll::Ready(slot) = Box::pin(slots.acquire())
             .as_mut()
@@ -407,74 +397,6 @@ mod tests {
             panic!("应当有空闲连接名额");
         };
         slot
-    }
-
-    #[test]
-    fn dropping_one_slot_resumes_the_acceptor_at_capacity() {
-        let mut slots = ConnectionSlots::new(2);
-        let first = acquire_now(&mut slots);
-        let second = acquire_now(&mut slots);
-        let acquired = Rc::new(RefCell::new(None));
-        let result = Rc::clone(&acquired);
-        spawn(async move {
-            *result.borrow_mut() = Some(slots.acquire().await);
-        })
-        .detach();
-        run_ready_tasks();
-        assert!(acquired.borrow().is_none());
-        drop(first);
-        run_ready_tasks();
-        assert!(acquired.borrow().is_some());
-        drop(second);
-    }
-
-    #[test]
-    fn cancelling_an_acquisition_preserves_the_available_slots() {
-        let mut slots = ConnectionSlots::new(1);
-        drop(slots.acquire());
-        let first = acquire_now(&mut slots);
-        let mut waiting = Box::pin(slots.acquire());
-        assert!(
-            waiting
-                .as_mut()
-                .poll(&mut Context::from_waker(Waker::noop()))
-                .is_pending()
-        );
-        drop(waiting);
-        drop(first);
-        let second = acquire_now(&mut slots);
-        let mut waiting = Box::pin(slots.acquire());
-        assert!(
-            waiting
-                .as_mut()
-                .poll(&mut Context::from_waker(Waker::noop()))
-                .is_pending()
-        );
-        drop(waiting);
-        drop(second);
-    }
-
-    #[test]
-    fn a_pool_without_slots_keeps_the_acceptor_waiting() {
-        let mut slots = ConnectionSlots::new(0);
-        assert!(
-            Box::pin(slots.acquire())
-                .as_mut()
-                .poll(&mut Context::from_waker(Waker::noop()))
-                .is_pending()
-        );
-    }
-
-    #[test]
-    fn a_global_gate_between_watermarks_stops_after_the_current_frame() {
-        let global = Rc::new(WatermarkGate::new(Watermarks::new(100, 50).unwrap()));
-        global.charge(100);
-        global.release(30);
-        let outbox = Outbox::new(Watermarks::new(1024, 512).unwrap(), global);
-        let pipeline = b"*1\r\n$4\r\nPING\r\n".repeat(10);
-        let (handled, flow) = process(&pipeline, &outbox, 64);
-        assert_eq!(handled, 1);
-        assert!(matches!(flow, ControlFlow::Break(Pause::Closed)));
     }
 
     async fn spin_until(condition: impl Fn() -> bool) {

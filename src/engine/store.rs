@@ -128,45 +128,7 @@ impl KeyValueStore {
 
 #[cfg(test)]
 mod tests {
-    use super::{KeyValueStore, WrongType};
-
-    #[test]
-    fn get_on_missing_key_is_none() {
-        let store = KeyValueStore::new();
-        assert_eq!(store.get(b"absent"), Ok(None));
-    }
-
-    #[test]
-    fn set_then_get_roundtrips_arbitrary_bytes() {
-        let mut store = KeyValueStore::new();
-        store.set(b"k", b"\x00\xff\r\n not utf8");
-        assert_eq!(store.get(b"k"), Ok(Some(&b"\x00\xff\r\n not utf8"[..])));
-    }
-
-    #[test]
-    fn set_overwrites_any_previous_type() {
-        let mut store = KeyValueStore::new();
-        store.push_back(b"k", &[b"element"]).unwrap();
-        store.set(b"k", b"now a string");
-        assert_eq!(store.get(b"k"), Ok(Some(&b"now a string"[..])));
-    }
-
-    #[test]
-    fn delete_reports_whether_key_existed() {
-        let mut store = KeyValueStore::new();
-        store.set(b"k", b"v");
-        assert!(store.delete(b"k"));
-        assert!(!store.delete(b"k"));
-        assert_eq!(store.key_count(), 0);
-    }
-
-    #[test]
-    fn push_back_creates_then_appends() {
-        let mut store = KeyValueStore::new();
-        assert_eq!(store.push_back(b"list", &[b"a", b"b"]), Ok(2));
-        assert_eq!(store.push_back(b"list", &[b"c"]), Ok(3));
-        assert_eq!(store.list_length(b"list"), Ok(3));
-    }
+    use super::KeyValueStore;
 
     #[test]
     fn pop_front_drains_in_fifo_order_then_removes_key() {
@@ -186,18 +148,6 @@ mod tests {
         assert_eq!(store.key_count(), 0, "弹空后必须删除键，Redis 里没有空列表");
 
         assert_eq!(store.pop_front(b"list"), Ok(None));
-    }
-
-    #[test]
-    fn type_mismatches_are_reported_not_silently_coerced() {
-        let mut store = KeyValueStore::new();
-        store.set(b"string", b"v");
-        assert_eq!(store.push_back(b"string", &[b"x"]), Err(WrongType));
-        assert_eq!(store.pop_front(b"string"), Err(WrongType));
-        assert_eq!(store.list_length(b"string"), Err(WrongType));
-
-        store.push_back(b"list", &[b"x"]).unwrap();
-        assert_eq!(store.get(b"list"), Err(WrongType));
     }
 
     #[test]

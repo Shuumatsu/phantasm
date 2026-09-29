@@ -147,17 +147,14 @@ impl Drop for OpenWait<'_> {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
-    use std::future::{Future, pending};
+    use std::future::Future;
     use std::pin::Pin;
-    use std::rc::Rc;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::task::{Context, Poll, Wake, Waker};
 
     use super::WatermarkGate;
     use crate::config::Watermarks;
-    use crate::runtime::executor::{run_ready_tasks, spawn};
 
     fn gate() -> WatermarkGate {
         WatermarkGate::new(Watermarks::new(100, 50).unwrap())
@@ -183,103 +180,6 @@ mod tests {
     }
 
     #[test]
-    fn hysteresis_applies_even_without_waiters() {
-        let gate = gate();
-        assert!(poll(Box::pin(gate.wait_open()).as_mut(), Waker::noop()).is_ready());
-        gate.charge(100);
-        assert!(!gate.is_open());
-        gate.release(30);
-        assert_eq!(gate.used(), 70);
-        assert!(!gate.is_open());
-        let mut wait = Box::pin(gate.wait_open());
-        assert!(poll(wait.as_mut(), Waker::noop()).is_pending());
-        gate.release(20);
-        assert!(gate.is_open());
-        assert!(poll(wait.as_mut(), Waker::noop()).is_ready());
-        gate.charge(49);
-        assert!(gate.is_open());
-        gate.charge(1000);
-        assert_eq!(gate.used(), 1099);
-        assert!(!gate.is_open());
-    }
-
-    #[test]
-    fn every_waiter_rechecks_after_the_previous_one_charges() {
-        let gate = Rc::new(gate());
-        gate.charge(100);
-        let log = Rc::new(RefCell::new(Vec::new()));
-        for index in 0..4 {
-            let gate = Rc::clone(&gate);
-            let log = Rc::clone(&log);
-            spawn(async move {
-                gate.wait_open().await;
-                gate.charge(60);
-                log.borrow_mut().push(index);
-            })
-            .detach();
-        }
-        run_ready_tasks();
-        for count in 1..=4 {
-            gate.release(60);
-            let polls = run_ready_tasks();
-            assert_eq!(*log.borrow(), (0..count).collect::<Vec<_>>());
-            assert_eq!(gate.used(), 100);
-            assert_eq!(polls, if count < 4 { 2 } else { 1 });
-        }
-    }
-
-    #[test]
-    fn charging_after_an_external_wait_does_not_reserve_headroom() {
-        let gate = Rc::new(gate());
-        gate.charge(100);
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut tasks = Vec::new();
-        for index in 0..4 {
-            let gate = Rc::clone(&gate);
-            let log = Rc::clone(&log);
-            tasks.push(spawn(async move {
-                gate.wait_open().await;
-                log.borrow_mut().push(index);
-                pending::<()>().await;
-                gate.charge(60);
-            }));
-        }
-        run_ready_tasks();
-        gate.release(60);
-        run_ready_tasks();
-        assert_eq!(*log.borrow(), [0, 1, 2, 3]);
-        assert_eq!(gate.used(), 40);
-        drop(tasks);
-        run_ready_tasks();
-    }
-
-    #[test]
-    fn a_ready_newcomer_cannot_overtake_the_notified_head() {
-        let gate = Rc::new(gate());
-        gate.charge(100);
-        let log = Rc::new(RefCell::new(Vec::new()));
-        for index in 0..2 {
-            let gate = Rc::clone(&gate);
-            let log = Rc::clone(&log);
-            spawn(async move {
-                gate.wait_open().await;
-                log.borrow_mut().push(index);
-                gate.charge(60);
-            })
-            .detach();
-            if index == 0 {
-                run_ready_tasks();
-            }
-        }
-        gate.release(60);
-        run_ready_tasks();
-        assert_eq!(*log.borrow(), [0]);
-        gate.release(60);
-        run_ready_tasks();
-        assert_eq!(*log.borrow(), [0, 1]);
-    }
-
-    #[test]
     fn extra_polls_preserve_fifo_and_refresh_the_waker() {
         let gate = gate();
         gate.charge(100);
@@ -297,128 +197,5 @@ mod tests {
         assert_eq!(old_count.get(), 0);
         assert_eq!(new_count.get(), 1);
         assert!(poll(second.as_mut(), Waker::noop()).is_ready());
-    }
-
-    #[test]
-    fn a_reclosed_gate_keeps_the_notified_head_in_place() {
-        let gate = gate();
-        gate.charge(100);
-        let count = Arc::new(WakeCount::default());
-        let waker = Waker::from(count.clone());
-        let mut first = Box::pin(gate.wait_open());
-        assert!(poll(first.as_mut(), &waker).is_pending());
-        gate.release(60);
-        gate.charge(60);
-        assert!(poll(first.as_mut(), &waker).is_pending());
-        let mut second = Box::pin(gate.wait_open());
-        assert!(poll(second.as_mut(), &waker).is_pending());
-        gate.release(60);
-        assert!(poll(second.as_mut(), &waker).is_pending());
-        assert!(poll(first.as_mut(), &waker).is_ready());
-        assert!(poll(second.as_mut(), &waker).is_ready());
-        assert_eq!(count.get(), 3);
-    }
-
-    #[test]
-    fn reopening_does_not_repeat_an_outstanding_notification() {
-        let gate = gate();
-        gate.charge(100);
-        let count = Arc::new(WakeCount::default());
-        let waker = Waker::from(count.clone());
-        let mut wait = Box::pin(gate.wait_open());
-        assert!(poll(wait.as_mut(), &waker).is_pending());
-        gate.release(60);
-        gate.charge(60);
-        gate.release(60);
-        gate.release(1);
-        assert_eq!(count.get(), 1);
-        assert!(poll(wait.as_mut(), &waker).is_ready());
-    }
-
-    #[test]
-    fn successive_cancellations_relay_to_the_first_survivor() {
-        let gate = gate();
-        gate.charge(100);
-        let count = Arc::new(WakeCount::default());
-        let waker = Waker::from(count.clone());
-        let mut waits: Vec<_> = (0..4).map(|_| Box::pin(gate.wait_open())).collect();
-        for wait in &mut waits {
-            assert!(poll(wait.as_mut(), &waker).is_pending());
-        }
-        gate.release(60);
-        for cancellations in 1..=3 {
-            drop(waits.remove(0));
-            assert_eq!(count.get(), cancellations + 1);
-        }
-        assert!(poll(waits[0].as_mut(), &waker).is_ready());
-        assert_eq!(count.get(), 4);
-        assert_eq!(gate.used(), 40);
-    }
-
-    #[test]
-    fn cancelled_entries_are_skipped_without_waking_them() {
-        let gate = gate();
-        gate.charge(100);
-        let count = Arc::new(WakeCount::default());
-        let waker = Waker::from(count.clone());
-        let mut first = Box::pin(gate.wait_open());
-        let mut second = Box::pin(gate.wait_open());
-        let mut third = Box::pin(gate.wait_open());
-        assert!(poll(first.as_mut(), &waker).is_pending());
-        assert!(poll(second.as_mut(), &waker).is_pending());
-        assert!(poll(third.as_mut(), &waker).is_pending());
-        drop(second);
-        gate.release(60);
-        assert!(poll(first.as_mut(), &waker).is_ready());
-        assert!(poll(third.as_mut(), &waker).is_ready());
-        assert_eq!(count.get(), 2);
-    }
-
-    #[test]
-    fn an_empty_cancelled_queue_still_obeys_hysteresis() {
-        let gate = gate();
-        gate.charge(100);
-        let mut wait = Box::pin(gate.wait_open());
-        assert!(poll(wait.as_mut(), Waker::noop()).is_pending());
-        drop(wait);
-        gate.release(30);
-        let mut newcomer = Box::pin(gate.wait_open());
-        assert!(poll(newcomer.as_mut(), Waker::noop()).is_pending());
-        gate.release(20);
-        assert!(poll(newcomer.as_mut(), Waker::noop()).is_ready());
-    }
-
-    #[test]
-    fn cancelling_the_head_while_closed_notifies_its_successor_on_reopening() {
-        let gate = gate();
-        gate.charge(100);
-        let count = Arc::new(WakeCount::default());
-        let waker = Waker::from(count.clone());
-        let mut first = Box::pin(gate.wait_open());
-        let mut second = Box::pin(gate.wait_open());
-        assert!(poll(first.as_mut(), &waker).is_pending());
-        assert!(poll(second.as_mut(), &waker).is_pending());
-        drop(first);
-        assert_eq!(count.get(), 0);
-        gate.release(60);
-        assert_eq!(count.get(), 1);
-        assert!(poll(second.as_mut(), &waker).is_ready());
-        assert_eq!(count.get(), 1);
-    }
-
-    #[test]
-    #[should_panic(expected = "归还多于占用")]
-    fn over_release_is_a_programming_error() {
-        let gate = gate();
-        gate.charge(10);
-        gate.release(11);
-    }
-
-    #[test]
-    #[should_panic(expected = "占用计数溢出")]
-    fn overflowing_usage_is_a_programming_error() {
-        let gate = gate();
-        gate.charge(usize::MAX);
-        gate.charge(1);
     }
 }

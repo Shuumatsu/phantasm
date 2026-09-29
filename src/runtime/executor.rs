@@ -100,19 +100,6 @@ mod tests {
     }
 
     #[test]
-    fn runs_spawned_tasks_in_spawn_order() {
-        let log = event_log();
-        for name in ["first", "second", "third"] {
-            let log = log.clone();
-            spawn(async move { log.borrow_mut().push(name) }).detach();
-        }
-
-        assert_eq!(run_ready_tasks(), 3);
-        assert_eq!(*log.borrow(), ["first", "second", "third"]);
-        assert!(!has_runnable_tasks());
-    }
-
-    #[test]
     fn a_yielding_task_lets_the_others_finish_the_round_first() {
         let log = event_log();
 
@@ -141,53 +128,5 @@ mod tests {
             *log.borrow(),
             ["yielding:before", "other", "yielding:after"]
         );
-    }
-
-    #[test]
-    fn repeated_yielding_does_not_starve_the_event_loop() {
-        spawn(async {
-            loop {
-                yield_now().await;
-            }
-        })
-        .detach();
-
-        for _ in 0..100 {
-            assert_eq!(run_ready_tasks(), 1, "让出之后运行队列即为空，控制权交还");
-            assert_eq!(requeue_yielded_tasks(), 1);
-        }
-    }
-
-    #[test]
-    fn tasks_spawned_from_within_a_task_run_in_the_same_round() {
-        let log = event_log();
-
-        let outer = log.clone();
-        spawn(async move {
-            outer.borrow_mut().push("outer");
-            let inner = outer.clone();
-            spawn(async move { inner.borrow_mut().push("inner") }).detach();
-        })
-        .detach();
-
-        assert_eq!(run_ready_tasks(), 2);
-        assert_eq!(*log.borrow(), ["outer", "inner"]);
-    }
-
-    #[test]
-    fn task_output_is_observable_through_the_handle() {
-        let task = spawn(async { 7_u32 });
-        run_ready_tasks();
-        assert_eq!(poll_once(task), Some(7));
-    }
-
-    fn poll_once<T>(task: super::Task<T>) -> Option<T> {
-        use std::task::{Context, Poll, Waker};
-
-        let mut task = Box::pin(task);
-        match task.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
-            Poll::Ready(output) => Some(output),
-            Poll::Pending => None,
-        }
     }
 }

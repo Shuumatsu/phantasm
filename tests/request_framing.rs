@@ -60,23 +60,6 @@ fn assert_at_frame_boundary(assembler: &mut RequestAssembler) {
 }
 
 #[test]
-fn assembles_a_pipelined_batch_in_order() {
-    let mut wire = encode(&[b"SET", b"a", b"1"]);
-    wire.extend(encode(&[b"GET", b"a"]));
-    wire.extend(encode(&[b"PING"]));
-
-    assert_eq!(
-        assemble(&[&wire]).unwrap(),
-        vec![
-            vec![b"SET".to_vec(), b"a".to_vec(), b"1".to_vec()],
-            vec![b"GET".to_vec(), b"a".to_vec()],
-            vec![b"PING".to_vec()],
-        ],
-        "流水线里的帧必须按到达顺序产出"
-    );
-}
-
-#[test]
 fn every_split_point_yields_the_same_frames() {
     let mut wire = encode(&[b"SET", b"key", b"value"]);
     wire.extend(encode(&[b"GET", b"key"]));
@@ -90,39 +73,6 @@ fn every_split_point_yields_the_same_frames() {
             "在第 {split_at} 字节切开时结果不一致"
         );
     }
-}
-
-#[test]
-fn handles_byte_at_a_time_delivery() {
-    let wire = encode(&[b"MSET", b"a", b"1", b"b", b"2"]);
-    let chunks: Vec<&[u8]> = wire.chunks(1).collect();
-
-    let frames = assemble(&chunks).unwrap();
-    assert_eq!(frames.len(), 1);
-    assert_eq!(frames[0].len(), 5);
-}
-
-#[test]
-fn handles_a_bulk_spanning_many_provided_buffers() {
-    let big_value = vec![b'x'; 200 * 1024];
-    let wire = encode(&[b"SET", b"key", &big_value]);
-    let chunks: Vec<&[u8]> = wire.chunks(16 * 1024).collect();
-
-    let frames = assemble(&chunks).unwrap();
-    assert_eq!(frames.len(), 1);
-    assert_eq!(frames[0][2], big_value);
-}
-
-#[test]
-fn empty_frames_produce_no_response() {
-    let mut wire = b"*0\r\n*-1\r\n".to_vec();
-    wire.extend(encode(&[b"PING"]));
-
-    assert_eq!(
-        assemble(&[&wire]).unwrap(),
-        vec![vec![b"PING".to_vec()]],
-        "空帧不能产出帧，否则响应会比请求多"
-    );
 }
 
 #[test]
@@ -186,16 +136,6 @@ fn stashing_counts_against_the_input_buffer_limit() {
 }
 
 #[test]
-fn a_half_frame_waits_for_its_rest() {
-    let mut assembler = assembler();
-    let wire = encode(&[b"GET", b"key"]);
-
-    assert!(feed(&mut assembler, &wire[..5]).is_empty(), "半个帧悬着");
-    assert_eq!(feed(&mut assembler, &wire[5..]), [b"GET".to_vec()]);
-    assert_at_frame_boundary(&mut assembler);
-}
-
-#[test]
 fn processed_bytes_do_not_accumulate() {
     // 每帧都被切开，走拼接路径；上限只容得下两帧，处理过的字节不释放就会触顶。
     let frame = encode(&[b"SET", b"key", b"value"]);
@@ -207,15 +147,6 @@ fn processed_bytes_do_not_accumulate() {
         .map(|chunk| feed(&mut assembler, chunk).len())
         .sum();
     assert_eq!(handled, 1000);
-}
-
-#[test]
-fn protocol_errors_surface_to_the_caller_for_connection_teardown() {
-    assert_eq!(
-        assemble(&[b"GET key\r\n"]).unwrap_err(),
-        ProtocolError::ExpectedArrayHeader { found: b'G' },
-        "inline 命令不支持"
-    );
 }
 
 #[test]

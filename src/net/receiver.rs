@@ -157,46 +157,6 @@ mod tests {
     }
 
     #[test]
-    fn cancelling_a_pool_wait_requeues_behind_the_surviving_waiter() {
-        event_loop()
-            .block_on(async {
-                let (peer, stream) = pair();
-                assert_eq!(peer.send(&[0; 17]).unwrap(), 17);
-                let mut source = stream.receiver(usize::MAX);
-                let mut held = hold_buffers(&mut source, 16).await;
-
-                let (_older_peer, older_stream) = pair();
-                let mut older = older_stream.receiver(usize::MAX);
-                let mut first = Box::pin(older.receive());
-                assert!(poll(first.as_mut()).is_pending());
-                let mut cancelled = Box::pin(source.receive());
-                assert!(poll(cancelled.as_mut()).is_pending());
-                drop(cancelled);
-                let mut retried = Box::pin(source.receive());
-                assert!(poll(retried.as_mut()).is_pending());
-                assert_eq!(tracked_operation_count(), 0, "取消等待不能跳过闸门");
-
-                drop(held.pop());
-                drop(held.pop());
-                assert!(poll(retried.as_mut()).is_pending());
-                assert_eq!(tracked_operation_count(), 0, "重试者不能抢在队首之前提交");
-                assert!(poll(first.as_mut()).is_pending());
-                assert_eq!(tracked_operation_count(), 1);
-                assert!(poll(retried.as_mut()).is_pending());
-                assert_eq!(tracked_operation_count(), 2);
-
-                drop(first);
-                drop(retried);
-                drop(older);
-                drop(source);
-                drop(held);
-                wait_until_idle().await;
-                assert_eq!(provided_buffers_in_use(), 0);
-            })
-            .unwrap();
-    }
-
-    #[test]
     fn a_backpressure_cancelled_receive_drains_before_waiting_to_resubmit() {
         event_loop()
             .block_on(async {

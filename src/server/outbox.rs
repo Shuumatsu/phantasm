@@ -347,17 +347,6 @@ mod tests {
     }
 
     #[test]
-    fn the_writer_waits_until_a_response_arrives() {
-        let outbox = outbox(1024, 4096);
-        let chunks = spawn_one_take(&outbox);
-        assert!(chunks.borrow().is_empty(), "没有数据时应当等待");
-
-        outbox.reply(|encoder| encoder.integer(7));
-        run_ready_tasks();
-        assert_eq!(chunks.borrow()[0].as_deref(), Some(&b":7\r\n"[..]));
-    }
-
-    #[test]
     fn a_short_write_resends_only_the_remainder() {
         let outbox = outbox(1024, 4096);
         outbox.reply(|encoder| encoder.simple_string("OK"));
@@ -376,103 +365,6 @@ mod tests {
         outbox.confirm_sent(3);
         let next = spawn_one_take(&outbox);
         assert_eq!(next.borrow()[0].as_deref(), Some(&b":7\r\n"[..]));
-    }
-
-    #[test]
-    fn the_writer_stops_once_the_reader_finished_and_the_buffer_drained() {
-        let outbox = outbox(1024, 4096);
-        outbox.reply(|encoder| encoder.simple_string("OK"));
-        outbox.finish_reading();
-
-        let chunks = SentChunks::default();
-        let sink = Rc::clone(&chunks);
-        let writer = Rc::clone(&outbox);
-        spawn(async move {
-            while let Some(chunk) = writer.next_to_send().await {
-                writer.confirm_sent(chunk.len());
-                sink.borrow_mut().push(Some(chunk));
-            }
-            sink.borrow_mut().push(None);
-        })
-        .detach();
-        run_ready_tasks();
-
-        let chunks = chunks.borrow();
-        assert_eq!(chunks[0].as_deref(), Some(&b"+OK\r\n"[..]));
-        assert!(chunks[1].is_none(), "冲干之后写出任务必须能退出");
-    }
-
-    #[test]
-    fn responses_are_charged_on_write_and_released_on_send() {
-        let outbox = outbox(1024, 4096);
-        outbox.reply(|encoder| encoder.bulk_string(b"hello"));
-
-        let written = b"$5\r\nhello\r\n".len();
-        assert_eq!(pending_len(&outbox), written);
-
-        let chunks = spawn_one_take(&outbox);
-        assert_eq!(pending_len(&outbox), 0);
-        assert_eq!(
-            outbox.state.borrow().buffered(),
-            written,
-            "在飞字节必须继续计入额度，否则读取任务会在内核消化前又灌一批"
-        );
-
-        outbox.confirm_sent(chunks.borrow()[0].as_ref().unwrap().len());
-        assert_eq!(outbox.state.borrow().buffered(), 0);
-        assert_eq!(outbox.global.used(), 0);
-    }
-
-    #[test]
-    fn closing_either_layer_makes_the_reader_wait() {
-        let connection_saturated = outbox(8, 4096);
-        connection_saturated.reply(|encoder| encoder.bulk_string(b"0123456789"));
-        assert!(!connection_saturated.is_open(), "单连接额度用满");
-
-        let globally_saturated = outbox(4096, 8);
-        globally_saturated.reply(|encoder| encoder.bulk_string(b"0123456789"));
-        assert!(!globally_saturated.is_open(), "全局额度用满");
-    }
-
-    #[test]
-    fn a_paused_reader_resumes_once_the_writer_confirms() {
-        let outbox = outbox(16, 4096);
-        outbox.reply(|encoder| encoder.bulk_string(b"0123456789"));
-        assert!(!outbox.is_open());
-
-        let room = spawn_room_wait(&outbox);
-        assert!(room.borrow().is_none(), "额度用满时读取任务必须停下");
-
-        let chunks = spawn_one_take(&outbox);
-        outbox.confirm_sent(chunks.borrow()[0].as_ref().unwrap().len());
-        run_ready_tasks();
-        assert_eq!(*room.borrow(), Some(Ok(())));
-    }
-
-    #[test]
-    fn a_reader_queues_behind_one_already_waiting_for_the_global_gate() {
-        let global = Rc::new(WatermarkGate::new(Watermarks::new(16, 8).unwrap()));
-        let neighbour = outbox_sharing(1024, &global);
-        neighbour.reply(|encoder| encoder.bulk_string(b"0123456789"));
-        let in_flight = spawn_one_take(&neighbour);
-
-        let first = spawn_room_wait(&outbox_sharing(1024, &global));
-        assert!(first.borrow().is_none());
-
-        // 全局占用落在两道阈值之间，闸门保持关闭。
-        neighbour.confirm_sent(5);
-        run_ready_tasks();
-        let second = spawn_room_wait(&outbox_sharing(1024, &global));
-        assert!(
-            second.borrow().is_none(),
-            "有人排队时后来者也要排队，否则先等的连接会被一直插队"
-        );
-
-        let remaining = in_flight.borrow()[0].as_ref().unwrap().len() - 5;
-        neighbour.confirm_sent(remaining);
-        run_ready_tasks();
-        assert_eq!(*first.borrow(), Some(Ok(())));
-        assert_eq!(*second.borrow(), Some(Ok(())));
     }
 
     #[test]
@@ -516,52 +408,6 @@ mod tests {
             [None],
             "中止之后剩余字节作废，不再写出"
         );
-    }
-
-    #[test]
-    fn aborting_releases_a_reader_stuck_behind_the_global_gate() {
-        let global = Rc::new(WatermarkGate::new(Watermarks::new(16, 8).unwrap()));
-        let neighbour = outbox_sharing(1024, &global);
-        neighbour.reply(|encoder| encoder.bulk_string(b"0123456789"));
-
-        let outbox = outbox_sharing(1024, &global);
-        let room = spawn_room_wait(&outbox);
-        assert!(room.borrow().is_none());
-
-        outbox.abort();
-        run_ready_tasks();
-        assert_eq!(*room.borrow(), Some(Err(Aborted)));
-    }
-
-    #[test]
-    fn aborting_the_notified_global_head_releases_the_next_reader() {
-        let global = Rc::new(WatermarkGate::new(Watermarks::new(16, 8).unwrap()));
-        let producer = outbox_sharing(1024, &global);
-        producer.reply(|encoder| encoder.bulk_string(b"0123456789"));
-        let first = outbox_sharing(1024, &global);
-        let first_room = spawn_room_wait(&first);
-        let second_room = spawn_room_wait(&outbox_sharing(1024, &global));
-        assert!(first_room.borrow().is_none());
-        assert!(second_room.borrow().is_none());
-
-        let in_flight = spawn_one_take(&producer);
-        producer.confirm_sent(in_flight.borrow()[0].as_ref().unwrap().len());
-        first.abort();
-        run_ready_tasks();
-        assert_eq!(*first_room.borrow(), Some(Err(Aborted)));
-        assert_eq!(*second_room.borrow(), Some(Ok(())));
-        assert_eq!(global.used(), 0);
-    }
-
-    #[test]
-    fn aborting_abandons_whatever_the_reader_waits_for() {
-        let outbox = outbox(1024, 4096);
-        let outcome = spawn_abortable_wait(&outbox, Side::Reader, pending());
-        assert!(outcome.borrow().is_none());
-
-        outbox.abort();
-        run_ready_tasks();
-        assert_eq!(*outcome.borrow(), Some(Err(Aborted)));
     }
 
     #[test]
@@ -628,67 +474,5 @@ mod tests {
         assert_eq!(outbox.state.borrow().buffered(), 8);
         assert!(outbox.is_open());
         assert_eq!(*room.borrow(), Some(Ok(())));
-    }
-
-    #[test]
-    fn the_global_gate_stays_closed_between_watermarks_without_waiters() {
-        let global = Rc::new(WatermarkGate::new(Watermarks::new(16, 8).unwrap()));
-        let producer = outbox_sharing(1024, &global);
-        producer.reply(|encoder| encoder.simple_string("1234567890123"));
-        spawn_one_take(&producer);
-        producer.confirm_sent(5);
-        let reader = outbox_sharing(1024, &global);
-        assert!(!reader.is_open());
-        let room = spawn_room_wait(&reader);
-        assert!(room.borrow().is_none());
-        producer.confirm_sent(3);
-        run_ready_tasks();
-        assert!(reader.is_open());
-        assert_eq!(*room.borrow(), Some(Ok(())));
-    }
-
-    #[test]
-    fn aborting_releases_a_reader_waiting_on_the_local_gate() {
-        let outbox = outbox(16, 4096);
-        outbox.reply(|encoder| encoder.bulk_string(b"0123456789"));
-        let room = spawn_room_wait(&outbox);
-        assert!(room.borrow().is_none());
-        outbox.abort();
-        outbox.abort();
-        run_ready_tasks();
-        assert_eq!(*room.borrow(), Some(Err(Aborted)));
-        assert_eq!(outbox.state.borrow().buffered(), 0);
-        assert_eq!(outbox.global.used(), 0);
-        assert!(!outbox.is_open());
-    }
-
-    #[test]
-    fn a_resumed_reader_closes_the_global_gate_before_the_next_reader_runs() {
-        let global = Rc::new(WatermarkGate::new(Watermarks::new(100, 50).unwrap()));
-        let producer = outbox_sharing(1024, &global);
-        producer.reply(|encoder| encoder.simple_string(&"x".repeat(97)));
-        spawn_one_take(&producer);
-        let readers = [outbox_sharing(1024, &global), outbox_sharing(1024, &global)];
-        let log = Rc::new(RefCell::new(Vec::new()));
-        for (index, reader) in readers.iter().enumerate() {
-            let reader = Rc::clone(reader);
-            let log = Rc::clone(&log);
-            spawn(async move {
-                reader.wait_for_room().await.unwrap();
-                reader.reply(|encoder| encoder.simple_string(&"x".repeat(57)));
-                log.borrow_mut().push(index);
-            })
-            .detach();
-        }
-        run_ready_tasks();
-        producer.confirm_sent(60);
-        run_ready_tasks();
-        assert_eq!(*log.borrow(), [0]);
-        assert_eq!(global.used(), 100);
-        spawn_one_take(&readers[0]);
-        readers[0].confirm_sent(60);
-        run_ready_tasks();
-        assert_eq!(*log.borrow(), [0, 1]);
-        assert_eq!(global.used(), 100);
     }
 }

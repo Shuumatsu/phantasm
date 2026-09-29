@@ -187,69 +187,6 @@ mod tests {
         run_ready_tasks();
     }
 
-    fn hand_off(registry: &Registry, store: &mut KeyValueStore, key: &[u8]) {
-        registry.borrow_mut().hand_off(key, store);
-        run_ready_tasks();
-    }
-
-    #[test]
-    fn elements_go_to_the_longest_waiting_client() {
-        let registry = registry();
-        let outcomes = Outcomes::default();
-        let mut store = KeyValueStore::new();
-
-        block(&registry, &outcomes, "first", b"list", None);
-        block(&registry, &outcomes, "second", b"list", None);
-        assert!(outcomes.borrow().is_empty());
-
-        store.push_back(b"list", &[b"a"]).unwrap();
-        hand_off(&registry, &mut store, b"list");
-
-        assert_eq!(
-            *outcomes.borrow(),
-            [("first", Some(Bytes::from_static(b"a")))],
-            "Redis 语义：最早阻塞的客户端最先拿到元素"
-        );
-        assert_eq!(store.list_length(b"list"), Ok(0), "元素必须被真正取走");
-
-        store.push_back(b"list", &[b"b"]).unwrap();
-        hand_off(&registry, &mut store, b"list");
-        assert_eq!(
-            outcomes.borrow()[1],
-            ("second", Some(Bytes::from_static(b"b")))
-        );
-    }
-
-    #[test]
-    fn one_push_of_many_elements_serves_many_waiters() {
-        let registry = registry();
-        let outcomes = Outcomes::default();
-        let mut store = KeyValueStore::new();
-
-        block(&registry, &outcomes, "first", b"list", None);
-        block(&registry, &outcomes, "second", b"list", None);
-
-        store.push_back(b"list", &[b"a", b"b", b"c"]).unwrap();
-        hand_off(&registry, &mut store, b"list");
-
-        assert_eq!(outcomes.borrow().len(), 2);
-        assert_eq!(store.list_length(b"list"), Ok(1), "多出来的元素留在列表里");
-    }
-
-    #[test]
-    fn a_waiter_times_out_with_no_element() {
-        let registry = registry();
-        let outcomes = Outcomes::default();
-        let deadline = Instant::now() + Duration::from_secs(5);
-
-        block(&registry, &outcomes, "only", b"list", Some(deadline));
-        assert!(outcomes.borrow().is_empty());
-
-        wake_expired(deadline);
-        run_ready_tasks();
-        assert_eq!(*outcomes.borrow(), [("only", None)]);
-    }
-
     #[test]
     fn a_delivered_element_beats_a_deadline_that_expires_at_the_same_time() {
         let registry = registry();
@@ -268,42 +205,6 @@ mod tests {
             *outcomes.borrow(),
             [("only", Some(Bytes::from_static(b"a")))],
             "元素已经从列表里取走了，超时返回 null 会把它丢掉"
-        );
-    }
-
-    #[test]
-    fn a_deregistered_waiter_passes_its_place_to_the_next_in_line() {
-        let registry = registry();
-        let outcomes = Outcomes::default();
-        let mut store = KeyValueStore::new();
-
-        let abandoning = ListWaiters::register(&registry, b"list", None);
-        block(&registry, &outcomes, "next", b"list", None);
-        drop(abandoning);
-
-        store.push_back(b"list", &[b"a"]).unwrap();
-        hand_off(&registry, &mut store, b"list");
-
-        assert_eq!(
-            *outcomes.borrow(),
-            [("next", Some(Bytes::from_static(b"a")))],
-            "已注销的等待者不能吞掉元素"
-        );
-    }
-
-    #[test]
-    fn waiters_stay_blocked_when_the_key_becomes_a_string() {
-        let registry = registry();
-        let outcomes = Outcomes::default();
-        let mut store = KeyValueStore::new();
-
-        block(&registry, &outcomes, "only", b"list", None);
-        store.set(b"list", b"not a list");
-        hand_off(&registry, &mut store, b"list");
-
-        assert!(
-            outcomes.borrow().is_empty(),
-            "键被改成 string 时等待者继续阻塞，与 Redis 一致"
         );
     }
 

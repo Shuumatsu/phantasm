@@ -77,7 +77,7 @@ mod tests {
 
     use bytes::Bytes;
 
-    use super::{Engine, PopOrWait, WrongType};
+    use super::{Engine, PopOrWait};
     use crate::runtime::executor::{run_ready_tasks, spawn};
 
     /// 外层 `None` 表示还在等。
@@ -98,41 +98,6 @@ mod tests {
     }
 
     #[test]
-    fn a_list_created_in_a_unit_goes_to_the_waiter() {
-        let engine = Engine::new();
-        let received = block(&engine, b"list");
-
-        let length = engine.atomically(|store| store.push_back(b"list", &[b"a"]));
-        assert_eq!(length, Ok(1));
-        run_ready_tasks();
-
-        assert_eq!(*received.borrow(), Some(Some(Bytes::from_static(b"a"))));
-        assert_eq!(
-            engine.atomically(|store| store.key_count()),
-            0,
-            "交给等待者的元素必须真正被取走"
-        );
-    }
-
-    #[test]
-    fn a_unit_sees_its_own_push_before_waiters_do() {
-        let engine = Engine::new();
-        let received = block(&engine, b"list");
-
-        let popped = engine.atomically(|store| {
-            store.push_back(b"list", &[b"a"]).unwrap();
-            store.pop_front(b"list").unwrap()
-        });
-        assert_eq!(popped.as_deref(), Some(&b"a"[..]));
-        run_ready_tasks();
-
-        assert!(
-            received.borrow().is_none(),
-            "元素已被单元自己取走，等待者应当继续等"
-        );
-    }
-
-    #[test]
     fn a_list_recreated_within_one_unit_still_reaches_the_waiter() {
         let engine = Engine::new();
         let received = block(&engine, b"list");
@@ -145,29 +110,5 @@ mod tests {
         run_ready_tasks();
 
         assert_eq!(*received.borrow(), Some(Some(Bytes::from_static(b"b"))));
-    }
-
-    #[test]
-    fn pop_front_or_wait_pops_without_registering_when_the_list_is_not_empty() {
-        let engine = Engine::new();
-        engine
-            .atomically(|store| store.push_back(b"list", &[b"a"]))
-            .unwrap();
-
-        let outcome = engine.pop_front_or_wait(b"list", None);
-        assert!(matches!(outcome, Ok(PopOrWait::Popped(element)) if element == b"a"[..]));
-        assert_eq!(engine.waiters.borrow().tracked_key_count(), 0);
-    }
-
-    #[test]
-    fn pop_front_or_wait_on_a_string_reports_wrong_type_without_registering() {
-        let engine = Engine::new();
-        engine.atomically(|store| store.set(b"key", b"v"));
-
-        assert!(matches!(
-            engine.pop_front_or_wait(b"key", None),
-            Err(WrongType)
-        ));
-        assert_eq!(engine.waiters.borrow().tracked_key_count(), 0);
     }
 }

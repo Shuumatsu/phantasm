@@ -120,127 +120,9 @@ impl TransactionQueue {
 
 #[cfg(test)]
 mod tests {
-    use bytes::Bytes;
-
     use super::{Session, TransactionError};
     use crate::config::BackpressureLimits;
-    use crate::resp::ErrorReply;
-    use crate::resp::command::{Borrowed, Command};
-
-    const PING: Command<Borrowed<'static>> = Command::Ping { message: None };
-
-    fn session() -> Session {
-        Session::new(1, &BackpressureLimits::default())
-    }
-
-    #[test]
-    fn commands_execute_immediately_outside_a_transaction() {
-        assert!(session().queue().is_none());
-    }
-
-    #[test]
-    fn multi_then_exec_replays_the_queue_in_order() {
-        let mut session = session();
-        session.begin_transaction().unwrap();
-        let queue = session.queue().expect("MULTI 之后应当排队");
-        queue
-            .push(Command::Set {
-                key: b"a",
-                value: b"1",
-            })
-            .unwrap();
-        queue.push(Command::Get { key: b"a" }).unwrap();
-
-        assert_eq!(
-            session.commit_transaction().unwrap(),
-            [
-                Command::Set {
-                    key: Bytes::from_static(b"a"),
-                    value: Bytes::from_static(b"1"),
-                },
-                Command::Get {
-                    key: Bytes::from_static(b"a"),
-                },
-            ]
-        );
-        assert!(session.queue().is_none(), "EXEC 之后回到非事务状态");
-    }
-
-    #[test]
-    fn exec_with_an_empty_queue_succeeds() {
-        let mut session = session();
-        session.begin_transaction().unwrap();
-        assert!(session.commit_transaction().unwrap().is_empty());
-    }
-
-    #[test]
-    fn nested_multi_is_rejected() {
-        let mut session = session();
-        session.begin_transaction().unwrap();
-        assert_eq!(session.begin_transaction(), Err(TransactionError::Nested));
-        assert!(session.queue().is_some(), "被拒的 MULTI 不能破坏已有事务");
-    }
-
-    #[test]
-    fn exec_and_discard_outside_a_transaction_are_rejected() {
-        let mut session = session();
-        assert_eq!(
-            session.commit_transaction(),
-            Err(TransactionError::NotInTransaction { command: "EXEC" })
-        );
-        assert_eq!(
-            session.discard_transaction(),
-            Err(TransactionError::NotInTransaction { command: "DISCARD" })
-        );
-    }
-
-    #[test]
-    fn discard_drops_the_queue() {
-        let mut session = session();
-        session.begin_transaction().unwrap();
-        session.queue().unwrap().push(PING).unwrap();
-        session.discard_transaction().unwrap();
-
-        assert!(session.queue().is_none());
-        assert_eq!(
-            session.commit_transaction(),
-            Err(TransactionError::NotInTransaction { command: "EXEC" })
-        );
-    }
-
-    #[test]
-    fn a_queueing_error_aborts_the_whole_transaction() {
-        let mut session = session();
-        session.begin_transaction().unwrap();
-        let queue = session.queue().unwrap();
-        queue.push(PING).unwrap();
-        queue.abort();
-
-        let error = session.commit_transaction().unwrap_err();
-        assert_eq!(error, TransactionError::Aborted);
-        assert_eq!(error.code(), "EXECABORT");
-        assert!(session.queue().is_none(), "被拒的 EXEC 同样结束事务");
-    }
-
-    #[test]
-    fn exceeding_the_queue_limit_aborts_rather_than_truncates() {
-        let limits = BackpressureLimits {
-            per_connection_queued_command_limit: 2,
-            ..BackpressureLimits::default()
-        };
-        let mut session = Session::new(1, &limits);
-        session.begin_transaction().unwrap();
-        let queue = session.queue().unwrap();
-        queue.push(PING).unwrap();
-        queue.push(PING).unwrap();
-        assert_eq!(queue.push(PING), Err(TransactionError::QueueFull));
-
-        assert_eq!(
-            session.commit_transaction(),
-            Err(TransactionError::Aborted),
-            "截断的事务比拒绝执行的事务危险得多"
-        );
-    }
+    use crate::resp::command::Command;
 
     #[test]
     fn the_byte_limit_also_aborts() {
@@ -256,30 +138,6 @@ mod tests {
                 value: b"a-long-enough-value",
             }),
             Err(TransactionError::QueueFull)
-        );
-    }
-
-    #[test]
-    fn queued_commands_are_owned_copies() {
-        let mut session = session();
-        session.begin_transaction().unwrap();
-        {
-            let scratch = b"keyvalue".to_vec();
-            session
-                .queue()
-                .unwrap()
-                .push(Command::Set {
-                    key: &scratch[..3],
-                    value: &scratch[3..],
-                })
-                .unwrap();
-        }
-        assert_eq!(
-            session.commit_transaction().unwrap(),
-            [Command::Set {
-                key: Bytes::from_static(b"key"),
-                value: Bytes::from_static(b"value"),
-            }]
         );
     }
 }

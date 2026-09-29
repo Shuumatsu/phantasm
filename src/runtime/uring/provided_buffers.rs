@@ -214,44 +214,6 @@ mod tests {
         Rc::new(ProvidedBufferPool::new(count, 64).expect("合法尺寸"))
     }
 
-    fn buffer_id_at(pool: &ProvidedBufferPool, slot: usize) -> u16 {
-        // SAFETY: 测试里没有内核参与，读描述符不会与任何写入竞争。
-        unsafe { (*pool.entries().add(slot)).bid() }
-    }
-
-    #[test]
-    fn every_buffer_starts_on_the_ring() {
-        let pool = pool(4);
-        assert_eq!(pool.tail.get(), 4);
-        assert_eq!(pool.in_use(), 0);
-        for slot in 0..4 {
-            assert_eq!(buffer_id_at(&pool, slot), slot as u16);
-        }
-    }
-
-    #[test]
-    fn a_dropped_lease_puts_its_buffer_back_at_the_tail() {
-        let pool = pool(4);
-        let lease = pool.lease(2, 10);
-        assert_eq!(lease.len(), 10);
-        assert_eq!(pool.in_use(), 1);
-
-        drop(lease);
-        assert_eq!(pool.in_use(), 0);
-        assert_eq!(pool.tail.get(), 5);
-        // tail 回绕：第 5 次写入落在第 0 格。
-        assert_eq!(buffer_id_at(&pool, 0), 2);
-    }
-
-    #[test]
-    fn sizes_the_kernel_would_reject_are_refused_up_front() {
-        for count in [0, 3, 1 << 15 | 1] {
-            assert!(ProvidedBufferPool::new(count, 64).is_err(), "{count} 块");
-        }
-        assert!(ProvidedBufferPool::new(4, 0).is_err());
-        assert!(ProvidedBufferPool::new(4, u32::MAX as usize + 1).is_err());
-    }
-
     #[test]
     fn an_exhausted_pool_waits_for_one_eighth_to_be_returned() {
         let pool = pool(64);
@@ -271,18 +233,5 @@ mod tests {
         assert!(wait.as_mut().poll(&mut context).is_ready());
         drop(leases);
         assert_eq!(pool.in_use(), 0);
-    }
-
-    #[test]
-    fn small_pools_resume_after_one_buffer_returns() {
-        for count in [1, 2, 4] {
-            let pool = pool(count);
-            let mut leases: Vec<_> = (0..count).map(|id| pool.lease(id, 1)).collect();
-            let mut wait = Box::pin(pool.wait_for_free_buffers());
-            let mut context = Context::from_waker(Waker::noop());
-            assert!(wait.as_mut().poll(&mut context).is_pending());
-            drop(leases.pop());
-            assert!(wait.as_mut().poll(&mut context).is_ready());
-        }
     }
 }

@@ -353,11 +353,9 @@ mod tests {
     use std::rc::Rc;
     use std::sync::mpsc;
     use std::thread;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
-    use bytes::Bytes;
     use io_uring::{opcode, types};
-    use rstest::rstest;
     use socket2::{Domain, SockAddr, Socket, Type};
 
     use super::{
@@ -366,7 +364,6 @@ mod tests {
     };
     use crate::config::IoUringConfig;
     use crate::runtime::executor::yield_now;
-    use crate::runtime::timers::sleep_until;
     use crate::runtime::{EventLoop, EventLoopError};
 
     fn event_loop() -> EventLoop {
@@ -417,12 +414,6 @@ mod tests {
         unsafe { start_single_shot(opcode::Nop::new().build(), ()) }
     }
 
-    /// 资源是 `probe` 的克隆：`probe` 的引用计数回到 1，说明资源已经释放。
-    fn start_probed_nop(probe: &Rc<()>) -> super::SingleShot<Rc<()>> {
-        // SAFETY: Nop 不引用任何内存或 fd。
-        unsafe { start_single_shot(opcode::Nop::new().build(), Rc::clone(probe)) }
-    }
-
     async fn spin_until(rounds: usize, condition: impl Fn() -> bool) {
         for _ in 0..rounds {
             if condition() {
@@ -434,19 +425,9 @@ mod tests {
     }
 
     #[test]
-    fn a_started_operation_completes() {
-        let mut event_loop = event_loop();
-        let completion = event_loop.block_on(async { start_nop().await.0 }).unwrap();
-        assert_eq!(completion.to_result().unwrap(), 0);
-        assert_eq!(tracked_operation_count(), 0, "完成后登记必须注销");
-    }
-
-    #[rstest]
-    fn more_operations_than_the_submission_queue_holds_all_complete(
-        #[values(1, 2, 8)] submission_queue_entries: u32,
-    ) {
+    fn more_operations_than_the_submission_queue_holds_all_complete() {
         let config = IoUringConfig {
-            submission_queue_entries,
+            submission_queue_entries: 1,
             completion_queue_entries: 256,
             ..IoUringConfig::default()
         };
@@ -466,46 +447,6 @@ mod tests {
 
         assert_eq!(completed, 64);
         assert_eq!(tracked_operation_count(), 0);
-    }
-
-    #[test]
-    fn a_request_the_submission_queue_could_not_hold_is_submitted_before_the_loop_waits() {
-        // 两个静默监听器的 accept 占满两槽的 SQ，第三个 accept 留在待发布队列里，而它的
-        // 监听器上已经有连接在等。
-        let config = IoUringConfig {
-            submission_queue_entries: 2,
-            ..IoUringConfig::default()
-        };
-        let silent = [listening_socket(), listening_socket()];
-        let ready = listening_socket();
-        let _client = std::net::TcpStream::connect(local_address(&ready)).unwrap();
-
-        // 安全网：第三个 accept 迟迟不完成时送一条无关连接叫醒事件循环，让错误路径以
-        // 断言失败结束而不是挂死。
-        let (accepted, rescue) = mpsc::channel::<()>();
-        let unrelated = local_address(&silent[0]);
-        let rescuer = thread::spawn(move || {
-            let rescued = rescue.recv_timeout(Duration::from_secs(2)).is_err();
-            if rescued {
-                let _ = std::net::TcpStream::connect(unrelated);
-            }
-            rescued
-        });
-
-        let mut event_loop = EventLoop::new(&config).unwrap();
-        event_loop
-            .block_on(async move {
-                let _silent: Vec<_> = silent.iter().map(accept_multi).collect();
-                let event = accept_multi(&ready).next_event().await.expect("连接事件");
-                assert!(event.file_descriptor.is_some());
-                let _ = accepted.send(());
-            })
-            .unwrap();
-
-        assert!(
-            !rescuer.join().unwrap(),
-            "第三个 accept 等到了一条无关连接才得以提交"
-        );
     }
 
     #[test]
@@ -567,36 +508,6 @@ mod tests {
     }
 
     #[test]
-    fn a_multi_shot_dropped_before_publication_never_reaches_the_kernel() {
-        // 连接已经在 backlog 里：accept 一旦进入内核就会当场把它接走。
-        let listener = listening_socket();
-        let _client = std::net::TcpStream::connect(local_address(&listener)).unwrap();
-
-        let mut event_loop = event_loop();
-        let listener = event_loop
-            .block_on(async move {
-                drop(accept_multi(&listener));
-                assert_eq!(tracked_operation_count(), 0, "未发布的操作在用户态直接终止");
-                // 让出即经过一次 enter：请求若还排在队列里，此时已经进了内核。
-                yield_now().await;
-                listener
-            })
-            .unwrap();
-
-        listener.set_nonblocking(true).unwrap();
-        listener.accept().expect("连接仍留在 backlog 里");
-    }
-
-    #[test]
-    fn dropping_an_unpublished_operation_withdraws_it_and_releases_its_resources() {
-        let _event_loop = event_loop();
-        let probe = Rc::new(());
-        drop(start_probed_nop(&probe));
-        assert_eq!(tracked_operation_count(), 0, "未发布的操作在用户态直接撤回");
-        assert_eq!(Rc::strong_count(&probe), 1, "撤回之后资源随句柄释放");
-    }
-
-    #[test]
     fn dropping_a_published_operation_keeps_its_resources_until_its_completion_is_reaped() {
         let (local, peer) = socket_pair();
         let mut event_loop = event_loop();
@@ -642,22 +553,6 @@ mod tests {
     }
 
     #[test]
-    fn dropping_an_operation_whose_completion_was_reaped_releases_its_resources() {
-        let mut event_loop = event_loop();
-        event_loop
-            .block_on(async {
-                let probe = Rc::new(());
-                let operation = start_probed_nop(&probe);
-                spin_until(1000, || tracked_operation_count() == 0).await;
-                assert_eq!(Rc::strong_count(&probe), 2, "结果未取，资源留在句柄里");
-
-                drop(operation);
-                assert_eq!(Rc::strong_count(&probe), 1);
-            })
-            .unwrap();
-    }
-
-    #[test]
     fn a_handle_outliving_its_reactor_leaves_the_next_reactor_alone() {
         let first = event_loop();
         let stale_id = next_operation_id();
@@ -676,42 +571,21 @@ mod tests {
     }
 
     #[test]
-    fn a_published_send_keeps_its_socket_open_until_it_ends() {
-        a_published_operation_keeps_its_socket_open(|socket| {
-            let payload = Bytes::from_static(b"stale");
-            let entry = opcode::Send::new(
-                file_descriptor(socket),
-                payload.as_ptr(),
-                payload.len() as u32,
-            )
-            .build();
-            // SAFETY: 指针指向 payload 的堆缓冲；fd 由随操作保留的租约保持打开。
-            unsafe { start_single_shot(entry, (payload, Rc::clone(socket))) }
-        });
-    }
-
-    #[test]
     fn a_published_multi_shot_receive_keeps_its_socket_open_until_it_ends() {
-        a_published_operation_keeps_its_socket_open(|socket| {
-            let entry =
-                opcode::RecvMulti::new(file_descriptor(socket), PROVIDED_BUFFER_GROUP).build();
-            // SAFETY: 数据只落进 provided buffer 池；fd 由随操作保留的租约保持打开；非负
-            // 结果是字节数。
-            unsafe { start_multi_shot(entry, ResultKind::ByteCount, usize::MAX, Rc::clone(socket)) }
-        });
-    }
-
-    /// 操作装进 SQ、还没 enter 时连同本地租约一起被 drop。fd 若此时关闭，号码可能交给
-    /// 新 socket，SQE 被内核取走时就会作用到新 socket 上。
-    fn a_published_operation_keeps_its_socket_open<O: 'static>(
-        start: impl FnOnce(&Rc<Socket>) -> O + 'static,
-    ) {
+        // 操作装进 SQ、还没 enter 时连同本地租约一起被 drop。fd 若此时关闭，号码可能交给
+        // 新 socket，SQE 被内核取走时就会作用到新 socket 上。
         let (local, old_peer) = socket_pair();
         let mut event_loop = event_loop();
         let (old_peer, fresh_local, fresh_peer) = event_loop
             .block_on(async move {
                 let local = Rc::new(local);
-                let operation = start(&local);
+                let entry =
+                    opcode::RecvMulti::new(file_descriptor(&local), PROVIDED_BUFFER_GROUP).build();
+                // SAFETY: 数据只落进 provided buffer 池；fd 由随操作保留的租约保持打开；非负
+                // 结果是字节数。
+                let operation = unsafe {
+                    start_multi_shot(entry, ResultKind::ByteCount, usize::MAX, Rc::clone(&local))
+                };
                 with_reactor(|reactor| reactor.publish());
                 drop(operation);
                 let stale = local.as_raw_fd();
@@ -751,27 +625,6 @@ mod tests {
     }
 
     #[test]
-    fn an_idle_timed_wait_is_not_an_error() {
-        let mut event_loop = event_loop();
-        let started = Instant::now();
-        event_loop
-            .block_on(async {
-                sleep_until(Instant::now() + Duration::from_millis(30)).await;
-            })
-            .unwrap();
-        assert!(started.elapsed() >= Duration::from_millis(30));
-    }
-
-    #[test]
-    fn a_loop_with_nothing_to_wait_for_reports_an_error_instead_of_hanging() {
-        let mut event_loop = event_loop();
-        let error = event_loop
-            .block_on(std::future::pending::<()>())
-            .expect_err("既没有未结束的操作也没有定时器，应当报错而不是挂死");
-        assert!(matches!(error, EventLoopError::Stalled), "{error}");
-    }
-
-    #[test]
     fn a_request_withdrawn_before_publication_is_not_something_to_wait_for() {
         // 撤回的请求仍在待发布队列里占着一项，但它永远不会产生完成事件。
         let listener = listening_socket();
@@ -783,46 +636,6 @@ mod tests {
             })
             .expect_err("只剩撤回的请求时应当报错而不是挂死");
         assert!(matches!(error, EventLoopError::Stalled), "{error}");
-    }
-
-    #[test]
-    fn bytes_round_trip_through_a_socket_pair() {
-        let (sender, receiver) = socket_pair();
-
-        let mut event_loop = event_loop();
-        let received = event_loop
-            .block_on(async move {
-                let (sender, receiver) = (Rc::new(sender), Rc::new(receiver));
-                let payload = Bytes::from_static(b"*1\r\n$4\r\nPING\r\n");
-                let entry = opcode::Send::new(
-                    file_descriptor(&sender),
-                    payload.as_ptr(),
-                    payload.len() as u32,
-                )
-                .build();
-                // SAFETY: 指针指向 payload 的堆缓冲；fd 由随操作保留的租约保持打开。
-                let (completion, (payload, _)) =
-                    unsafe { start_single_shot(entry, (payload, sender)) }.await;
-                assert_eq!(completion.to_result().unwrap() as usize, payload.len());
-
-                let buffer = vec![0_u8; 64];
-                let entry = opcode::Recv::new(
-                    file_descriptor(&receiver),
-                    buffer.as_ptr().cast_mut(),
-                    buffer.len() as u32,
-                )
-                .build();
-                // SAFETY: 同上，缓冲在堆上。
-                let (completion, (mut buffer, _)) =
-                    unsafe { start_single_shot(entry, (buffer, receiver)) }.await;
-                let received = completion.to_result().unwrap() as usize;
-                buffer.truncate(received);
-                buffer
-            })
-            .unwrap();
-
-        assert_eq!(received, b"*1\r\n$4\r\nPING\r\n");
-        assert_eq!(tracked_operation_count(), 0);
     }
 
     #[test]

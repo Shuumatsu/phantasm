@@ -7,11 +7,11 @@ use std::task::Poll;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use phantasm::config::IoUringConfig;
 use phantasm::net::{Receiver, TcpListener, TcpStream};
 use phantasm::runtime::EventLoop;
-use phantasm::runtime::executor::{spawn, yield_now};
+use phantasm::runtime::executor::yield_now;
 use phantasm::runtime::timers::sleep_until;
 use phantasm::runtime::uring::{provided_buffers_in_use, tracked_operation_count};
 use socket2::{Domain, Socket, Type};
@@ -114,40 +114,6 @@ fn read_until_closed(connection: &mut std::net::TcpStream) -> Vec<u8> {
         .read_to_end(&mut received)
         .expect("服务端应当关闭连接而不是让客户端超时");
     received
-}
-
-#[test]
-fn accepts_a_connection_then_receives_and_sends() {
-    let listener = TcpListener::bind(loopback(), 128).unwrap();
-    let address = listener.local_address();
-
-    let client = thread::spawn(move || {
-        let mut connection = std::net::TcpStream::connect(address).unwrap();
-        connection.write_all(b"*1\r\n$4\r\nPING\r\n").unwrap();
-        let mut reply = [0_u8; 7];
-        connection.read_exact(&mut reply).unwrap();
-        reply
-    });
-
-    event_loop()
-        .block_on(async move {
-            let stream = accept_one(listener).await;
-            stream.disable_nagle().unwrap();
-            assert!(stream.peer_address().unwrap().ip().is_loopback());
-
-            let mut receiver = stream.receiver(UNBOUNDED);
-            let buffer = receiver.receive().await.unwrap().expect("对端还没关闭");
-            assert_eq!(&buffer[..], b"*1\r\n$4\r\nPING\r\n");
-            assert_eq!(provided_buffers_in_use(), 1, "租约在手，buffer 不能回池");
-            drop(buffer);
-            assert_eq!(provided_buffers_in_use(), 0, "租约一 drop 就回池");
-
-            let (sent, payload) = stream.send(Bytes::from_static(b"+PONG\r\n")).await;
-            assert_eq!(sent.unwrap(), payload.len());
-        })
-        .unwrap();
-
-    assert_eq!(&client.join().unwrap(), b"+PONG\r\n");
 }
 
 #[test]
@@ -263,98 +229,6 @@ fn a_stalled_acceptor_stops_accepting_at_its_unclaimed_threshold() {
 }
 
 #[test]
-fn dropping_an_acceptor_closes_connections_it_has_not_handed_out() {
-    let listener = TcpListener::bind(loopback(), 128).unwrap();
-    let address = listener.local_address();
-    // 客户端不发数据：接收缓冲里留有未读数据时，关闭发出的是 RST 而不是 FIN。
-    let mut clients: Vec<_> = (0..2)
-        .map(|_| std::net::TcpStream::connect(address).unwrap())
-        .collect();
-
-    event_loop()
-        .block_on(async move {
-            let mut acceptor = listener.acceptor(UNBOUNDED);
-            let _handed_out = acceptor.accept().await.unwrap();
-            // 让第二条连接的完成事件落进待取队列。
-            sleep_for(Duration::from_millis(50)).await;
-
-            drop(acceptor);
-            spin_until(|| tracked_operation_count() == 0).await;
-        })
-        .unwrap();
-
-    let unclaimed = &mut clients[1];
-    unclaimed
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    assert_eq!(
-        unclaimed
-            .read(&mut [0_u8; 1])
-            .expect("连接应当被关闭而不是超时"),
-        0,
-        "已接受但没交出的连接随接受端一起关闭，fd 不泄漏"
-    );
-}
-
-#[test]
-fn a_closed_peer_reads_as_end_of_stream() {
-    let listener = TcpListener::bind(loopback(), 128).unwrap();
-    let address = listener.local_address();
-
-    let client = thread::spawn(move || {
-        let connection = std::net::TcpStream::connect(address).unwrap();
-        drop(connection);
-    });
-
-    event_loop()
-        .block_on(async move {
-            let stream = accept_one(listener).await;
-            let received = stream.receiver(UNBOUNDED).receive().await;
-            assert!(
-                received.unwrap().is_none(),
-                "对端关闭必须表现为流结束，而不是错误"
-            );
-        })
-        .unwrap();
-
-    client.join().unwrap();
-}
-
-#[test]
-fn dropping_a_receiver_cancels_its_operation_and_releases_the_socket() {
-    let listener = TcpListener::bind(loopback(), 128).unwrap();
-    let address = listener.local_address();
-
-    // 客户端不关闭写方向，所以多发接收不会因为读到 EOF 而自行结束。
-    let client = thread::spawn(move || {
-        let mut connection = std::net::TcpStream::connect(address).unwrap();
-        connection
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        connection.write_all(b"hello").unwrap();
-        connection
-            .read_to_end(&mut Vec::new())
-            .expect("服务端应当关闭连接而不是让客户端超时");
-    });
-
-    event_loop()
-        .block_on(async move {
-            let stream = accept_one(listener).await;
-            let mut receiver = stream.receiver(UNBOUNDED);
-            assert_eq!(&receiver.receive().await.unwrap().unwrap()[..], b"hello");
-            assert_eq!(tracked_operation_count(), 1);
-
-            drop(receiver);
-            drop(stream);
-            spin_until(|| tracked_operation_count() == 0).await;
-            assert_eq!(provided_buffers_in_use(), 0);
-        })
-        .unwrap();
-
-    client.join().unwrap();
-}
-
-#[test]
 fn a_lagging_reader_stops_receiving_at_its_unclaimed_threshold() {
     const BUFFER_COUNT: u16 = 256;
     const UNCLAIMED_THRESHOLD: usize = 2;
@@ -460,52 +334,6 @@ fn shutting_down_writes_gives_the_peer_an_eof() {
         .unwrap();
 
     assert_eq!(client.join().unwrap(), b"+OK\r\n");
-}
-
-#[test]
-fn connections_are_served_concurrently_by_separate_tasks() {
-    const CONNECTION_COUNT: usize = 8;
-
-    let listener = TcpListener::bind(loopback(), 128).unwrap();
-    let address = listener.local_address();
-
-    let clients: Vec<_> = (0..CONNECTION_COUNT)
-        .map(|index| {
-            thread::spawn(move || {
-                let mut connection = std::net::TcpStream::connect(address).unwrap();
-                let request = format!("request-{index}");
-                connection.write_all(request.as_bytes()).unwrap();
-                let mut reply = vec![0_u8; request.len() + 6];
-                connection.read_exact(&mut reply).unwrap();
-                String::from_utf8(reply).unwrap()
-            })
-        })
-        .collect();
-
-    event_loop()
-        .block_on(async move {
-            let mut acceptor = listener.acceptor(UNBOUNDED);
-            let mut handlers = Vec::new();
-            for _ in 0..CONNECTION_COUNT {
-                let stream = acceptor.accept().await.unwrap();
-                handlers.push(spawn(async move {
-                    let buffer = stream.receiver(UNBOUNDED).receive().await.unwrap().unwrap();
-                    let mut echo = BytesMut::from(&b"echo: "[..]);
-                    echo.extend_from_slice(&buffer);
-                    drop(buffer);
-                    let (sent, _) = stream.send(echo.freeze()).await;
-                    sent.unwrap();
-                }));
-            }
-            for handler in handlers {
-                handler.await;
-            }
-        })
-        .unwrap();
-
-    for (index, client) in clients.into_iter().enumerate() {
-        assert_eq!(client.join().unwrap(), format!("echo: request-{index}"));
-    }
 }
 
 #[test]

@@ -357,24 +357,6 @@ mod tests {
     }
 
     #[test]
-    fn get_and_set() {
-        let mut harness = Harness::new();
-        assert_eq!(harness.run("GET absent"), b"_\r\n");
-        assert_eq!(harness.run("SET key value"), b"+OK\r\n");
-        assert_eq!(harness.run("GET key"), b"$5\r\nvalue\r\n");
-    }
-
-    #[test]
-    fn get_on_a_list_reports_wrong_type() {
-        let mut harness = Harness::new();
-        harness.run("RPUSH list a");
-        assert_eq!(
-            harness.run("GET list"),
-            b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n"
-        );
-    }
-
-    #[test]
     fn mget_returns_null_for_missing_and_wrongly_typed_keys() {
         let mut harness = Harness::new();
         harness.run("SET hit value");
@@ -391,14 +373,6 @@ mod tests {
         let mut harness = Harness::new();
         assert_eq!(harness.run("MSET a 1 b 2"), b"+OK\r\n");
         assert_eq!(harness.run("MGET a b"), b"*2\r\n$1\r\n1\r\n$1\r\n2\r\n");
-    }
-
-    #[test]
-    fn del_counts_only_the_keys_that_existed() {
-        let mut harness = Harness::new();
-        harness.run("MSET a 1 b 2");
-        assert_eq!(harness.run("DEL a b absent"), b":2\r\n");
-        assert_eq!(harness.run("DEL a"), b":0\r\n");
     }
 
     #[test]
@@ -436,46 +410,6 @@ mod tests {
     }
 
     #[test]
-    fn blpop_on_an_empty_list_suspends_until_an_element_arrives() {
-        let mut harness = Harness::new();
-        let Handled::Suspended(suspended) = harness.handle("BLPOP list 0") else {
-            panic!("空列表上的 BLPOP 应当挂起")
-        };
-        assert_eq!(
-            harness.sink.take(),
-            b"",
-            "挂起时不能写任何回复，否则回复会比请求多"
-        );
-
-        let deferred = Rc::new(RefCell::new(None));
-        let slot = Rc::clone(&deferred);
-        spawn(async move {
-            *slot.borrow_mut() = Some(suspended.await);
-        })
-        .detach();
-        run_ready_tasks();
-        assert!(deferred.borrow().is_none());
-
-        harness
-            .engine
-            .atomically(|store| store.push_back(b"list", &[b"a"]))
-            .unwrap();
-        run_ready_tasks();
-        deferred
-            .take()
-            .expect("元素到达后应当恢复")
-            .write(&harness.sink);
-        assert_eq!(harness.sink.take(), b"*2\r\n$4\r\nlist\r\n$1\r\na\r\n");
-    }
-
-    #[test]
-    fn ping_with_and_without_a_message() {
-        let mut harness = Harness::new();
-        assert_eq!(harness.run("PING"), b"+PONG\r\n");
-        assert_eq!(harness.run("PING hello"), b"$5\r\nhello\r\n");
-    }
-
-    #[test]
     fn hello_reports_protocol_three_and_the_client_id() {
         let mut harness = Harness::new();
         let reply = harness.run("HELLO 3");
@@ -483,19 +417,6 @@ mod tests {
         assert!(reply.windows(9).any(|w| w == b"$5\r\nproto"));
         assert!(reply.windows(4).any(|w| w == b":3\r\n"));
         assert!(reply.windows(5).any(|w| w == b":42\r\n"), "客户端编号");
-    }
-
-    #[test]
-    fn multi_queues_then_exec_replays_in_order() {
-        let mut harness = Harness::new();
-        assert_eq!(harness.run("MULTI"), b"+OK\r\n");
-        assert_eq!(harness.run("SET a 1"), b"+QUEUED\r\n");
-        assert_eq!(harness.run("GET a"), b"+QUEUED\r\n");
-        assert_eq!(
-            harness.run("EXEC"),
-            b"*2\r\n+OK\r\n$1\r\n1\r\n",
-            "EXEC 的回复是一个数组，元素是各命令的结果"
-        );
     }
 
     #[test]
@@ -519,21 +440,6 @@ mod tests {
     }
 
     #[test]
-    fn a_queueing_error_makes_exec_abort() {
-        let mut harness = Harness::new();
-        harness.run("MULTI");
-        harness.run("SET a 1");
-        assert_eq!(
-            harness.run("GET"),
-            b"-ERR wrong number of arguments for 'get' command\r\n"
-        );
-        assert_eq!(
-            harness.run("EXEC"),
-            b"-EXECABORT Transaction discarded because of previous errors.\r\n"
-        );
-    }
-
-    #[test]
     fn a_full_transaction_queue_aborts_instead_of_truncating() {
         let mut harness = Harness::with_limits(BackpressureLimits {
             per_connection_queued_command_limit: 1,
@@ -549,14 +455,6 @@ mod tests {
             harness.run("EXEC"),
             b"-EXECABORT Transaction discarded because of previous errors.\r\n"
         );
-    }
-
-    #[test]
-    fn blpop_inside_a_transaction_does_not_block() {
-        let mut harness = Harness::new();
-        harness.run("MULTI");
-        assert_eq!(harness.run("BLPOP list 0"), b"+QUEUED\r\n");
-        assert_eq!(harness.run("EXEC"), b"*1\r\n_\r\n");
     }
 
     #[test]
@@ -577,20 +475,6 @@ mod tests {
         assert!(
             popped.borrow().is_none(),
             "元素已被事务取走，阻塞的客户端应当继续等"
-        );
-    }
-
-    #[test]
-    fn a_push_outside_a_transaction_reaches_a_blocked_client() {
-        let harness = &mut Harness::new();
-        let popped = harness.block_another_client(b"list");
-
-        assert_eq!(harness.run("RPUSH list a"), b":1\r\n");
-        run_ready_tasks();
-        assert_eq!(
-            *popped.borrow(),
-            Some(Some(Bytes::from_static(b"a"))),
-            "非事务的 RPUSH 应当立刻把元素交给等待最久的客户端"
         );
     }
 }

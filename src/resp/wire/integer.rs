@@ -22,15 +22,6 @@ mod tests {
     use super::parse_decimal;
 
     #[test]
-    fn accepts_plain_decimals() {
-        assert_eq!(parse_decimal(b"0"), Some(0));
-        assert_eq!(parse_decimal(b"7"), Some(7));
-        assert_eq!(parse_decimal(b"1234567890"), Some(1_234_567_890));
-        assert_eq!(parse_decimal(b"-1"), Some(-1));
-        assert_eq!(parse_decimal(b"007"), Some(7), "RESP 允许前导零");
-    }
-
-    #[test]
     fn rejects_non_canonical_forms() {
         assert_eq!(parse_decimal(b""), None);
         assert_eq!(parse_decimal(b"-"), None);

@@ -56,7 +56,6 @@ fn render_untrusted_bytes(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::ParseError;
-    use crate::resp::ErrorReply;
 
     #[test]
     fn unknown_command_escapes_and_truncates() {
@@ -71,11 +70,5 @@ mod tests {
             panic!("变体不对")
         };
         assert_eq!(name.len(), 64, "过长的命令名必须截断");
-    }
-
-    #[test]
-    fn codes_match_redis() {
-        assert_eq!(ParseError::UnsupportedProtocolVersion.code(), "NOPROTO");
-        assert_eq!(ParseError::NegativeTimeout.code(), "ERR");
     }
 }

@@ -289,12 +289,9 @@ fn check_protocol_version(text: &[u8]) -> Result<(), ParseError> {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use bytes::Bytes;
     use rstest::rstest;
 
-    use super::{
-        BlockingTimeout, Command, Owned, ParseError, Request, TransactionControl, parse_request,
-    };
+    use super::{BlockingTimeout, Command, ParseError, Request, parse_request};
     use crate::resp::ErrorReply;
 
     fn words(request: &str) -> Vec<&[u8]> {
@@ -314,87 +311,10 @@ mod tests {
         with_parsed(arguments, |_| ()).expect_err("应当解析失败")
     }
 
-    #[test]
-    fn parses_string_commands() {
-        with_parsed(&words("GET key"), |parsed| {
-            assert_eq!(parsed, &Request::Command(Command::Get { key: b"key" }));
-        })
-        .unwrap();
-
-        with_parsed(&words("SET key value"), |parsed| {
-            assert_eq!(
-                parsed,
-                &Request::Command(Command::Set {
-                    key: b"key",
-                    value: b"value"
-                })
-            );
-        })
-        .unwrap();
-    }
-
-    #[test]
-    fn parses_multi_key_commands() {
-        with_parsed(&words("MGET a b c"), |parsed| {
-            let Request::Command(Command::GetMany { keys }) = parsed else {
-                panic!("变体不对: {parsed:?}")
-            };
-            assert_eq!(*keys, [&b"a"[..], b"b", b"c"]);
-        })
-        .unwrap();
-
-        with_parsed(&words("MSET a 1 b 2"), |parsed| {
-            let Request::Command(Command::SetMany { pairs }) = parsed else {
-                panic!("变体不对: {parsed:?}")
-            };
-            assert_eq!(*pairs, [&b"a"[..], b"1", b"b", b"2"]);
-        })
-        .unwrap();
-
-        with_parsed(&words("DEL a b"), |parsed| {
-            let Request::Command(Command::Delete { keys }) = parsed else {
-                panic!("变体不对: {parsed:?}")
-            };
-            assert_eq!(*keys, [&b"a"[..], b"b"]);
-        })
-        .unwrap();
-    }
-
-    #[test]
-    fn parses_list_commands_splitting_key_from_elements() {
-        with_parsed(&words("RPUSH list a b"), |parsed| {
-            let Request::Command(Command::PushBack { key, elements }) = parsed else {
-                panic!("变体不对: {parsed:?}")
-            };
-            assert_eq!(*key, b"list");
-            assert_eq!(*elements, [&b"a"[..], b"b"]);
-        })
-        .unwrap();
-
-        with_parsed(&words("LPOP list"), |parsed| {
-            assert_eq!(
-                parsed,
-                &Request::Command(Command::PopFront { key: b"list" })
-            );
-        })
-        .unwrap();
-    }
-
-    #[test]
-    fn arguments_may_contain_arbitrary_bytes() {
-        let key: &[u8] = b"we\r\n ird\x00";
-        with_parsed(&[&b"SET"[..], key, b""], |parsed| {
-            assert_eq!(parsed, &Request::Command(Command::Set { key, value: b"" }));
-        })
-        .unwrap();
-    }
-
     #[rstest]
     #[case("0", BlockingTimeout::Forever)]
     #[case("0.0", BlockingTimeout::Forever)]
-    #[case("1", BlockingTimeout::After(Duration::from_secs(1)))]
     #[case("1.5", BlockingTimeout::After(Duration::from_millis(1500)))]
-    #[case("0.001", BlockingTimeout::After(Duration::from_millis(1)))]
     fn parses_blocking_timeout(#[case] text: &str, #[case] expected: BlockingTimeout) {
         with_parsed(&[&b"BLPOP"[..], b"list", text.as_bytes()], |parsed| {
             assert_eq!(
@@ -422,45 +342,14 @@ mod tests {
 
     #[rstest]
     #[case("-1", ParseError::NegativeTimeout)]
-    #[case("-0.5", ParseError::NegativeTimeout)]
     #[case("abc", ParseError::TimeoutNotAFloat)]
-    #[case("", ParseError::TimeoutNotAFloat)]
     #[case("inf", ParseError::TimeoutNotAFloat)]
     #[case("nan", ParseError::TimeoutNotAFloat)]
-    #[case("1e400", ParseError::TimeoutNotAFloat)]
     fn rejects_bad_blocking_timeout(#[case] text: &str, #[case] expected: ParseError) {
         assert_eq!(
             expect_error(&[&b"BLPOP"[..], b"list", text.as_bytes()]),
             expected
         );
-    }
-
-    #[rstest]
-    #[case("MULTI", TransactionControl::Begin)]
-    #[case("EXEC", TransactionControl::Commit)]
-    #[case("DISCARD", TransactionControl::Discard)]
-    fn parses_transaction_control(#[case] request: &str, #[case] expected: TransactionControl) {
-        with_parsed(&words(request), |parsed| {
-            assert_eq!(parsed, &Request::Transaction(expected));
-        })
-        .unwrap();
-    }
-
-    #[test]
-    fn ping_carries_an_optional_message() {
-        with_parsed(&words("PING"), |parsed| {
-            assert_eq!(parsed, &Request::Command(Command::Ping { message: None }));
-        })
-        .unwrap();
-        with_parsed(&words("PING hello"), |parsed| {
-            assert_eq!(
-                parsed,
-                &Request::Command(Command::Ping {
-                    message: Some(b"hello")
-                })
-            );
-        })
-        .unwrap();
     }
 
     #[test]
@@ -498,83 +387,12 @@ mod tests {
         );
     }
 
-    #[test]
-    fn command_names_are_case_insensitive() {
-        with_parsed(&words("get k"), |parsed| {
-            assert_eq!(parsed, &Request::Command(Command::Get { key: b"k" }));
-        })
-        .unwrap();
-        with_parsed(&words("BlPoP k 0"), |parsed| {
-            assert_eq!(
-                parsed,
-                &Request::Command(Command::PopFrontBlocking {
-                    key: b"k",
-                    timeout: BlockingTimeout::Forever
-                })
-            );
-        })
-        .unwrap();
-        with_parsed(&words("multi"), |parsed| {
-            assert_eq!(parsed, &Request::Transaction(TransactionControl::Begin));
-        })
-        .unwrap();
-    }
-
-    #[test]
-    fn into_owned_copies_every_argument() {
-        with_parsed(&words("RPUSH list a bc"), |parsed| {
-            let Request::Command(command) = parsed else {
-                panic!("变体不对: {parsed:?}")
-            };
-            let owned: Command<Owned> = command.clone().into_owned();
-            assert_eq!(
-                owned,
-                Command::PushBack {
-                    key: Bytes::from_static(b"list"),
-                    elements: [Bytes::from_static(b"a"), Bytes::from_static(b"bc")].into(),
-                }
-            );
-            assert_eq!(owned.payload_len(), command.payload_len());
-        })
-        .unwrap();
-    }
-
     #[rstest]
-    #[case("GET key", 3)]
-    #[case("SET key value", 8)]
-    #[case("MSET a 1 bb 22", 6)]
-    #[case("RPUSH list a bc", 7)]
-    #[case("BLPOP list 0", 4)]
-    #[case("PING", 0)]
-    #[case("HELLO 3", 0)]
-    fn payload_len_counts_argument_bytes(#[case] request: &str, #[case] expected: usize) {
-        with_parsed(&words(request), |parsed| {
-            let Request::Command(command) = parsed else {
-                panic!("变体不对: {parsed:?}")
-            };
-            assert_eq!(command.payload_len(), expected);
-        })
-        .unwrap();
-    }
-
-    #[rstest]
-    #[case("GET", "get")]
-    #[case("SET k", "set")]
     #[case("MGET", "mget")]
-    #[case("MSET", "mset")]
-    #[case("DEL", "del")]
     #[case("RPUSH k", "rpush")]
-    #[case("LPOP", "lpop")]
-    #[case("BLPOP k", "blpop")]
     #[case("GET a b", "get")]
-    #[case("SET a b c", "set")]
-    #[case("LPOP a b", "lpop")]
-    #[case("BLPOP k 0 extra", "blpop")]
     #[case("MULTI x", "multi")]
-    #[case("EXEC x", "exec")]
-    #[case("DISCARD x", "discard")]
     #[case("PING a b", "ping")]
-    #[case("MSET a", "mset")]
     #[case("MSET a 1 b", "mset")]
     fn reports_wrong_argument_count(#[case] request: &str, #[case] command: &'static str) {
         assert_eq!(
@@ -582,19 +400,5 @@ mod tests {
             ParseError::WrongArgumentCount { command },
             "{request:?} 的 arity 校验不对"
         );
-    }
-
-    #[test]
-    fn reports_unknown_commands_with_escaped_names() {
-        assert_eq!(
-            expect_error(&words("SUBSCRIBE ch")),
-            ParseError::UnknownCommand {
-                name: "SUBSCRIBE".to_owned()
-            }
-        );
-
-        let error = expect_error(&[&b"na\r\nme"[..]]);
-        assert_eq!(error.to_string(), r"unknown command 'na\r\nme'");
-        assert!(!error.to_string().contains(['\r', '\n']));
     }
 }

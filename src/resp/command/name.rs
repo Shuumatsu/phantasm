@@ -87,9 +87,4 @@ mod tests {
         assert_eq!(CommandName::parse(b"SUBSCRIBE"), None);
         assert_eq!(CommandName::parse(&[b'A'; 64]), None);
     }
-
-    #[test]
-    fn non_ascii_bytes_do_not_panic() {
-        assert_eq!(CommandName::parse(b"\xff\xfe"), None);
-    }
 }

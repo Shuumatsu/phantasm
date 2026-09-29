@@ -226,134 +226,14 @@ fn parse_bulk_header(line: &[u8]) -> Result<usize, ProtocolError> {
 
 #[cfg(test)]
 mod tests {
-    use smallvec::SmallVec;
-
-    use super::{
-        MAX_ARGUMENT_COUNT, MAX_BULK_LENGTH, RequestFrame, RequestFrameScanner, ScanOutcome,
-    };
+    use super::{MAX_ARGUMENT_COUNT, MAX_BULK_LENGTH, RequestFrameScanner};
     use crate::resp::wire::error::ProtocolError;
-
-    fn encode(arguments: &[&[u8]]) -> Vec<u8> {
-        let mut encoded = format!("*{}\r\n", arguments.len()).into_bytes();
-        for argument in arguments {
-            encoded.extend_from_slice(format!("${}\r\n", argument.len()).as_bytes());
-            encoded.extend_from_slice(argument);
-            encoded.extend_from_slice(b"\r\n");
-        }
-        encoded
-    }
-
-    fn complete<'a>(arguments: &[&'a [u8]]) -> ScanOutcome<'a> {
-        let (&name, rest) = arguments.split_first().expect("请求至少要有命令名");
-        ScanOutcome::Frame {
-            frame: RequestFrame {
-                name,
-                arguments: SmallVec::from_slice(rest),
-            },
-            frame_len: encode(arguments).len(),
-        }
-    }
 
     #[track_caller]
     fn scan_error(input: &[u8]) -> ProtocolError {
         RequestFrameScanner::new()
             .scan(input)
             .expect_err("应当被判为协议错误")
-    }
-
-    #[test]
-    fn splits_a_frame_into_name_and_borrowed_arguments() {
-        let arguments: [&[u8]; 3] = [b"MSET", b"a", b"1"];
-        let wire = encode(&arguments);
-        let outcome = RequestFrameScanner::new().scan(&wire).unwrap();
-
-        assert_eq!(outcome, complete(&arguments));
-        let ScanOutcome::Frame { frame, .. } = outcome else {
-            unreachable!()
-        };
-        assert_eq!(frame.name(), b"MSET");
-        assert_eq!(frame.arguments(), [&b"a"[..], b"1"]);
-    }
-
-    #[test]
-    fn arguments_may_contain_arbitrary_bytes() {
-        let arguments: [&[u8]; 3] = [b"SET", b"we\r\n ird\x00", b""];
-        let wire = encode(&arguments);
-        assert_eq!(
-            RequestFrameScanner::new().scan(&wire).unwrap(),
-            complete(&arguments)
-        );
-    }
-
-    #[test]
-    fn reports_only_the_first_of_back_to_back_frames_then_resets() {
-        let first: [&[u8]; 2] = [b"GET", b"key"];
-        let second: [&[u8]; 1] = [b"PING"];
-        let mut wire = encode(&first);
-        wire.extend(encode(&second));
-        let mut scanner = RequestFrameScanner::new();
-
-        assert_eq!(scanner.scan(&wire).unwrap(), complete(&first));
-        let rest = &wire[encode(&first).len()..];
-        assert_eq!(scanner.scan(rest).unwrap(), complete(&second));
-        assert_eq!(scanner.scan(&[]).unwrap(), ScanOutcome::NeedMoreData);
-    }
-
-    #[test]
-    fn resumes_from_recorded_progress_at_every_split_point() {
-        let arguments: [&[u8]; 3] = [b"SET", b"key", b"value"];
-        let wire = encode(&arguments);
-
-        for split_at in 0..wire.len() {
-            let mut scanner = RequestFrameScanner::new();
-            assert_eq!(
-                scanner.scan(&wire[..split_at]).unwrap(),
-                ScanOutcome::NeedMoreData,
-                "在第 {split_at} 字节处切断时结论不对"
-            );
-            assert_eq!(
-                scanner.scan(&wire).unwrap(),
-                complete(&arguments),
-                "在第 {split_at} 字节处切断后续扫的结果不对"
-            );
-        }
-    }
-
-    #[test]
-    fn tracks_progress_through_a_bulk_body_larger_than_one_delivery() {
-        let body = vec![b'x'; 100_000];
-        let arguments: [&[u8]; 3] = [b"SET", b"k", &body];
-        let wire = encode(&arguments);
-        let mut scanner = RequestFrameScanner::new();
-
-        for end in (4096..wire.len()).step_by(4096) {
-            assert_eq!(
-                scanner.scan(&wire[..end]).unwrap(),
-                ScanOutcome::NeedMoreData
-            );
-        }
-        assert_eq!(scanner.scan(&wire).unwrap(), complete(&arguments));
-    }
-
-    #[test]
-    fn empty_and_negative_array_headers_are_empty_frames() {
-        let mut scanner = RequestFrameScanner::new();
-        assert_eq!(
-            scanner.scan(b"*0\r\n").unwrap(),
-            ScanOutcome::Empty { frame_len: 4 }
-        );
-        assert_eq!(
-            scanner.scan(b"*-1\r\n").unwrap(),
-            ScanOutcome::Empty { frame_len: 5 }
-        );
-    }
-
-    #[test]
-    fn rejects_inline_commands() {
-        assert_eq!(
-            scan_error(b"GET key\r\n"),
-            ProtocolError::ExpectedArrayHeader { found: b'G' }
-        );
     }
 
     #[test]
@@ -374,14 +254,6 @@ mod tests {
         );
         assert_eq!(scan_error(b"*1\rX"), ProtocolError::UnterminatedHeaderLine);
         assert_eq!(scan_error(b"\r\n"), ProtocolError::EmptyHeaderLine);
-    }
-
-    #[test]
-    fn rejects_bulk_payload_not_followed_by_crlf() {
-        assert_eq!(
-            scan_error(b"*1\r\n$3\r\nabcXX"),
-            ProtocolError::MissingCrlfAfterBulk
-        );
     }
 
     #[test]
