@@ -1,5 +1,3 @@
-//! 从请求参数解析出已校验的请求。
-
 use std::fmt;
 use std::marker::PhantomData;
 use std::time::{Duration, Instant};
@@ -10,24 +8,17 @@ use super::error::ParseError;
 use super::name::CommandName;
 use crate::resp::wire::SUPPORTED_PROTOCOL_VERSION;
 
-/// 帧里连续的一段参数，指向请求帧本身。
 type Arguments<'a> = &'a [&'a [u8]];
 
-/// `BLPOP` 的超时。
-///
-/// `timeout 0` 表示永久阻塞。用独立变体而不是 `Duration::ZERO`：后者的自然读法
-/// 是"立即超时"，语义正好相反。
+/// Redis 的 `timeout 0` 表示永久阻塞，故单列 `Forever`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlockingTimeout {
-    /// `timeout 0`：一直等到有元素可弹。
     Forever,
-    /// 等待指定时长后返回 null。
     After(Duration),
 }
 
 impl BlockingTimeout {
-    /// 从 `now` 起算的截止时刻，`None` 表示一直等。超出 `Instant` 表示范围的截止
-    /// 时刻永远不会到来，同样是一直等。
+    /// `None` 表示一直等；超出 `Instant` 范围的截止时刻同样视为一直等。
     pub fn deadline_from(self, now: Instant) -> Option<Instant> {
         match self {
             Self::Forever => None,
@@ -36,33 +27,24 @@ impl BlockingTimeout {
     }
 }
 
-/// 一条请求解析后的形态。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Request<'frame> {
-    /// 操作会话本身的事务控制，永远不进事务队列。
     Transaction(TransactionControl),
-    /// 其余命令：立即执行，或在事务里排队。
     Command(Command<Borrowed<'frame>>),
 }
 
-/// 事务控制命令。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransactionControl {
-    /// `MULTI`
     Begin,
-    /// `EXEC`
     Commit,
-    /// `DISCARD`
     Discard,
 }
 
-/// 命令里的字节以什么形式存放。
 pub trait Payload {
     type Bytes: AsRef<[u8]> + fmt::Debug + Clone + Eq;
     type List: AsRef<[Self::Bytes]> + fmt::Debug + Clone + Eq;
 }
 
-/// 借用请求帧：零拷贝，活不过帧所在的那一批处理（crate 根文档不变量 4）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Borrowed<'frame>(PhantomData<&'frame [u8]>);
 
@@ -71,7 +53,7 @@ impl<'frame> Payload for Borrowed<'frame> {
     type List = &'frame [&'frame [u8]];
 }
 
-/// 拥有所有权的副本：排进事务的命令要活到 `EXEC`，那时帧早已归还。
+/// 排进事务的命令要活到 `EXEC`，那时请求帧早已归还。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Owned {}
 
@@ -80,38 +62,43 @@ impl Payload for Owned {
     type List = Box<[Bytes]>;
 }
 
-/// 一条已通过名称识别与参数校验、可以执行或排进事务的命令。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command<P: Payload> {
-    /// `GET key`
-    Get { key: P::Bytes },
-    /// `SET key value`
-    Set { key: P::Bytes, value: P::Bytes },
-    /// `MGET key [key ...]`
-    GetMany { keys: P::List },
-    /// `MSET key value [key value ...]`
-    ///
-    /// `pairs` 是扁平的 `key, value, key, value…`，长度保证为正偶数。
-    SetMany { pairs: P::List },
-    /// `DEL key [key ...]`
-    Delete { keys: P::List },
-    /// `RPUSH key element [element ...]`
-    PushBack { key: P::Bytes, elements: P::List },
-    /// `LPOP key`
-    PopFront { key: P::Bytes },
-    /// `BLPOP key timeout`
+    Get {
+        key: P::Bytes,
+    },
+    Set {
+        key: P::Bytes,
+        value: P::Bytes,
+    },
+    GetMany {
+        keys: P::List,
+    },
+    /// 扁平的 `key, value, key, value…`，长度保证为正偶数。
+    SetMany {
+        pairs: P::List,
+    },
+    Delete {
+        keys: P::List,
+    },
+    PushBack {
+        key: P::Bytes,
+        elements: P::List,
+    },
+    PopFront {
+        key: P::Bytes,
+    },
     PopFrontBlocking {
         key: P::Bytes,
         timeout: BlockingTimeout,
     },
-    /// `PING [message]`
-    Ping { message: Option<P::Bytes> },
-    /// `HELLO [protover]`。本服务只讲 RESP3，版本号只校验、不保留。
+    Ping {
+        message: Option<P::Bytes>,
+    },
     Hello,
 }
 
 impl<P: Payload> Command<P> {
-    /// 命令携带的参数字节数，事务队列按它计量。
     pub fn payload_len(&self) -> usize {
         fn total<B: AsRef<[u8]>>(items: &[B]) -> usize {
             items.iter().map(|item| item.as_ref().len()).sum()
@@ -131,7 +118,6 @@ impl<P: Payload> Command<P> {
 }
 
 impl Command<Borrowed<'_>> {
-    /// 拷贝成拥有所有权的形式。
     pub fn into_owned(self) -> Command<Owned> {
         let bytes = Bytes::copy_from_slice;
         let list =
@@ -162,11 +148,6 @@ impl Command<Borrowed<'_>> {
     }
 }
 
-/// 把命令名与其余参数解析成请求。
-///
-/// 入参是切片而不是 [`RequestFrame`](crate::resp::wire::RequestFrame)：解析只关心
-/// 参数，不依赖 RESP 的帧类型。所有字节都借用自入参，`'frame` 保证请求不会比
-/// 输入缓冲活得更久（crate 根文档不变量 4）。
 pub fn parse_request<'frame>(
     name: &[u8],
     arguments: Arguments<'frame>,
@@ -254,7 +235,6 @@ pub fn parse_request<'frame>(
     Ok(Request::Command(command))
 }
 
-/// 取恰好 `N` 个参数。
 fn exactly<'a, const N: usize>(
     arguments: Arguments<'a>,
     command: CommandName,
@@ -264,7 +244,6 @@ fn exactly<'a, const N: usize>(
     })
 }
 
-/// 要求至少 `minimum` 个参数，原样返回。
 fn at_least<'a>(
     arguments: Arguments<'a>,
     minimum: usize,
@@ -278,7 +257,6 @@ fn at_least<'a>(
     Ok(arguments)
 }
 
-/// 解析 `BLPOP` 的 timeout（秒，可带小数）。
 fn parse_blocking_timeout(text: &[u8]) -> Result<BlockingTimeout, ParseError> {
     let text = str::from_utf8(text).map_err(|_| ParseError::TimeoutNotAFloat)?;
     let seconds: f64 = text.parse().map_err(|_| ParseError::TimeoutNotAFloat)?;
@@ -298,10 +276,7 @@ fn parse_blocking_timeout(text: &[u8]) -> Result<BlockingTimeout, ParseError> {
         .map_err(|_| ParseError::TimeoutNotAFloat)
 }
 
-/// 校验 `HELLO` 的版本号。
-///
-/// 只认 [`SUPPORTED_PROTOCOL_VERSION`] 的规范十进制写法，其余一律 `NOPROTO`，包括
-/// Redis 按"不是整数"回 `ERR` 的输入——有意简化。
+/// 只认规范十进制写法，其余一律 `NOPROTO`；Redis 对非整数回 `ERR`，此处有意简化。
 fn check_protocol_version(text: &[u8]) -> Result<(), ParseError> {
     let mut canonical = itoa::Buffer::new();
     if text != canonical.format(SUPPORTED_PROTOCOL_VERSION).as_bytes() {
@@ -322,15 +297,10 @@ mod tests {
     };
     use crate::resp::ErrorReply;
 
-    /// 把 `"GET key"` 这种写法变成参数列表，让测试矩阵读起来就是线上请求。
     fn words(request: &str) -> Vec<&[u8]> {
         request.split_whitespace().map(str::as_bytes).collect()
     }
 
-    /// 在闭包里检查解析结果。
-    ///
-    /// 用闭包是被生命周期逼出来的，而这个约束就是设计意图：`Request` 借用请求
-    /// 帧，编译器不允许它逃出帧的作用域。
     fn with_parsed<R>(
         arguments: &[&[u8]],
         inspect: impl FnOnce(&Request<'_>) -> R,
@@ -343,8 +313,6 @@ mod tests {
     fn expect_error(arguments: &[&[u8]]) -> ParseError {
         with_parsed(arguments, |_| ()).expect_err("应当解析失败")
     }
-
-    // --- 正常形态 ---------------------------------------------------------
 
     #[test]
     fn parses_string_commands() {
@@ -442,7 +410,6 @@ mod tests {
 
     #[test]
     fn a_timeout_beyond_representable_time_waits_forever() {
-        // 能解析成 `Duration`，却加不到 `Instant` 上：溢出不能 panic。
         with_parsed(&words("BLPOP list 1e19"), |parsed| {
             let Request::Command(Command::PopFrontBlocking { timeout, .. }) = parsed else {
                 panic!("变体不对: {parsed:?}")
@@ -553,8 +520,6 @@ mod tests {
         .unwrap();
     }
 
-    // --- 拥有所有权的副本 ---------------------------------------------------
-
     #[test]
     fn into_owned_copies_every_argument() {
         with_parsed(&words("RPUSH list a bc"), |parsed| {
@@ -591,8 +556,6 @@ mod tests {
         })
         .unwrap();
     }
-
-    // --- 错误形态 ---------------------------------------------------------
 
     #[rstest]
     #[case("GET", "get")]

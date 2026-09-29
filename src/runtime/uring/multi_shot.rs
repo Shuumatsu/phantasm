@@ -1,10 +1,6 @@
-//! 多发操作：一次提交，持续产出完成事件，直到内核发出不带 `F_MORE` 的最后一个。
-//!
-//! 与单发操作不同，消费者可能跟不上：事件到达得比消费者处理得快时，未取的事件
-//! 连同它们占着的资源会无限堆积——一条连接的接收就能吃光整个 provided buffer
-//! 池，accept 则不断打开新的 fd。所以每个多发操作都有待取阈值，到达阈值时 reactor
-//! 请求取消。操作停下后，数据留在 socket 缓冲里（TCP 窗口随之关闭），连接留在
-//! backlog 里，背压都端到端传到对端；消费者取尽事件后自行重新提交。
+//! 消费者可能跟不上多发操作，未取事件连同其资源会无限堆积：一条连接的接收就能吃光
+//! provided buffer 池，accept 则不断打开新 fd。所以未取事件到达阈值时 reactor 请求取消，
+//! 数据留在 socket 缓冲、连接留在 backlog，背压传到对端；消费者取尽事件后自行重新提交。
 
 use std::any::Any;
 use std::cell::RefCell;
@@ -18,54 +14,37 @@ use super::completion::Completion;
 use super::operation_table::OperationId;
 use super::provided_buffers::ProvidedBuffer;
 
-/// 多发操作完成事件的非负结果是什么。
-///
-/// 内核交出 fd 时 CQE 里没有任何标志，只有提交方知道结果是不是 fd，所以由它在
-/// 提交时声明。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResultKind {
-    /// 字节数，不涉及所有权。
     ByteCount,
-    /// 内核刚装入的 fd，所有权随完成事件交给用户态。
     FileDescriptor,
 }
 
-/// 多发操作的一个完成事件。
 #[derive(Debug)]
 pub struct MultiShotEvent {
     pub completion: Completion,
-    /// 事件带回的 provided buffer（`IORING_CQE_F_BUFFER`）。
     pub buffer: Option<ProvidedBuffer>,
-    /// 事件带回的 fd（[`ResultKind::FileDescriptor`] 操作的非负结果）。
     pub file_descriptor: Option<OwnedFd>,
 }
 
-/// 一个多发操作的共享状态：消费者与 reactor 各持一个 `Rc`。
 pub(crate) struct MultiShotShared<R: ?Sized> {
     result_kind: ResultKind,
     state: RefCell<State>,
-    /// SQE 引用的 fd 的所有者，保留到最终完成事件被收割。
+    /// 让 SQE 引用的 fd 保持打开，直到最终完成事件被收割。
     _resources: R,
 }
 
 struct State {
-    /// 已到达、消费者还没取走的事件。
     events: VecDeque<MultiShotEvent>,
-    /// 待取事件到这个数就请求取消。
     unclaimed_event_threshold: usize,
     waker: Option<Waker>,
-    /// 最后一个事件已到，不会再有新事件。
     finished: bool,
-    /// 取消请求已经发出，不再重复。
     cancel_requested: bool,
-    /// 消费者已经离开；此后到达的事件直接丢弃，其中的资源随之释放。
     abandoned: bool,
 }
 
-/// reactor 投递一个事件之后要做的事。
 pub(crate) struct Delivered {
     pub(crate) waker: Option<Waker>,
-    /// 待取事件到达阈值，需要提交取消请求。
     pub(crate) cancel: bool,
 }
 
@@ -93,10 +72,6 @@ impl MultiShotShared<dyn Any> {
         })
     }
 
-    /// reactor 收到一个完成事件。`is_last` 表示它不带 `F_MORE`，操作就此结束。
-    ///
-    /// fd 与 buffer 一样在收割的这一刻接管，此后无论事件交给谁、有没有人要，fd
-    /// 都随 drop 关闭。
     pub(crate) fn deliver(
         &self,
         completion: Completion,
@@ -105,8 +80,7 @@ impl MultiShotShared<dyn Any> {
     ) -> Delivered {
         let file_descriptor = match self.result_kind {
             ResultKind::FileDescriptor if completion.result >= 0 => {
-                // SAFETY: 提交方声明了非负结果是内核刚装入的 fd（见
-                // `start_multi_shot`），此前没有任何值拥有它。
+                // SAFETY: 提交方声明了非负结果是内核刚装入的 fd，此前无人拥有它。
                 Some(unsafe { OwnedFd::from_raw_fd(completion.result) })
             }
             _ => None,
@@ -122,7 +96,6 @@ impl MultiShotShared<dyn Any> {
         state.finished = is_last;
 
         if state.abandoned {
-            // 借用之外释放：归还 buffer 会唤醒等池的连接。
             drop(state);
             drop(event);
             return Delivered {
@@ -154,7 +127,6 @@ impl MultiShotShared<dyn Any> {
         Poll::Pending
     }
 
-    /// 消费者离开。返回是否需要提交取消：操作仍在运行，且还没请求过取消。
     fn abandon(&self) -> bool {
         let (unclaimed, needs_cancel) = {
             let mut state = self.state.borrow_mut();
@@ -164,16 +136,13 @@ impl MultiShotShared<dyn Any> {
             state.cancel_requested = true;
             (std::mem::take(&mut state.events), needs_cancel)
         };
-        // 借用之外释放，理由同 `deliver`。
         drop(unclaimed);
         needs_cancel
     }
 }
 
-/// 一个多发操作。drop 时若操作尚未结束就取消它。
 pub struct MultiShot {
     shared: Rc<MultiShotShared<dyn Any>>,
-    /// 取消请求靠它指认操作。
     id: OperationId,
 }
 
@@ -182,7 +151,6 @@ impl MultiShot {
         Self { shared, id }
     }
 
-    /// 取下一个事件。`None` 表示操作已经结束且事件已经取尽。
     pub fn next_event(&mut self) -> impl Future<Output = Option<MultiShotEvent>> + '_ {
         poll_fn(|context| self.shared.poll_next(context.waker()))
     }
@@ -219,7 +187,6 @@ mod tests {
         poll_event(shared).map(|event| event.map(|event| event.completion.result))
     }
 
-    /// 读到 EOF 说明对端 fd 已经关闭。
     fn peer_is_closed(kept: &UnixStream) -> bool {
         matches!((&*kept).read(&mut [0_u8; 1]), Ok(0))
     }
@@ -249,7 +216,6 @@ mod tests {
 
     #[test]
     fn the_last_event_never_requests_cancellation() {
-        // 操作已经结束，取消只会白白占一个 SQE。
         let shared = MultiShotShared::new(ResultKind::ByteCount, 1, ());
         assert!(!deliver(&shared, 0, true).cancel);
     }
@@ -285,7 +251,7 @@ mod tests {
     #[test]
     fn only_non_negative_results_of_descriptor_operations_are_claimed() {
         let (kept, _peer) = UnixStream::pair().unwrap();
-        // 字节数恰好等于某个打开的 fd 号时，接管它就会关掉别人的 fd。
+        // 字节数恰好等于某个打开的 fd 号：误接管会关掉别人的 fd。
         let counting = MultiShotShared::new(ResultKind::ByteCount, 8, ());
         deliver(&counting, kept.as_raw_fd(), false);
         let Poll::Ready(Some(event)) = poll_event(&counting) else {

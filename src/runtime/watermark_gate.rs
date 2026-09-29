@@ -1,5 +1,3 @@
-//! 事后记账的共享水位闸门，按 FIFO 逐个唤醒等待者复查。
-
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::future::Future;
@@ -9,9 +7,9 @@ use std::task::{Context, Poll, Waker};
 
 use crate::config::Watermarks;
 
-/// 占用达到高水位后关闭，降到低水位才重开。
-///
-/// 放行只控制开始工作的时机；已经开始的工作仍可记账并超过高水位。
+/// 放行只控制开始工作的时机，已经开始的工作仍可记账并超过高水位。等待者按 FIFO
+/// 接力：重开时只唤醒队首，队首通过或取消后再唤醒下一个，每个等待者都在前一个记账
+/// 之后复查。
 pub struct WatermarkGate {
     watermarks: Watermarks,
     used: Cell<usize>,
@@ -21,7 +19,7 @@ pub struct WatermarkGate {
 
 struct Waiter {
     waker: Cell<Option<Waker>>,
-    /// 已通过或已取消，到达队首时剔除。
+    /// 已通过或已取消，到达队首时才剔除。
     departed: Cell<bool>,
 }
 
@@ -59,7 +57,6 @@ impl WatermarkGate {
         self.update_gate();
     }
 
-    /// 等待闸门打开且排在自己之前的等待者离开。
     pub fn wait_open(&self) -> impl Future<Output = ()> + '_ {
         OpenWait {
             gate: self,

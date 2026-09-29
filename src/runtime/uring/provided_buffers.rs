@@ -1,19 +1,3 @@
-//! provided buffer 池（io_uring 的 buf_ring）。
-//!
-//! 读缓冲归池所有而不是归连接所有：内核在数据到达时才从池里挑一块写入，内存占用
-//! 因此与活跃流量成正比，而不是与连接数成正比。池的容量限定池内的接收数据总量。
-//!
-//! # 所有权
-//!
-//! 每块 buffer 在两态之间轮转：
-//!
-//! * **在环上**：内核随时可能写入，用户态不得读。
-//! * **租出**：完成事件把它交给一份 [`ProvidedBuffer`] 租约，内核不再碰它。
-//!
-//! 租约 drop 时 buffer 写回环尾。用户态对内容的每个引用都借用租约，所以"归还之后
-//! 还在读"在编译期就不可能；reactor 在收割到完成事件的那一刻立即立约，所以也不
-//! 存在游离在租约之外、可能泄漏的 buffer id。
-
 use std::cell::Cell;
 use std::fmt;
 use std::future::Future;
@@ -28,23 +12,17 @@ use io_uring::types::BufRingEntry;
 use crate::config::Watermarks;
 use crate::runtime::watermark_gate::WatermarkGate;
 
-/// 本线程 reactor 唯一的 buffer 组号，选 buffer 的 SQE 用它指定从哪个池取。
 pub const PROVIDED_BUFFER_GROUP: u16 = 0;
 
 /// 内核允许的最大环长。
 const MAX_BUFFER_COUNT: u16 = 1 << 15;
 
 pub(crate) struct ProvidedBufferPool {
-    /// 描述符环，内核从这里取 buffer。
     ring: MappedMemory,
-    /// 所有 buffer 的内容，第 `id` 块从 `id * buffer_size` 开始。
     contents: MappedMemory,
     buffer_size: u32,
-    /// 环长减一。环长是 2 的幂，取模即按位与。
     index_mask: u16,
-    /// 下一个要写入的环位置。共享内存里的 tail 只写不读，这里是它的权威副本。
     tail: Cell<u16>,
-    /// 租出的 buffer 数。池耗尽时连接在这里按 FIFO 等 buffer 归还。
     leases: WatermarkGate,
 }
 
@@ -65,8 +43,8 @@ impl ProvidedBufferPool {
             })?;
 
         let count = usize::from(buffer_count);
-        // 耗尽之后先攒回八分之一再放行等待者。每还一块就放行一条连接的话，它重新
-        // 提交后立刻又把这一块吃掉，池就一直在耗尽的边缘抖动。
+        // 耗尽之后攒回八分之一才放行等待者：每还一块就放行一条连接，它重新提交后立刻
+        // 又吃掉这一块，池会一直在耗尽边缘抖动。
         let reserve = (count / 8).max(1);
         let pool = Self {
             ring: MappedMemory::new(count * size_of::<BufRingEntry>())?,
@@ -86,7 +64,6 @@ impl ProvidedBufferPool {
         Ok(pool)
     }
 
-    /// 描述符环的地址，注册给内核用。
     pub(crate) fn ring_address(&self) -> u64 {
         self.ring.start.as_ptr() as u64
     }
@@ -95,17 +72,14 @@ impl ProvidedBufferPool {
         self.index_mask + 1
     }
 
-    /// 租出的 buffer 数。全部归还时为 0，据此检查泄漏。
     pub(crate) fn in_use(&self) -> usize {
         self.leases.used()
     }
 
-    /// 等到池里攒回足够的 buffer。
     pub(crate) fn wait_for_free_buffers(&self) -> impl Future<Output = ()> + '_ {
         self.leases.wait_open()
     }
 
-    /// 内核通过完成事件交回第 `id` 块 buffer，其中前 `len` 字节是它写入的数据。
     pub(crate) fn lease(self: &Rc<Self>, id: u16, len: u32) -> ProvidedBuffer {
         debug_assert!(id <= self.index_mask, "内核交回了池外的 buffer id {id}");
         debug_assert!(len <= self.buffer_size, "写入长度 {len} 超过 buffer 大小");
@@ -123,15 +97,12 @@ impl ProvidedBufferPool {
         self.leases.release(1);
     }
 
-    /// 把第 `id` 块 buffer 写进环尾的描述符。要等 [`publish_tail`] 之后内核才看得到。
-    ///
-    /// [`publish_tail`]: Self::publish_tail
+    /// 要等 [`Self::publish_tail`] 之后内核才看得到。
     fn put_on_ring(&self, id: u16) {
         let tail = self.tail.get();
         let slot = usize::from(tail & self.index_mask);
-        // SAFETY: 下标经过掩码，落在环内。环上最多同时有 `buffer_count` 块 buffer，
-        // 而这一块此前是租出的，所以 tail 这一格不在内核可取的范围里，内核不会同时
-        // 读它。
+        // SAFETY: 下标经过掩码，落在环内。环上最多同时有 `buffer_count` 块 buffer，而这一块
+        // 此前是租出的，所以 tail 这一格不在内核可取的范围里。
         let entry = unsafe { &mut *self.entries().add(slot) };
         entry.set_addr(self.buffer_start(id) as u64);
         entry.set_len(self.buffer_size);
@@ -159,7 +130,6 @@ impl ProvidedBufferPool {
     }
 }
 
-/// 一块租出的 provided buffer：内核写入的数据，只读。drop 时归还缓冲池。
 pub struct ProvidedBuffer {
     pool: Rc<ProvidedBufferPool>,
     id: u16,
@@ -192,11 +162,8 @@ impl fmt::Debug for ProvidedBuffer {
     }
 }
 
-/// 一段匿名映射内存：页对齐（buf_ring 的要求），按页惰性提交，所以池的名义容量
-/// 不等于常驻内存。
-///
-/// 内核与用户态共享这段内存，因此只以裸指针暴露——对整段建立 `&[u8]` 会与内核的
-/// 写入重叠。
+/// 页对齐是 buf_ring 的要求。内核与用户态共享这段内存，所以只以裸指针暴露：对整段
+/// 建立 `&[u8]` 会与内核的写入重叠。
 struct MappedMemory {
     start: NonNull<u8>,
     len: usize,
@@ -247,7 +214,6 @@ mod tests {
         Rc::new(ProvidedBufferPool::new(count, 64).expect("合法尺寸"))
     }
 
-    /// 读出第 `slot` 格描述符里的 buffer id。
     fn buffer_id_at(pool: &ProvidedBufferPool, slot: usize) -> u16 {
         // SAFETY: 测试里没有内核参与，读描述符不会与任何写入竞争。
         unsafe { (*pool.entries().add(slot)).bid() }

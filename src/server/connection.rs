@@ -1,5 +1,3 @@
-//! 连接的读取与写出任务。
-
 use std::cell::Cell;
 use std::convert::Infallible;
 use std::future::{Future, poll_fn};
@@ -19,11 +17,9 @@ use crate::runtime::executor::{spawn, yield_now};
 use crate::runtime::uring::ProvidedBuffer;
 use crate::runtime::watermark_gate::WatermarkGate;
 
-/// 所有连接共享的状态。
 pub struct ServerState {
     engine: Engine,
     limits: BackpressureLimits,
-    /// 全部连接待发送字节的水位闸门。
     global_output: Rc<WatermarkGate>,
 }
 
@@ -38,7 +34,6 @@ impl ServerState {
     }
 }
 
-/// 连接名额池，只有 accept 循环一个获取者。
 pub struct ConnectionSlots {
     shared: Rc<SlotState>,
 }
@@ -58,7 +53,7 @@ impl ConnectionSlots {
         }
     }
 
-    /// 等到有空名额，当场占用一个；独占借用保证最多一位等待者。
+    /// `&mut self` 保证最多一位等待者，所以只需一个 waker 槽位。
     pub async fn acquire(&mut self) -> ConnectionSlot {
         poll_fn(|context| {
             let free = self.shared.free.get();
@@ -76,7 +71,6 @@ impl ConnectionSlots {
     }
 }
 
-/// 连接占用的准入名额，drop 时归还。
 pub struct ConnectionSlot {
     shared: Rc<SlotState>,
 }
@@ -96,8 +90,8 @@ impl Drop for ConnectionSlot {
     }
 }
 
-/// 读取与写出两个任务共同持有的连接。最后一个任务退出时名额归还、socket 租约释放；
-/// fd 在连接与它的操作都结束后关闭。
+/// 读取与写出任务共同持有；最后一个任务退出时归还名额，fd 在连接与它的全部操作结束后
+/// 关闭。
 struct Connection {
     client_id: u64,
     stream: TcpStream,
@@ -105,25 +99,8 @@ struct Connection {
     _slot: ConnectionSlot,
 }
 
-/// 为一条连接启动读取与写出两个任务。
-///
-/// # 为什么是两个任务
-///
-/// TCP 是全双工的：响应的发出与请求的到达互不依赖。读取任务会在输出空间、`BLPOP`、
-/// 让出上等待任意久，写出由独立的任务承担，已产出的响应才不受这些等待拖累（crate
-/// 根文档不变量 6）。
-///
-/// 代价是每连接多一个任务分配，以及每批响应一次 waker 往返。因为
-/// [`run_ready_tasks`] 会把运行队列跑干，写出任务在**同一轮**里就能提交 send，
-/// 所以一次请求-响应往返仍然只有一次 `io_uring_enter`。
-///
-/// # 收尾
-///
-/// 连接有两种结束方式，都经由 [`Outbox`] 通知另一个任务：对端关闭或请求字节流
-/// 错位时优雅关闭，冲干已有响应再断开；收发出错时中止，剩余响应作废（见
-/// [`ReadEnd`]）。
-///
-/// [`run_ready_tasks`]: crate::runtime::executor::run_ready_tasks
+/// 写出必须独立于读取：读取任务会在输出空间、`BLPOP`、接收上等待任意久，已产出的响应
+/// 不能被这些等待拖住，否则客户端等响应、服务端等请求，形成死锁。
 pub fn serve(stream: TcpStream, slot: ConnectionSlot, client_id: u64, state: &Rc<ServerState>) {
     let output = state.limits.per_connection_output;
     let connection = Rc::new(Connection {
@@ -137,25 +114,16 @@ pub fn serve(stream: TcpStream, slot: ConnectionSlot, client_id: u64, state: &Rc
     spawn(read_loop(connection, Rc::clone(state))).detach();
 }
 
-/// 帧处理为什么停下来。
 enum Pause {
-    /// 单轮帧数用完（见 [`BackpressureLimits::max_frames_per_poll`]）。
     Yield,
-    /// 输出闸门关闭，等写出任务使占用降到低水位。
     Closed,
-    /// 请求挂起（`BLPOP` 等元素），见 [`Handled::Suspended`]。
     Suspended(Suspended),
 }
 
-/// 读取任务为什么停下。
 enum ReadEnd {
-    /// 对端关闭了写方向：不会再有请求，冲干已有响应后优雅关闭。
     PeerClosed,
-    /// 请求字节流错位或超限：回一条错误，冲干后关闭。
     Malformed(ProtocolError),
-    /// 接收出错，连接已经失效。
     ReceiveFailed(io::Error),
-    /// 写出侧已经判定连接失效。
     Aborted,
 }
 
@@ -171,7 +139,6 @@ impl From<Aborted> for ReadEnd {
     }
 }
 
-/// 读取并执行，停下后按原因收尾。
 async fn read_loop(connection: Rc<Connection>, state: Rc<ServerState>) {
     let Err(end) = Reader::new(&connection, &state).run().await;
     let Connection {
@@ -181,7 +148,6 @@ async fn read_loop(connection: Rc<Connection>, state: Rc<ServerState>) {
         ReadEnd::PeerClosed => outbox.finish_reading(),
         ReadEnd::Malformed(error) => {
             tracing::debug!(client_id, %error, "协议错误，回复后关闭连接");
-            // 协议错误是致命的：回一条错误后关连接。
             write_error(outbox, &error);
             outbox.finish_reading();
         }
@@ -193,7 +159,6 @@ async fn read_loop(connection: Rc<Connection>, state: Rc<ServerState>) {
     }
 }
 
-/// 读取任务的状态：接收请求，按到达顺序执行。
 struct Reader<'connection> {
     receiver: Receiver<'connection>,
     assembler: RequestAssembler,
@@ -218,35 +183,29 @@ impl<'connection> Reader<'connection> {
         }
     }
 
-    /// 接收并执行请求，直到连接因某种原因停下。
     async fn run(&mut self) -> Result<Infallible, ReadEnd> {
         loop {
-            // 取数据之前先看输出侧有没有空间。不取就不收：待取 buffer 到阈值后
-            // 接收停止，TCP 窗口随之关闭，背压因此端到端传到客户端。
+            // 先等输出空间再取数据：不取则待取 buffer 到阈值后接收停止，TCP 窗口关闭，
+            // 背压传到客户端。
             self.outbox.wait_for_room().await?;
             let buffer = self.receive().await?;
 
-            // 装配器会把没消费完的字节拷进自己的缓冲，所以 buffer 喂一次就能归还
-            // 缓冲池，不随后面的让出或阻塞一起被钉住。
+            // 装配器拷走未消费的字节，buffer 立即归还池，不在后面的等待期间被钉住。
             let mut flow = self.process_frames(&buffer)?;
             drop(buffer);
 
-            // 这一批里的帧要处理干净，期间可能多次让出或等待。
             while let ControlFlow::Break(pause) = flow {
                 match pause {
                     Pause::Yield => yield_now().await,
-                    // 等空间正是下面的 `wait_for_room`。
                     Pause::Closed => {}
                     Pause::Suspended(suspended) => self.resume(suspended).await?,
                 }
                 self.outbox.wait_for_room().await?;
-                // 后续轮次只消化装配器里还没处理的字节，不取新数据。
                 flow = self.process_frames(&[])?;
             }
         }
     }
 
-    /// 取下一块数据。
     async fn receive(&mut self) -> Result<ProvidedBuffer, ReadEnd> {
         match self
             .outbox
@@ -259,8 +218,6 @@ impl<'connection> Reader<'connection> {
         }
     }
 
-    /// 把 `input`（接在装配器里还没处理的字节之后）里的帧逐个处理，直到完整帧
-    /// 耗尽或需要停下。
     fn process_frames(&mut self, input: &[u8]) -> Result<ControlFlow<Pause>, ProtocolError> {
         let Self {
             assembler,
@@ -276,17 +233,14 @@ impl<'connection> Reader<'connection> {
         })
     }
 
-    /// 等挂起的请求完成，然后写它的回复。
     async fn resume(&mut self, suspended: Suspended) -> Result<(), ReadEnd> {
         let reply = self.stash_until(suspended).await?;
         reply.write(self.outbox);
         Ok(())
     }
 
-    /// 等 `waited` 完成，期间照常接收：到达的字节只收下、不处理。
-    ///
-    /// 不接收就看不到对端关闭：断开的客户端会作为等待者一直排在队首、吞掉交给它
-    /// 的元素，连接名额也永不归还。Redis 同样在客户端阻塞期间继续读 socket。
+    /// 等待期间继续接收并暂存字节：不接收就看不到对端关闭，断开的客户端会一直排在等待
+    /// 队首吞掉交给它的元素，名额也不归还。
     async fn stash_until<F: Future>(&mut self, waited: F) -> Result<F::Output, ReadEnd> {
         let mut waited = pin!(waited);
         loop {
@@ -310,7 +264,6 @@ impl<'connection> Reader<'connection> {
     }
 }
 
-/// 处理一帧，决定要不要停下来。`frames_left` 是本轮还能处理的帧数，至少为 1。
 fn handle_frame(
     frame: RequestFrame<'_>,
     session: &mut Session,
@@ -331,7 +284,6 @@ fn handle_frame(
     ControlFlow::Continue(())
 }
 
-/// 把累积的响应冲出去；发送失败就中止连接。
 async fn write_loop(connection: Rc<Connection>) {
     let Connection {
         client_id,
@@ -345,11 +297,9 @@ async fn write_loop(connection: Rc<Connection>) {
     }
 }
 
-/// 一直发送，直到读取任务收尾且响应冲干，或连接已经中止。
 async fn write_responses(stream: &TcpStream, outbox: &Outbox) -> io::Result<()> {
     while let Some(unsent) = outbox.next_to_send().await {
-        // 同一时刻至多一个在飞的 send（crate 根文档不变量 5）：每次发送要么等到完成，要么在
-        // 连接中止时随 future 丢弃——丢弃即取消——循环就此结束。
+        // 同一时刻至多一个在飞的 send，否则短写会让字节乱序。中止时丢弃 send 即取消它。
         let Ok((sent, _)) = outbox
             .unless_aborted(Side::Writer, stream.send(unsent))
             .await
@@ -357,9 +307,8 @@ async fn write_responses(stream: &TcpStream, outbox: &Outbox) -> io::Result<()> 
             return Ok(());
         };
         match sent? {
-            // 不该发生；不当作失败会变成死循环。
+            // 不当作失败会死循环。
             0 => return Err(io::ErrorKind::WriteZero.into()),
-            // 短写时 outbox 只推进实际写出的部分，剩下的下一轮接着发。
             sent => outbox.confirm_sent(sent),
         }
     }
@@ -405,7 +354,6 @@ mod tests {
         )
     }
 
-    /// 把 `pipeline` 逐帧处理，返回处理了几帧、为什么停下。
     fn process(
         pipeline: &[u8],
         outbox: &Outbox,
@@ -427,7 +375,6 @@ mod tests {
 
     #[test]
     fn the_frame_budget_yields_after_a_fixed_number_of_frames() {
-        // 每条响应 3 字节，输出额度远没用满，让出只能由帧数触发。
         let pipeline = b"*2\r\n$3\r\nGET\r\n$6\r\nabsent\r\n".repeat(10);
         let (handled, flow) = process(&pipeline, &outbox(1 << 20), 4);
         assert_eq!(handled, 4);
@@ -530,7 +477,6 @@ mod tests {
         assert!(matches!(flow, ControlFlow::Break(Pause::Closed)));
     }
 
-    /// 反复让出直到 `condition` 成立，超过轮数上限就失败。
     async fn spin_until(condition: impl Fn() -> bool) {
         for _ in 0..10_000 {
             if condition() {
@@ -541,8 +487,6 @@ mod tests {
         panic!("等待的条件始终没有成立");
     }
 
-    /// 以 4 KiB 的接收缓冲连上 `address`，收到信号才开始读，读到服务端关闭为止，返回
-    /// 读到的字节数。
     fn spawn_stalled_client(address: SocketAddr) -> (mpsc::Sender<()>, thread::JoinHandle<usize>) {
         let (start_reading, reading_started) = mpsc::channel::<()>();
         let client = thread::spawn(move || {

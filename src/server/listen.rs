@@ -1,5 +1,3 @@
-//! 监听、连接准入与服务入口。
-
 use std::convert::Infallible;
 use std::io;
 use std::net::SocketAddr;
@@ -10,20 +8,11 @@ use crate::config::{ConfigError, ServerConfig};
 use crate::net::TcpListener;
 use crate::runtime::{EventLoop, EventLoopError};
 
-/// 内核 accept 队列的长度。
-///
-/// 只影响"我们还没 accept 时内核愿意替我们排多少连接"，与
-/// [`max_connections`](ServerConfig::max_connections) 无关。
 const LISTEN_BACKLOG: i32 = 1024;
 
-/// 已接受、还没交给连接任务的连接数阈值。
-///
-/// 连接名额用满时 accept 循环停止取连接，待取连接攒到这个数，多发 accept 就被
-/// 取消，此后的连接留在内核 backlog 里。这些连接已经占着 fd，所以同时打开的连接
-/// fd 可能超过 `max_connections`，超出量见 [`Acceptor`](crate::net::Acceptor)。
+/// 待取连接已经占着 fd，所以打开的连接 fd 可能超过 `max_connections`。
 const UNCLAIMED_CONNECTION_THRESHOLD: usize = 64;
 
-/// 服务无法启动。
 #[derive(Debug, thiserror::Error)]
 pub enum BindError {
     #[error("配置无效：{0}")]
@@ -32,7 +21,6 @@ pub enum BindError {
     Io(#[from] io::Error),
 }
 
-/// 服务因无法恢复的错误停止。
 #[derive(Debug, thiserror::Error)]
 pub enum RunError {
     #[error("无法建立事件循环：{0}")]
@@ -43,17 +31,12 @@ pub enum RunError {
     Accept(io::Error),
 }
 
-/// 服务入口。
 pub struct Server {
     config: ServerConfig,
     listener: TcpListener,
 }
 
 impl Server {
-    /// 校验配置并绑定监听端口。
-    ///
-    /// 与 [`run`](Self::run) 分成两步，好让调用方用 0 号端口并读回内核实际分配
-    /// 的地址。
     pub fn bind(config: ServerConfig) -> Result<Self, BindError> {
         config.validate()?;
         let listener = TcpListener::bind(config.listen_address, LISTEN_BACKLOG)?;
@@ -64,7 +47,6 @@ impl Server {
         self.listener.local_address()
     }
 
-    /// 进入事件循环，只在出现无法恢复的错误时返回。
     pub fn run(self) -> Result<Infallible, RunError> {
         let Self { config, listener } = self;
         let mut event_loop = EventLoop::new(&config.io_uring).map_err(RunError::Setup)?;
@@ -82,14 +64,13 @@ async fn accept_loop(listener: TcpListener, config: ServerConfig) -> io::Result<
     let mut acceptor = listener.acceptor(UNCLAIMED_CONNECTION_THRESHOLD);
 
     loop {
-        // 连接数到顶就不再取连接。待取连接攒满后多发 accept 停下，内核的 backlog
-        // 替我们排队。
+        // 先占名额再取连接：名额用尽时停止取连接，背压交给 Acceptor 的阈值与内核
+        // backlog。
         let slot = connection_slots.acquire().await;
 
         let stream = match acceptor.accept().await {
             Ok(stream) => stream,
             Err(error) if is_transient(&error) => {
-                // 资源暂时不足，或连接在 accept 完成前就断了。都不该终止服务。
                 tracing::warn!(%error, "accept 暂时失败");
                 continue;
             }
@@ -108,7 +89,6 @@ async fn accept_loop(listener: TcpListener, config: ServerConfig) -> io::Result<
     }
 }
 
-/// accept 失败是否只是暂时的。
 fn is_transient(error: &io::Error) -> bool {
     matches!(
         error.raw_os_error(),

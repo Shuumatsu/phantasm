@@ -1,12 +1,3 @@
-//! 键值存储本体。
-//!
-//! # copy-on-store
-//!
-//! 写入方法只接受 `&[u8]`、内部自己拷贝，以此在类型层面强制 crate 根文档的不
-//! 变量 3。若允许传 `Bytes`，一个指向 io_uring provided buffer 的切片被存进来
-//! 就会让那个 16 KiB buffer 被 10 字节的 value 永久钉住、再也回不到缓冲池——
-//! 表现为"压测跑一会儿后吞吐雪崩"。
-
 use std::collections::HashMap;
 use std::collections::VecDeque;
 
@@ -14,29 +5,21 @@ use bytes::Bytes;
 
 use super::value::StoredValue;
 
-/// 对一个键执行了与其类型不符的操作。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("key holds a value of another type")]
 pub struct WrongType;
 
-/// 存储的哈希器。
-///
-/// `foldhash` 比 std 的 SipHash-1-3 快得多，而这个负载每个请求至少查表一次。
-///
-/// 代价：`foldhash::fast` 不抗 HashDoS——Redis 用带随机种子的 SipHash-1-2 正是
-/// 为此。面向不可信客户端时换成 `foldhash::quality::RandomState` 或 SipHash 是
-/// 单行改动，做成类型别名就是为了留这条路。
+/// `foldhash::fast` 为速度放弃了 HashDoS 抗性；面向不可信客户端时换成
+/// `foldhash::quality::RandomState` 或 SipHash。
 type StoreHasher = foldhash::fast::RandomState;
 
-/// 单线程键值存储。只存在于 [`Engine`](super::Engine) 之内，经原子单元操作。
+/// 写入方法只接受 `&[u8]` 并自行拷贝，存储绝不引用接收缓冲：否则一个小 value 就能把
+/// 整块 provided buffer 永久钉住。
 #[derive(Debug)]
 pub struct KeyValueStore {
     entries: HashMap<Bytes, StoredValue, StoreHasher>,
-    /// 自上次交接以来新建的列表键。
-    ///
-    /// 等待者只会等在登记时不存在的键上：空列表即删除，列表存在就一定弹得出，
-    /// 不会走到登记。所以列表被新建是唤醒等待者的充要时机，任何产生列表的操作
-    /// 都因此自动触发交接。
+    /// 空列表即删除，等待者只会等在登记时不存在的键上，所以新建列表是唤醒等待者的
+    /// 充要时机。
     created_lists: Vec<Bytes>,
 }
 
@@ -48,17 +31,10 @@ impl KeyValueStore {
         }
     }
 
-    /// 当前键的个数。
     pub fn key_count(&self) -> usize {
         self.entries.len()
     }
 
-    // --- string 类型 --------------------------------------------------------
-
-    /// 读 string。键不存在返回 `Ok(None)`，键存在但不是 string 返回 `Err`。
-    ///
-    /// 按 `&[u8]` 查询依赖 `Bytes: Borrow<[u8]>`，因此未命中的读取不产生任何
-    /// 分配。
     pub fn get(&self, key: &[u8]) -> Result<Option<&[u8]>, WrongType> {
         match self.entries.get(key) {
             None => Ok(None),
@@ -67,11 +43,9 @@ impl KeyValueStore {
         }
     }
 
-    /// 写 string。已有值（含 list）一律被覆盖，与 Redis 一致。
     pub fn set(&mut self, key: &[u8], value: &[u8]) {
         let value = StoredValue::ByteString(Bytes::copy_from_slice(value));
-        // 覆盖既有键时不重新分配键。`entry` API 要求 owned 键，会导致无条件
-        // 拷贝；代价是未命中时多算一次哈希，换 `hashbrown::HashTable` 可消除。
+        // 不用 `entry`：它要求 owned 键，覆盖既有键时也会拷贝键。
         match self.entries.get_mut(key) {
             Some(existing) => *existing = value,
             None => {
@@ -80,16 +54,10 @@ impl KeyValueStore {
         }
     }
 
-    /// 删除一个键。返回该键此前是否存在。
     pub fn delete(&mut self, key: &[u8]) -> bool {
         self.entries.remove(key).is_some()
     }
 
-    // --- list 类型 ----------------------------------------------------------
-
-    /// 在列表尾部追加。返回追加之后列表的长度。
-    ///
-    /// 键不存在时按 Redis 语义创建空列表再追加。
     pub fn push_back(
         &mut self,
         key: &[u8],
@@ -120,9 +88,7 @@ impl KeyValueStore {
         Ok(list.len())
     }
 
-    /// 弹出列表队首。列表为空或键不存在返回 `Ok(None)`。
-    ///
-    /// 弹空后删除该键：Redis 里不存在空列表，这直接影响删除的返回值。
+    /// 弹空后删除该键：Redis 里不存在空列表。
     pub fn pop_front(&mut self, key: &[u8]) -> Result<Option<Bytes>, WrongType> {
         let Some(entry) = self.entries.get_mut(key) else {
             return Ok(None);
@@ -138,7 +104,6 @@ impl KeyValueStore {
         Ok(popped)
     }
 
-    /// 列表长度。键不存在返回 `Ok(0)`，非列表返回 `Err`。
     pub fn list_length(&self, key: &[u8]) -> Result<usize, WrongType> {
         match self.entries.get(key) {
             None => Ok(0),
@@ -147,10 +112,6 @@ impl KeyValueStore {
         }
     }
 
-    // --- 交接 ---------------------------------------------------------------
-
-    /// 取走新建列表的记录。交接完用 [`recycle_created_lists`](Self::recycle_created_lists)
-    /// 还回来，复用容量。
     pub(super) fn take_created_lists(&mut self) -> Vec<Bytes> {
         std::mem::take(&mut self.created_lists)
     }

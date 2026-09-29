@@ -1,25 +1,18 @@
-//! 单连接的会话状态。
-
 use super::command::{Borrowed, Command, Owned};
 use super::reply::ErrorReply;
 use crate::config::BackpressureLimits;
 
-/// 事务状态错误。
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum TransactionError {
-    /// `EXEC` 或 `DISCARD` 时并不在事务里。
     #[error("{command} without MULTI")]
     NotInTransaction { command: &'static str },
 
-    /// 事务里又发了 `MULTI`。
     #[error("MULTI calls can not be nested")]
     Nested,
 
-    /// 事务排队期间有命令出错，`EXEC` 因此被拒绝。
     #[error("Transaction discarded because of previous errors.")]
     Aborted,
 
-    /// 事务队列超过 [`BackpressureLimits`] 的上限。
     #[error("transaction queue limit reached")]
     QueueFull,
 }
@@ -33,30 +26,24 @@ impl ErrorReply for TransactionError {
     }
 }
 
-/// 单连接的会话状态。
 #[derive(Debug)]
 pub struct Session {
-    /// 分配给这条连接的编号，`HELLO` 要回给客户端。
     client_id: u64,
     queue_limits: QueueLimits,
-    /// `MULTI` 之后的事务队列；`None` 表示不在事务里，命令立即执行。
     transaction: Option<TransactionQueue>,
 }
 
-/// 事务队列的上限（条目数 / 字节数）。
 #[derive(Debug, Clone, Copy)]
 struct QueueLimits {
     commands: usize,
     bytes: usize,
 }
 
-/// `MULTI` 之后排队等待 `EXEC` 的命令。
 #[derive(Debug)]
 pub struct TransactionQueue {
     commands: Vec<Command<Owned>>,
     queued_bytes: usize,
     limits: QueueLimits,
-    /// 排队期间有命令被拒，`EXEC` 必须整体拒绝。
     aborted: bool,
 }
 
@@ -76,12 +63,10 @@ impl Session {
         self.client_id
     }
 
-    /// 在事务里时交出事务队列：命令应当排队而不是立即执行。
     pub fn queue(&mut self) -> Option<&mut TransactionQueue> {
         self.transaction.as_mut()
     }
 
-    /// `MULTI`
     pub fn begin_transaction(&mut self) -> Result<(), TransactionError> {
         if self.transaction.is_some() {
             return Err(TransactionError::Nested);
@@ -95,7 +80,6 @@ impl Session {
         Ok(())
     }
 
-    /// `EXEC`：取出排队的命令，会话回到非事务状态。
     pub fn commit_transaction(&mut self) -> Result<Vec<Command<Owned>>, TransactionError> {
         match self.transaction.take() {
             None => Err(TransactionError::NotInTransaction { command: "EXEC" }),
@@ -104,7 +88,6 @@ impl Session {
         }
     }
 
-    /// `DISCARD`
     pub fn discard_transaction(&mut self) -> Result<(), TransactionError> {
         match self.transaction.take() {
             None => Err(TransactionError::NotInTransaction { command: "DISCARD" }),
@@ -114,11 +97,7 @@ impl Session {
 }
 
 impl TransactionQueue {
-    /// 把一条命令排进队列。
-    ///
-    /// 命令拷贝成拥有所有权的形式：请求帧借用的是输入缓冲，而排队的命令要活到
-    /// `EXEC`，那时缓冲早已归还（crate 根文档不变量 4）。超限时中止事务而不只是
-    /// 回错误：截断的事务比拒绝执行的事务危险得多。
+    /// 超限时中止整个事务：截断执行比整体拒绝危险得多。
     pub fn push(&mut self, command: Command<Borrowed<'_>>) -> Result<(), TransactionError> {
         let size = command.payload_len();
         if self.commands.len() >= self.limits.commands
@@ -133,7 +112,7 @@ impl TransactionQueue {
         Ok(())
     }
 
-    /// 排队期间有命令被拒：`EXEC` 必须整体拒绝，而不是执行剩下那些。
+    /// 排队期间有命令被拒时，`EXEC` 必须整体拒绝（Redis 语义）。
     pub fn abort(&mut self) {
         self.aborted = true;
     }
@@ -231,7 +210,6 @@ mod tests {
 
     #[test]
     fn a_queueing_error_aborts_the_whole_transaction() {
-        // Redis 语义：排队期出过错的事务必须整体拒绝，而不是执行剩下那些。
         let mut session = session();
         session.begin_transaction().unwrap();
         let queue = session.queue().unwrap();
@@ -283,7 +261,6 @@ mod tests {
 
     #[test]
     fn queued_commands_are_owned_copies() {
-        // 请求帧借用的是输入缓冲，排队的命令必须活到 EXEC。
         let mut session = session();
         session.begin_transaction().unwrap();
         {

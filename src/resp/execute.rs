@@ -1,5 +1,3 @@
-//! 请求处理：解析、事务排队、执行、回复。
-
 use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -15,19 +13,13 @@ use super::session::{Session, TransactionError};
 use super::wire::{RequestFrame, ResponseEncoder, SUPPORTED_PROTOCOL_VERSION};
 use crate::engine::{BlockingPop, Engine, KeyValueStore, PopOrWait};
 
-/// 一条请求处理完之后的状态。
 pub enum Handled {
-    /// 回复已经写出。
     Replied,
-    /// 回复要等 [`Suspended`] 完成才能写。
-    ///
-    /// 挂起可能持续任意久，而请求帧活不过它所属的那一批处理（crate 根文档不变量
-    /// 4），所以挂起只带着拥有所有权的数据交回调用方，由它在帧处理之外等待。等待
-    /// 期间该连接的后续请求不能处理，否则回复会乱序。
+    /// 挂起只携带拥有所有权的数据，由调用方在帧处理之外等待；等待期间不得处理该连接
+    /// 的后续请求，否则回复乱序。
     Suspended(Suspended),
 }
 
-/// 挂起中的请求：`BLPOP` 在空列表上等元素或等超时。
 pub struct Suspended {
     blocking: BlockingPop,
 }
@@ -46,10 +38,8 @@ impl Future for Suspended {
     }
 }
 
-/// 挂起结束后要写的回复。
 pub struct DeferredReply {
     key: Bytes,
-    /// `None` 是超时。
     element: Option<Bytes>,
 }
 
@@ -62,7 +52,6 @@ impl DeferredReply {
     }
 }
 
-/// 处理一条请求。
 pub fn handle_request(
     frame: &RequestFrame<'_>,
     session: &mut Session,
@@ -95,7 +84,6 @@ pub fn handle_request(
     execute_now(command, session.client_id(), engine, sink)
 }
 
-/// 在事务之外执行一条命令。
 fn execute_now(
     command: Command<Borrowed<'_>>,
     client_id: u64,
@@ -103,8 +91,8 @@ fn execute_now(
     sink: &impl ReplySink,
 ) -> Handled {
     match command {
-        // `BLPOP` 是唯一可能挂起的命令，必须在创建 encoder 之前判定——挂起时
-        // 不写任何回复，而 `ResponseEncoder` 要求恰好写一个顶层值。
+        // 挂起必须在创建 encoder 之前判定：挂起时不写回复，而 encoder 要求恰好
+        // 一个顶层值。
         Command::PopFrontBlocking { key, timeout } => {
             match engine.pop_front_or_wait(key, timeout.deadline_from(Instant::now())) {
                 Err(_) => sink.reply(write_wrong_type),
@@ -127,7 +115,6 @@ fn execute_now(
     }
 }
 
-/// `MULTI` / `EXEC` / `DISCARD`：即使在排队期也立即执行。
 fn control_transaction(
     control: TransactionControl,
     session: &mut Session,
@@ -144,7 +131,6 @@ fn control_transaction(
     }
 }
 
-/// `EXEC`：整个事务作为一个原子单元执行，整体作为一个数组回复。
 fn commit(queued: &[Command<Owned>], client_id: u64, engine: &Engine, sink: &impl ReplySink) {
     engine.atomically(|store| {
         sink.reply(|encoder| {
@@ -156,7 +142,6 @@ fn commit(queued: &[Command<Owned>], client_id: u64, engine: &Engine, sink: &imp
     });
 }
 
-/// 把 `Result<(), TransactionError>` 变成 `+OK` 或错误回复。
 fn report(sink: &impl ReplySink, outcome: Result<(), TransactionError>) {
     match outcome {
         Ok(()) => sink.reply(|encoder| encoder.simple_string("OK")),
@@ -164,10 +149,7 @@ fn report(sink: &impl ReplySink, outcome: Result<(), TransactionError>) {
     }
 }
 
-/// 在一个原子单元里执行一条命令。
-///
-/// `BLPOP` 在这里按**立即语义**处理（空列表回 null），这正是 Redis 对事务内
-/// `BLPOP` 的要求：事务里不能阻塞，否则整个服务会被一条命令卡住。
+/// `BLPOP` 在此按立即语义执行（空列表回 null）：Redis 规定事务内不阻塞。
 fn execute<P: Payload>(
     command: &Command<P>,
     store: &mut KeyValueStore,
@@ -199,7 +181,6 @@ fn execute<P: Payload>(
         }
 
         Command::SetMany { pairs } => {
-            // 参数个数在解析时已保证为正偶数。
             for [key, value] in pairs.as_ref().as_chunks::<2>().0 {
                 store.set(key.as_ref(), value.as_ref());
             }
@@ -244,14 +225,12 @@ fn execute<P: Payload>(
     }
 }
 
-/// `BLPOP` 成功时的回复：`[键, 元素]`。
 fn write_popped(encoder: &mut ResponseEncoder<'_>, key: &[u8], element: &[u8]) {
     encoder.array_header(2);
     encoder.bulk_string(key);
     encoder.bulk_string(element);
 }
 
-/// `HELLO` 的回复：服务端信息映射。
 fn write_hello(encoder: &mut ResponseEncoder<'_>, client_id: u64) {
     encoder.map_header(7);
     encoder.bulk_string(b"server");
@@ -270,7 +249,6 @@ fn write_hello(encoder: &mut ResponseEncoder<'_>, client_id: u64) {
     encoder.array_header(0);
 }
 
-/// 键上的值类型与命令不符。
 fn write_wrong_type(encoder: &mut ResponseEncoder<'_>) {
     encoder.error(
         "WRONGTYPE",
@@ -293,7 +271,6 @@ mod tests {
     use crate::resp::{ReplySink, Session};
     use crate::runtime::executor::{run_ready_tasks, spawn};
 
-    /// 把回复攒在内存里。
     #[derive(Default)]
     struct TestSink(RefCell<BytesMut>);
 
@@ -315,7 +292,7 @@ mod tests {
         sink: TestSink,
     }
 
-    /// 另一个客户端阻塞弹出的结果：外层 `None` 表示还在等。
+    /// 外层 `None` 表示还在等。
     type Received = Rc<RefCell<Option<Option<Bytes>>>>;
 
     impl Harness {
@@ -331,7 +308,6 @@ mod tests {
             }
         }
 
-        /// 执行 `"SET key value"` 这样的命令，返回写出的回复字节。
         #[track_caller]
         fn run(&mut self, request: &str) -> Vec<u8> {
             assert!(
@@ -341,7 +317,6 @@ mod tests {
             self.sink.take()
         }
 
-        /// 把 `"SET key value"` 编码成请求帧交给 [`handle_request`]。
         #[track_caller]
         fn handle(&mut self, request: &str) -> Handled {
             let words: Vec<&str> = request.split(' ').collect();
@@ -366,7 +341,6 @@ mod tests {
             handled
         }
 
-        /// 让另一个客户端在空列表 `key` 上阻塞。
         fn block_another_client(&self, key: &[u8]) -> Received {
             let Ok(PopOrWait::Wait(blocking)) = self.engine.pop_front_or_wait(key, None) else {
                 panic!("列表应当为空")
@@ -381,8 +355,6 @@ mod tests {
             received
         }
     }
-
-    // --- string ---------------------------------------------------------
 
     #[test]
     fn get_and_set() {
@@ -408,7 +380,6 @@ mod tests {
         harness.run("SET hit value");
         harness.run("RPUSH list a");
 
-        // Redis 的 MGET 对类型不符的键回 null 而不是报错。
         assert_eq!(
             harness.run("MGET hit absent list"),
             b"*3\r\n$5\r\nvalue\r\n_\r\n_\r\n"
@@ -429,8 +400,6 @@ mod tests {
         assert_eq!(harness.run("DEL a b absent"), b":2\r\n");
         assert_eq!(harness.run("DEL a"), b":0\r\n");
     }
-
-    // --- list -----------------------------------------------------------
 
     #[test]
     fn rpush_reports_the_new_length_and_lpop_drains_in_order() {
@@ -499,8 +468,6 @@ mod tests {
         assert_eq!(harness.sink.take(), b"*2\r\n$4\r\nlist\r\n$1\r\na\r\n");
     }
 
-    // --- 连接命令 --------------------------------------------------------
-
     #[test]
     fn ping_with_and_without_a_message() {
         let mut harness = Harness::new();
@@ -517,8 +484,6 @@ mod tests {
         assert!(reply.windows(4).any(|w| w == b":3\r\n"));
         assert!(reply.windows(5).any(|w| w == b":42\r\n"), "客户端编号");
     }
-
-    // --- 事务 ------------------------------------------------------------
 
     #[test]
     fn multi_queues_then_exec_replays_in_order() {
@@ -588,8 +553,6 @@ mod tests {
 
     #[test]
     fn blpop_inside_a_transaction_does_not_block() {
-        // 事务里不能阻塞，否则一条命令就能把整个服务卡住。Redis 让它退化成
-        // 立即返回 null。
         let mut harness = Harness::new();
         harness.run("MULTI");
         assert_eq!(harness.run("BLPOP list 0"), b"+QUEUED\r\n");
@@ -598,8 +561,6 @@ mod tests {
 
     #[test]
     fn a_transaction_sees_its_own_push_before_blocked_clients_do() {
-        // 交接必须推迟到整个 EXEC 结束：否则阻塞的客户端会抢在事务自己的
-        // LPOP 之前拿到元素。
         let harness = &mut Harness::new();
         let popped = harness.block_another_client(b"list");
 

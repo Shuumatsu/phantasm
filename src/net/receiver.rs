@@ -1,5 +1,3 @@
-//! 连接的接收端。
-
 use std::io;
 
 use io_uring::opcode;
@@ -7,23 +5,11 @@ use io_uring::opcode;
 use super::{TcpStream, file_descriptor};
 use crate::runtime::uring::{self, MultiShot, ProvidedBuffer, ResultKind};
 
-/// 一条连接的接收端。
-///
-/// 一次提交持续接收：数据到达时内核从共享的 provided buffer 池里取一块写入，
-/// 每块交出一份 [`ProvidedBuffer`] 租约。底层多发操作会因三种原因停下，这里都
-/// 自动恢复，调用方只看到一条连续的字节流：
-///
-/// * 待取 buffer 达到阈值（读取任务暂停期间数据仍在到达），reactor 取消了操作；
-/// * 池耗尽（`ENOBUFS`）；
-/// * 内核主动结束（例如完成队列溢出）。
-///
-/// 每次提交接收前都经过池的水位闸门，按 FIFO 等待；已收到的事件照常取出。
-/// 停下期间没取走的数据留在 socket 缓冲里，不会丢失或乱序。
+/// 多发接收因待取 buffer 达到阈值被取消、池耗尽（`ENOBUFS`）或被内核结束后，下次接收时
+/// 经过池的水位闸门重新提交。停下期间的数据留在 socket 缓冲里，调用方看到的字节流连续。
 pub struct Receiver<'stream> {
     stream: &'stream TcpStream,
-    /// 待取 buffer 的阈值：已到达、还没取走的 buffer 达到这个数，reactor 就取消接收。
     unclaimed_buffer_threshold: usize,
-    /// `None` 表示下次接收前要（重新）提交。
     operation: Option<MultiShot>,
 }
 
@@ -36,10 +22,7 @@ impl<'stream> Receiver<'stream> {
         }
     }
 
-    /// 取下一块数据。`Ok(None)` 表示对端已关闭写方向。
-    ///
-    /// 取消安全：future 完成之前被 drop 不丢数据，到达的事件留在队列里，下次接收
-    /// 照常取出。
+    /// `Ok(None)` 表示对端已关闭写方向。取消安全：drop 未完成的 future 不丢数据。
     pub async fn receive(&mut self) -> io::Result<Option<ProvidedBuffer>> {
         loop {
             let operation = match self.operation {
@@ -51,7 +34,6 @@ impl<'stream> Receiver<'stream> {
                 }
             };
             let Some(event) = operation.next_event().await else {
-                // 操作已经结束且事件已经取尽。
                 self.operation = None;
                 continue;
             };
@@ -64,7 +46,7 @@ impl<'stream> Receiver<'stream> {
                     });
                 }
                 Err(error) => match error.raw_os_error() {
-                    // 背压取消。之前收到的数据都已取出，操作随即结束。
+                    // 阈值触发的取消，下一轮重新提交。
                     Some(libc::ECANCELED) => {}
                     Some(libc::ENOBUFS) => {
                         tracing::debug!("provided buffer 池耗尽，等待归还");
@@ -81,8 +63,8 @@ fn arm(stream: &TcpStream, unclaimed_buffer_threshold: usize) -> MultiShot {
     let socket = stream.lease();
     let entry =
         opcode::RecvMulti::new(file_descriptor(&socket), uring::PROVIDED_BUFFER_GROUP).build();
-    // SAFETY: 选 buffer 的接收不引用调用方内存，数据只落进 reactor 持有的池；fd 由随
-    // 操作保留的租约保持打开；非负结果是字节数。
+    // SAFETY: 数据只落进 provided buffer 池，不引用用户内存；fd 由随操作保留的租约
+    // 保持打开；非负结果是字节数。
     unsafe {
         uring::start_multi_shot(
             entry,

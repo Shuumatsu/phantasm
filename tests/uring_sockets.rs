@@ -1,8 +1,3 @@
-//! `net` 层在真实 io_uring 上的端到端测试。
-//!
-//! 客户端一侧用 `std::net` 的阻塞套接字跑在单独的 OS 线程上——被测的是服务端
-//! 路径，客户端越简单越好。
-
 use std::future::{Future, poll_fn};
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr};
@@ -21,7 +16,6 @@ use phantasm::runtime::timers::sleep_until;
 use phantasm::runtime::uring::{provided_buffers_in_use, tracked_operation_count};
 use socket2::{Domain, Socket, Type};
 
-/// 测试里不关心背压时给的待取阈值。
 const UNBOUNDED: usize = usize::MAX;
 
 fn loopback() -> SocketAddr {
@@ -32,7 +26,6 @@ fn event_loop() -> EventLoop {
     EventLoop::new(&IoUringConfig::default()).expect("内核需要 SINGLE_ISSUER + DEFER_TASKRUN")
 }
 
-/// 用一个小缓冲池建事件循环，好让池耗尽、跨 buffer 这些路径容易触发。
 fn event_loop_with_pool(buffer_count: u16, buffer_size: usize) -> EventLoop {
     EventLoop::new(&IoUringConfig {
         provided_buffer_count: buffer_count,
@@ -42,12 +35,11 @@ fn event_loop_with_pool(buffer_count: u16, buffer_size: usize) -> EventLoop {
     .expect("合法的缓冲池尺寸")
 }
 
-/// 周期取素数，数据在 buffer 边界处错位或乱序都能被比对出来。
+/// 周期取素数，跨 buffer 的错位或乱序都能比对出来。
 fn patterned(len: usize) -> Vec<u8> {
     (0..len).map(|index| (index % 251) as u8).collect()
 }
 
-/// 连上 `address`，写完 `payload` 后关闭写方向，再一直读到服务端关闭。
 fn send_then_await_close(address: SocketAddr, payload: Vec<u8>) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let mut connection = std::net::TcpStream::connect(address).unwrap();
@@ -62,14 +54,12 @@ fn send_then_await_close(address: SocketAddr, payload: Vec<u8>) -> thread::JoinH
     })
 }
 
-/// 收到对端关闭为止，把所有数据拼起来。
 async fn receive_to_end(receiver: &mut Receiver<'_>, collected: &mut Vec<u8>) {
     while let Some(buffer) = receiver.receive().await.unwrap() {
         collected.extend_from_slice(&buffer);
     }
 }
 
-/// 反复让出直到 `condition` 成立，超过轮数上限就失败。
 async fn spin_until(condition: impl Fn() -> bool) {
     for _ in 0..10_000 {
         if condition() {
@@ -80,16 +70,13 @@ async fn spin_until(condition: impl Fn() -> bool) {
     panic!("等待的条件始终没有成立");
 }
 
-/// 接受一条连接，撤掉接受端并等它的多发 accept 退场，此后登记的操作只属于这条
-/// 连接。
+/// 接受一条连接并等多发 accept 退场，此后登记的操作只属于这条连接。
 async fn accept_one(listener: TcpListener) -> TcpStream {
     let stream = listener.acceptor(UNBOUNDED).accept().await.unwrap();
     spin_until(|| tracked_operation_count() == 0).await;
     stream
 }
 
-/// 依次连上 `address`，第 `index` 条连接发出一个字节 `index`。连接在返回前都已
-/// 进入 backlog。
 fn connect_numbered(address: SocketAddr, count: u8) -> Vec<std::net::TcpStream> {
     (0..count)
         .map(|index| {
@@ -100,7 +87,6 @@ fn connect_numbered(address: SocketAddr, count: u8) -> Vec<std::net::TcpStream> 
         .collect()
 }
 
-/// 读出客户端在连接上发来的编号。
 async fn read_number(stream: &TcpStream) -> u8 {
     let buffer = stream.receiver(UNBOUNDED).receive().await.unwrap().unwrap();
     assert_eq!(buffer.len(), 1);
@@ -111,7 +97,7 @@ async fn sleep_for(duration: Duration) {
     sleep_until(Instant::now() + duration).await;
 }
 
-/// 以 4 KiB 的接收缓冲连上 `address`：不读的话，服务端的发送很快就会卡住。
+/// 客户端不读时，服务端的发送很快卡在内核里。
 fn connect_with_a_small_receive_buffer(address: SocketAddr) -> std::net::TcpStream {
     let socket = Socket::new(Domain::for_address(address), Type::STREAM, None).unwrap();
     socket.set_recv_buffer_size(4096).unwrap();
@@ -119,7 +105,6 @@ fn connect_with_a_small_receive_buffer(address: SocketAddr) -> std::net::TcpStre
     socket.into()
 }
 
-/// 读到服务端关闭为止，返回读到的全部字节。
 fn read_until_closed(connection: &mut std::net::TcpStream) -> Vec<u8> {
     connection
         .set_read_timeout(Some(Duration::from_secs(5)))
@@ -173,7 +158,7 @@ fn one_submission_keeps_receiving() {
     let client = thread::spawn(move || {
         let mut connection = std::net::TcpStream::connect(address).unwrap();
         connection.write_all(b"first").unwrap();
-        // 等服务端确认收到之后再发第二段，保证两段是两次独立的投递。
+        // 等服务端确认后再发第二段，保证是两次独立的投递。
         connection.read_exact(&mut [0_u8; 1]).unwrap();
         connection.write_all(b"second").unwrap();
     });
@@ -236,7 +221,7 @@ fn a_stalled_acceptor_stops_accepting_at_its_unclaimed_threshold() {
     let address = listener.local_address();
     let first = std::net::TcpStream::connect(address).unwrap();
 
-    // 调用方停止取连接之后，连接一条一条地到达。
+    // 连接在接受端停止取用之后逐条到达。
     let late_clients = thread::spawn(move || {
         (0..LATE_COUNT)
             .map(|index| {
@@ -281,13 +266,11 @@ fn a_stalled_acceptor_stops_accepting_at_its_unclaimed_threshold() {
 fn dropping_an_acceptor_closes_connections_it_has_not_handed_out() {
     let listener = TcpListener::bind(loopback(), 128).unwrap();
     let address = listener.local_address();
-    // 客户端不发数据：关闭时接收缓冲里有未读数据的话，内核发的是 RST 而不是 FIN。
+    // 客户端不发数据：接收缓冲里留有未读数据时，关闭发出的是 RST 而不是 FIN。
     let mut clients: Vec<_> = (0..2)
         .map(|_| std::net::TcpStream::connect(address).unwrap())
         .collect();
 
-    // 监听套接字随接受端关闭。已接受、留在待取队列的连接，客户端读到 FIN；仍在
-    // backlog 的连接收到 RST。
     event_loop()
         .block_on(async move {
             let mut acceptor = listener.acceptor(UNBOUNDED);
@@ -361,8 +344,6 @@ fn dropping_a_receiver_cancels_its_operation_and_releases_the_socket() {
             assert_eq!(&receiver.receive().await.unwrap().unwrap()[..], b"hello");
             assert_eq!(tracked_operation_count(), 1);
 
-            // 多发接收在飞时内核持有 socket 的引用，不取消的话 close 不会真正
-            // 关闭连接，客户端会一直等下去。
             drop(receiver);
             drop(stream);
             spin_until(|| tracked_operation_count() == 0).await;
@@ -380,7 +361,7 @@ fn a_lagging_reader_stops_receiving_at_its_unclaimed_threshold() {
 
     let listener = TcpListener::bind(loopback(), 128).unwrap();
     let address = listener.local_address();
-    // 远超整个池能装下的量：没有单连接阈值的话，这一条连接会把池吃光。
+    // 远超整个池的容量：没有单连接阈值，这一条连接就会把池吃光。
     let payload = patterned(1 << 20);
     let client = send_then_await_close(address, payload.clone());
 
@@ -391,7 +372,6 @@ fn a_lagging_reader_stops_receiving_at_its_unclaimed_threshold() {
             let mut collected = Vec::new();
             collected.extend_from_slice(&receiver.receive().await.unwrap().unwrap());
 
-            // 读取任务"暂停"一段时间，数据仍在不断到达。
             sleep_for(Duration::from_millis(100)).await;
             let held = provided_buffers_in_use();
             assert!(
@@ -426,7 +406,7 @@ fn an_exhausted_pool_parks_the_receiver_until_buffers_return() {
             let stream = accept_one(listener).await;
             let mut receiver = stream.receiver(UNBOUNDED);
 
-            // 租走整个池。之后到达的数据让内核回 ENOBUFS，多发接收随之终止。
+            // 租走整个池：之后到达的数据让内核回 ENOBUFS，多发接收随之终止。
             let mut held = Vec::new();
             for _ in 0..BUFFER_COUNT {
                 held.push(receiver.receive().await.unwrap().unwrap());
@@ -489,8 +469,6 @@ fn connections_are_served_concurrently_by_separate_tasks() {
     let listener = TcpListener::bind(loopback(), 128).unwrap();
     let address = listener.local_address();
 
-    // 所有客户端先全部写完再全部读，因此服务端必须真正并发——顺序处理会死锁在
-    // 第一个连接上等一份永不到来的数据。
     let clients: Vec<_> = (0..CONNECTION_COUNT)
         .map(|index| {
             thread::spawn(move || {
@@ -575,7 +553,6 @@ fn dropping_a_send_stuck_in_the_kernel_writes_nothing_more() {
             let stream = accept_one(listener).await;
             let chunk = Bytes::from(vec![0_u8; CHUNK_LENGTH]);
             let mut sent = 0;
-            // 客户端不读，发送迟早卡在内核里等缓冲空间。
             let stuck = loop {
                 let mut sending = Box::pin(stream.send(chunk.clone()));
                 let mut timeout = Box::pin(sleep_for(Duration::from_millis(200)));

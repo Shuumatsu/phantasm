@@ -1,7 +1,3 @@
-//! io_uring 专属层。
-//!
-//! 模块名用 `uring` 而不是 `io_uring`，以免与同名 crate 混淆。
-
 mod completion;
 mod multi_shot;
 mod operation_table;

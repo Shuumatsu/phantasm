@@ -1,7 +1,4 @@
-//! 数据模型与执行语义。
-//!
-//! 只认识键、值和对它们的操作：不认识命令名，也不认识 RESP。单线程独占，因此
-//! 没有任何锁。
+//! 只认识键、值与其上的操作，不认识命令名与 RESP。
 
 mod store;
 mod value;
@@ -17,21 +14,13 @@ pub use store::{KeyValueStore, WrongType};
 pub use waiters::BlockingPop;
 use waiters::ListWaiters;
 
-/// 所有连接共享的存储与阻塞等待者。
-///
-/// 单线程独占，所以 `RefCell` 的借用只要不跨越 await 就绝不会冲突——而原子单元
-/// 全程没有 await 点。跨 await 持有借用由 `clippy::await_holding_refcell_ref`
-/// 挡住（见 `Cargo.toml`）。
 pub struct Engine {
     store: RefCell<KeyValueStore>,
     waiters: Rc<RefCell<ListWaiters>>,
 }
 
-/// [`Engine::pop_front_or_wait`] 的结果。
 pub enum PopOrWait {
-    /// 列表非空，已弹出队首。
     Popped(Bytes),
-    /// 列表为空，已登记为等待者。
     Wait(BlockingPop),
 }
 
@@ -43,13 +32,10 @@ impl Engine {
         }
     }
 
-    /// 执行一个原子单元：单条命令，或整个事务。
+    /// 原子单元是单条命令或整个事务，原子性来自单元内没有 await 点。
     ///
-    /// 单元内没有 await 点，别的客户端插不进来，原子性是免费的。`R` 不能借用
-    /// 存储，读出的数据要在 `run` 里就地用掉（编码进响应），因此是零拷贝。
-    ///
-    /// 单元结束后，把单元内新建的列表交给阻塞的等待者。交接必须等整个单元结束：
-    /// 单元先追加、再弹出同一个列表时，自己的弹出必须先拿到元素。
+    /// 新建列表要等整个单元结束才交给等待者：单元先追加、再弹出同一列表时，自己的
+    /// 弹出必须先拿到元素。
     pub fn atomically<R>(&self, run: impl FnOnce(&mut KeyValueStore) -> R) -> R {
         let mut store = self.store.borrow_mut();
         let result = run(&mut store);
@@ -66,10 +52,6 @@ impl Engine {
         result
     }
 
-    /// 弹出队首；列表为空时登记为等待者，`deadline` 为 `None` 表示一直等。
-    ///
-    /// 判空与登记在同一次调用里完成。两者之间若插进一次新建列表，交接时它还没
-    /// 登记，登记后又再没有新建来唤醒它，它会对着非空列表一直等。
     pub fn pop_front_or_wait(
         &self,
         key: &[u8],
@@ -98,10 +80,9 @@ mod tests {
     use super::{Engine, PopOrWait, WrongType};
     use crate::runtime::executor::{run_ready_tasks, spawn};
 
-    /// 等待者拿到的结果：外层 `None` 表示还在等。
+    /// 外层 `None` 表示还在等。
     type Received = Rc<RefCell<Option<Option<Bytes>>>>;
 
-    /// 在空列表 `key` 上阻塞一个等待者。
     fn block(engine: &Engine, key: &[u8]) -> Received {
         let Ok(PopOrWait::Wait(blocking)) = engine.pop_front_or_wait(key, None) else {
             panic!("列表应当为空")

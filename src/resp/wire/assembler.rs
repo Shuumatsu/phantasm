@@ -1,5 +1,3 @@
-//! 把陆续到达的字节拼装成请求帧。
-
 use std::ops::ControlFlow;
 
 use bytes::BytesMut;
@@ -7,21 +5,10 @@ use bytes::BytesMut;
 use super::error::ProtocolError;
 use super::request::{RequestFrame, RequestFrameScanner, ScanOutcome};
 
-/// 每个连接一个：持有帧定界器和已到达、还没处理的字节。
-///
-/// 两条路径：
-///
-/// * 没有未处理字节（绝大多数情况）时帧直接借用 `arrived`，即直接借用 io_uring 的
-///   provided buffer，零拷贝。成立的前提是 [`RequestFrame`] 的生命周期参数——
-///   帧不可能比 `arrived` 活得更久，buffer 处理完即可归还缓冲池。
-/// * 有未处理字节时，先把 `arrived` 拼到它们后面再解析。
 #[derive(Debug)]
 pub struct RequestAssembler {
     scanner: RequestFrameScanner,
-    /// 已到达、还没处理的字节：不完整的帧尾、暂停后剩下的帧、[`stash`](Self::stash)
-    /// 收下的数据。通常为空。
     unprocessed: BytesMut,
-    /// `unprocessed` 允许涨到多大；超过就判定客户端在滥用，关连接。
     unprocessed_limit: usize,
 }
 
@@ -34,11 +21,7 @@ impl RequestAssembler {
         }
     }
 
-    /// 喂入一段新到达的字节，对其中每个完整的请求帧调用 `handle`，直到完整帧耗尽或
-    /// `handle` 要求停下。
-    ///
-    /// `handle` 返回 `Break` 时原样交回调用方，剩余字节留到下次；返回 `Continue`
-    /// 表示完整帧已全部处理。
+    /// `handle` 返回 `Break` 时停下并原样交回，剩余字节留到下次。
     pub fn accept<B, Handle>(
         &mut self,
         arrived: &[u8],
@@ -49,8 +32,7 @@ impl RequestAssembler {
     {
         if self.unprocessed.is_empty() {
             let (flow, consumed) = drive_scanner(&mut self.scanner, arrived, handle)?;
-            // 没消费完的尾巴必须拷走：`arrived` 是借来的 provided buffer，马上要
-            // 归还缓冲池。正常情况下尾巴只有几十字节。
+            // 没消费完的尾巴必须拷走：`arrived` 是借来的 provided buffer，马上要归还。
             self.stash(&arrived[consumed..])?;
             Ok(flow)
         } else {
@@ -61,7 +43,6 @@ impl RequestAssembler {
         }
     }
 
-    /// 收下一段新到达的字节，不定界也不处理，留到下次 [`accept`](Self::accept)。
     pub fn stash(&mut self, arrived: &[u8]) -> Result<(), ProtocolError> {
         if self.unprocessed.len() + arrived.len() > self.unprocessed_limit {
             return Err(ProtocolError::InputBufferLimitExceeded);
@@ -70,11 +51,7 @@ impl RequestAssembler {
         Ok(())
     }
 
-    /// 把未消费的尾巴挪到缓冲开头，复用同一块分配。
-    ///
-    /// 显式挪动而非 `Buf::advance`：后者让起始指针一路向前、可用容量随之缩小，
-    /// 何时回收取决于 `bytes` 内部的 reclaim 策略。尾巴通常极小，挪一次的代价
-    /// 换来完全可预测的容量行为。
+    /// 显式挪动而非 `Buf::advance`：容量行为不依赖 `bytes` 内部的 reclaim 策略。
     fn compact_unprocessed(&mut self, consumed: usize) {
         if consumed == 0 {
             return;
@@ -87,9 +64,6 @@ impl RequestAssembler {
     }
 }
 
-/// 在一段连续输入上反复定界，直到数据不够或 `handle` 要求停下。
-///
-/// 返回 `(handle 的决定, 已消费字节数)`。
 fn drive_scanner<B, Handle>(
     scanner: &mut RequestFrameScanner,
     input: &[u8],

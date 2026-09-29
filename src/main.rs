@@ -1,5 +1,3 @@
-//! phantasm 的可执行入口。
-
 use std::net::SocketAddr;
 
 use anyhow::Result;

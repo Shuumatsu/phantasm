@@ -1,5 +1,3 @@
-//! 阻塞弹出的等待者登记表。
-
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
@@ -13,16 +11,15 @@ use bytes::Bytes;
 use super::store::KeyValueStore;
 use crate::runtime::timers::{Sleep, sleep_until};
 
-/// 按键组织的等待队列。
-///
-/// 队列内按阻塞先后排序：Redis 语义要求最早阻塞的客户端最先拿到元素。
+/// 每个键的队列按阻塞先后排序：Redis 要求最早阻塞的客户端最先拿到元素。
 #[derive(Debug, Default)]
 pub(super) struct ListWaiters {
     by_key: HashMap<Bytes, VecDeque<Rc<ListWaiter>>>,
 }
 
 impl ListWaiters {
-    /// 登记一个等待者。调用方必须已经确认列表为空，且两者之间没有别的操作。
+    /// 调用方必须刚确认列表为空且其间没有别的操作：否则中间新建的列表交接时它尚未
+    /// 登记，之后也不会再被唤醒。
     pub(super) fn register(
         waiters: &Rc<RefCell<Self>>,
         key: &[u8],
@@ -34,7 +31,6 @@ impl ListWaiters {
             abandoned: Cell::new(false),
         });
 
-        // 阻塞路径不是热路径（客户端正在等），一次键拷贝无关紧要。
         let key = Bytes::copy_from_slice(key);
         waiters
             .borrow_mut()
@@ -51,9 +47,6 @@ impl ListWaiters {
         }
     }
 
-    /// 把 `key` 上现有的元素依次交给等待最久的客户端。
-    ///
-    /// 幂等：没有等待者或列表已空时什么也不做，重复交接同一个键无害。
     pub(super) fn hand_off(&mut self, key: &[u8], store: &mut KeyValueStore) {
         let Some(queue) = self.by_key.get_mut(key) else {
             return;
@@ -64,8 +57,7 @@ impl ListWaiters {
                 queue.pop_front();
                 continue;
             }
-            // 先确认有元素再摘等待者，否则会把元素弹出来又没人接收。
-            // 键被改成 string 时弹出报类型不符，等待者继续阻塞——与 Redis 一致。
+            // 键已不是列表时等待者继续阻塞，与 Redis 一致。
             let Ok(Some(element)) = store.pop_front(key) else {
                 break;
             };
@@ -78,7 +70,6 @@ impl ListWaiters {
         }
     }
 
-    /// 当前登记的键数。用于断言等待者不会泄漏。
     #[cfg(test)]
     pub(super) fn tracked_key_count(&self) -> usize {
         self.by_key.len()
@@ -95,16 +86,11 @@ impl ListWaiters {
     }
 }
 
-/// 一个正在等某个列表变为非空的客户端。
 #[derive(Debug)]
 struct ListWaiter {
-    /// 交接时把元素**直接**塞进这里再唤醒。
-    ///
-    /// 如果改成"唤醒后让它自己去弹出"，被唤醒的客户端会与其他客户端的弹出竞争
-    /// 同一个元素：既需要重试循环，也破坏了 FIFO 公平。
+    /// 交接时直接放入元素再唤醒：唤醒后自行弹出会与其他客户端竞争，破坏 FIFO。
     delivered: RefCell<Option<Bytes>>,
     waker: RefCell<Option<Waker>>,
-    /// 等待者已放弃（超时或连接关闭）。
     abandoned: Cell<bool>,
 }
 
@@ -118,27 +104,15 @@ impl ListWaiter {
     }
 }
 
-/// 阻塞弹出的等待 future。drop 即注销。
-///
-/// 超时直接内置而不用组合子：一个状态机比"race 两个 future"少一层，而且能明确
-/// 表达"同一时刻既送到了元素又到了超时，元素优先"这条语义。
-///
-/// # 元素可能随客户端一起消失
-///
-/// 如果元素已经交接给某个等待者、而该等待者在被轮询之前就消失了（连接断开），
-/// 元素会随之丢掉。这与 Redis 相同：`serveClientBlockedOnList` 把元素写进客户端
-/// 的输出缓冲之后，客户端断开同样会让它一起没。非事务性的阻塞弹出无法避免这个
-/// 窗口。
+/// 元素交接之后、被轮询之前客户端断开，元素随之丢失；Redis 同样如此。
 pub struct BlockingPop {
     waiters: Rc<RefCell<ListWaiters>>,
     key: Bytes,
     waiter: Rc<ListWaiter>,
-    /// `None` 表示一直等。
     deadline: Option<Sleep>,
 }
 
 impl BlockingPop {
-    /// 等在哪个键上。
     pub fn key(&self) -> &Bytes {
         &self.key
     }
@@ -151,7 +125,7 @@ impl Future for BlockingPop {
     fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
 
-        // 先看有没有送到，再看超时：同一时刻两者都成立时元素优先。
+        // 送达优先于超时：元素已从列表取走。
         if let Some(element) = this.waiter.delivered.borrow_mut().take() {
             return Poll::Ready(Some(element));
         }
@@ -168,8 +142,8 @@ impl Future for BlockingPop {
 impl Drop for BlockingPop {
     fn drop(&mut self) {
         self.waiter.abandoned.set(true);
-        // 主动摘除而不只是打标记：否则客户端反复对随机键阻塞再断开，就能让登记表
-        // 无界增长。标记仍然要打——万一这里借不到，交接时还能跳过。
+        // 主动摘除，以免反复阻塞再断开让登记表无界增长；标记仍要打，借不到时交接靠它
+        // 跳过。
         if let Ok(mut waiters) = self.waiters.try_borrow_mut() {
             waiters.remove_waiter(&self.key, &self.waiter);
         }
@@ -190,18 +164,12 @@ mod tests {
     use crate::runtime::timers::wake_expired;
 
     type Registry = Rc<RefCell<ListWaiters>>;
-    /// 各等待者拿到的结果，按恢复顺序记录。
     type Outcomes = Rc<RefCell<Vec<(&'static str, Option<Bytes>)>>>;
 
     fn registry() -> Registry {
         Registry::default()
     }
 
-    /// 启动一个阻塞等待任务。
-    ///
-    /// 任务 detach 出去，因为取消的语义要通过 drop [`BlockingPop`] 本身来测——
-    /// drop `Task` 的取消是异步的（future 要等下一轮才真正被 drop），那不是
-    /// 登记表的契约。
     fn block(
         registry: &Registry,
         outcomes: &Outcomes,
@@ -309,7 +277,6 @@ mod tests {
         let outcomes = Outcomes::default();
         let mut store = KeyValueStore::new();
 
-        // 先排在队首，再注销——读取任务放弃等待时就是这个形态。
         let abandoning = ListWaiters::register(&registry, b"list", None);
         block(&registry, &outcomes, "next", b"list", None);
         drop(abandoning);
@@ -343,7 +310,6 @@ mod tests {
     #[test]
     fn cancelled_waiters_do_not_leak_registry_entries() {
         let registry = registry();
-        // 对一堆随机键阻塞再断开——这是最容易撑爆登记表的形态。
         for index in 0..64 {
             let key = format!("key-{index}");
             drop(ListWaiters::register(&registry, key.as_bytes(), None));

@@ -1,9 +1,3 @@
-//! 请求帧的增量定界。
-//!
-//! 定界器跨多次 `recv` 记住进度：只读长度头、用算术跳过 bulk 内容，同时记下每个
-//! 参数在帧内的位置。帧完整时按位置直接切出参数，因此 N 字节输入的总扫描代价是
-//! O(N)，参数零拷贝借用输入。
-
 use std::ops::Range;
 
 use smallvec::SmallVec;
@@ -11,24 +5,16 @@ use smallvec::SmallVec;
 use super::error::ProtocolError;
 use super::integer::parse_decimal;
 
-/// 一个请求帧里最多允许的参数个数。与 Redis 的 `1024 * 1024` 一致。
 const MAX_ARGUMENT_COUNT: usize = 1024 * 1024;
 
-/// 单个 bulk string 的最大长度。对应 Redis 的 `proto-max-bulk-len`，
-/// 这里取比 Redis 默认值（512 MiB）保守得多的 64 MiB。
+/// 对应 Redis 的 `proto-max-bulk-len`，有意比其默认值（512 MiB）保守。
 pub const MAX_BULK_LENGTH: usize = 64 * 1024 * 1024;
 
-/// 栈上内联存放的参数个数。`SET key value` 连同命令名是 3 个，超出才退化成堆分配。
 const INLINE_ARGUMENT_CAPACITY: usize = 4;
 
-/// `*` 或 `$` + 最多 20 位数字 + CRLF，留余量。在此长度内找不到 CRLF 即非法输入。
+/// `*`/`$` + 至多 20 位数字 + CRLF，再留余量。
 const MAX_HEADER_LINE_LENGTH: usize = 32;
 
-/// 一个请求帧：命令名与其余参数，都是指向输入缓冲的切片。
-///
-/// 生命周期 `'input` 绑定到承载字节的缓冲（io_uring 的 provided buffer，或装配器里
-/// 未处理的字节）。编译器因此保证帧不逃逸出它所属的那一批处理，需要长期持有就必须
-/// 显式拷贝（crate 根文档不变量 4）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequestFrame<'input> {
     name: &'input [u8],
@@ -36,12 +22,10 @@ pub struct RequestFrame<'input> {
 }
 
 impl<'input> RequestFrame<'input> {
-    /// 命令名，即帧里的第一个参数。
     pub fn name(&self) -> &'input [u8] {
         self.name
     }
 
-    /// 命令名之后的参数。
     pub fn arguments(&self) -> &[&'input [u8]] {
         &self.arguments
     }
@@ -49,30 +33,22 @@ impl<'input> RequestFrame<'input> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ScanOutcome<'input> {
-    /// 输入的前 `frame_len` 个字节构成一个请求帧。
     Frame {
         frame: RequestFrame<'input>,
         frame_len: usize,
     },
-    /// 输入的前 `frame_len` 个字节是空帧（`*0` 或 `*<负数>`）。Redis 消费掉、不执行、
-    /// 不回复，照做才能守住「每请求恰好一个响应」。
-    Empty { frame_len: usize },
-    /// 还没凑出完整帧；进度已记在定界器里。
+    /// `*0` 或 `*<负数>`：与 Redis 一样消费掉、不执行、不回复。
+    Empty {
+        frame_len: usize,
+    },
     NeedMoreData,
 }
 
-/// 增量帧定界器。
-///
-/// 调用约定：每次 [`scan`](Self::scan) 传入的切片必须从"下一个待定界帧"的起点
-/// 开始。进度与参数位置都相对于当前帧起点记录，所以调用方把未消费的尾巴拷到别的
-/// 缓冲时无需做偏移换算。
+/// 每次 [`scan`](Self::scan) 的入参必须从当前帧起点开始：进度与参数位置都相对它记录。
 #[derive(Debug, Default)]
 pub(super) struct RequestFrameScanner {
     state: ScanState,
-    /// 未完成帧里已定界的字节数，相对于当前帧起点。
     scanned: usize,
-    /// 已定界参数在帧内的位置，相对于当前帧起点。
-    ///
     /// 按实际定界出的参数增长，不按数组头声明的个数预留：否则 10 字节的
     /// `*1048576\r\n` 就能撬动 16 MiB 分配。
     arguments: SmallVec<[Range<usize>; INLINE_ARGUMENT_CAPACITY]>,
@@ -80,12 +56,11 @@ pub(super) struct RequestFrameScanner {
 
 #[derive(Debug, Default, Clone, Copy)]
 enum ScanState {
-    /// 等 `*<n>\r\n`。
     #[default]
     AwaitingArrayHeader,
-    /// 数组头已读到，还有 `arguments_remaining` 个参数要定界（含即将读头的这个）。
-    AwaitingBulkHeader { arguments_remaining: usize },
-    /// bulk 头已读到，还要跳过 `body_bytes_remaining` 个字节（内容 + 尾部 CRLF）。
+    AwaitingBulkHeader {
+        arguments_remaining: usize,
+    },
     SkippingBulkBody {
         arguments_remaining: usize,
         body_bytes_remaining: usize,
@@ -129,7 +104,6 @@ impl RequestFrameScanner {
                     self.arguments.push(line.end..line.end + body_length);
                     self.state = ScanState::SkippingBulkBody {
                         arguments_remaining,
-                        // +2 是内容后面的 CRLF。
                         body_bytes_remaining: body_length + super::CRLF.len(),
                     };
                 }
@@ -140,7 +114,6 @@ impl RequestFrameScanner {
                 } => {
                     let available = input.len() - self.scanned;
                     if available < body_bytes_remaining {
-                        // 记下进度，下次不重扫已跳过的内容。
                         self.scanned += available;
                         self.state = ScanState::SkippingBulkBody {
                             arguments_remaining,
@@ -166,12 +139,11 @@ impl RequestFrameScanner {
         }
     }
 
-    /// 帧定界完成：按记下的位置切出参数，复位状态，准备定界下一帧。
     fn finish_frame<'input>(&mut self, input: &'input [u8]) -> ScanOutcome<'input> {
         let frame_len = self.scanned;
         self.state = ScanState::AwaitingArrayHeader;
         self.scanned = 0;
-        // 取走而不是清空：参数多的帧撑大的容量不随连接一直留着。
+        // 取走而非清空：参数多的帧撑大的容量不随连接一直留着。
         let arguments = std::mem::take(&mut self.arguments);
 
         match arguments.split_first() {
@@ -188,15 +160,10 @@ impl RequestFrameScanner {
 }
 
 struct HeaderLine<'input> {
-    /// 不含 CRLF 的行内容，例如 `*3` 或 `$5`。
     content: &'input [u8],
-    /// CRLF 之后在 `input` 里的偏移。
     end: usize,
 }
 
-/// 从 `input[from..]` 读一行以 CRLF 结尾的长度头。
-///
-/// `Ok(None)` 表示数据还不够；只在"合法头部不可能这么长"时报错。
 fn read_header_line(input: &[u8], from: usize) -> Result<Option<HeaderLine<'_>>, ProtocolError> {
     let window = &input[from..];
     let searchable = window.len().min(MAX_HEADER_LINE_LENGTH);
@@ -211,7 +178,6 @@ fn read_header_line(input: &[u8], from: usize) -> Result<Option<HeaderLine<'_>>,
 
     let line_feed_at = carriage_return_at + 1;
     if line_feed_at >= window.len() {
-        // 只收到了 `\r`，等 `\n`。
         return Ok(None);
     }
     if window[line_feed_at] != b'\n' {
@@ -224,7 +190,6 @@ fn read_header_line(input: &[u8], from: usize) -> Result<Option<HeaderLine<'_>>,
     }))
 }
 
-/// 解析 `*<n>`。`*0` 与任何 `*<负数>` 都返回 0，即空帧。
 fn parse_array_header(line: &[u8]) -> Result<usize, ProtocolError> {
     let Some((&marker, digits)) = line.split_first() else {
         return Err(ProtocolError::EmptyHeaderLine);
@@ -243,7 +208,7 @@ fn parse_array_header(line: &[u8]) -> Result<usize, ProtocolError> {
     Ok(count as usize)
 }
 
-/// 解析 `$<len>`。负长度非法：null bulk 只能出现在响应里。
+/// 负长度非法：null bulk 只出现在响应里。
 fn parse_bulk_header(line: &[u8]) -> Result<usize, ProtocolError> {
     let Some((&marker, digits)) = line.split_first() else {
         return Err(ProtocolError::EmptyHeaderLine);
@@ -278,7 +243,6 @@ mod tests {
         encoded
     }
 
-    /// `arguments` 编码成的那一帧定界完成时的结果。
     fn complete<'a>(arguments: &[&'a [u8]]) -> ScanOutcome<'a> {
         let (&name, rest) = arguments.split_first().expect("请求至少要有命令名");
         ScanOutcome::Frame {
@@ -296,8 +260,6 @@ mod tests {
             .scan(input)
             .expect_err("应当被判为协议错误")
     }
-
-    // --- 定界 -------------------------------------------------------------
 
     #[test]
     fn splits_a_frame_into_name_and_borrowed_arguments() {
@@ -349,7 +311,6 @@ mod tests {
                 ScanOutcome::NeedMoreData,
                 "在第 {split_at} 字节处切断时结论不对"
             );
-            // 定界器要求入参始终从当前帧起点开始，所以补齐后从头再喂一次。
             assert_eq!(
                 scanner.scan(&wire).unwrap(),
                 complete(&arguments),
@@ -365,7 +326,6 @@ mod tests {
         let wire = encode(&arguments);
         let mut scanner = RequestFrameScanner::new();
 
-        // 逐段喂入，每次都从帧起点开始（模拟未处理字节不断变长）。
         for end in (4096..wire.len()).step_by(4096) {
             assert_eq!(
                 scanner.scan(&wire[..end]).unwrap(),
@@ -387,8 +347,6 @@ mod tests {
             ScanOutcome::Empty { frame_len: 5 }
         );
     }
-
-    // --- 畸形输入 ---------------------------------------------------------
 
     #[test]
     fn rejects_inline_commands() {

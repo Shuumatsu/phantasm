@@ -1,42 +1,24 @@
-//! 命令名的识别。
-
-/// 本服务支持的全部命令。变体名取描述性写法，文档里标注对应的 Redis 命令名。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CommandName {
-    /// `GET`
     Get,
-    /// `SET`
     Set,
-    /// `MGET`
     GetMany,
-    /// `MSET`
     SetMany,
-    /// `DEL`
     Delete,
-    /// `RPUSH`
     PushBack,
-    /// `LPOP`
     PopFront,
-    /// `BLPOP`
     PopFrontBlocking,
-    /// `MULTI`
     BeginTransaction,
-    /// `EXEC`
     CommitTransaction,
-    /// `DISCARD`
     DiscardTransaction,
-    /// `PING`
     Ping,
-    /// `HELLO`
     Hello,
 }
 
-/// 受支持命令名的长度上界（最长的 `DISCARD` 是 7）。留到 16 让不认识的长名字
-/// 也能在栈上完成大小写归一，不必分配。
+/// 不得小于最长的受支持命令名。
 const MAX_COMMAND_NAME_LENGTH: usize = 16;
 
 impl CommandName {
-    /// 识别命令名，大小写不敏感。不认识返回 `None`。
     pub fn parse(name: &[u8]) -> Option<Self> {
         if name.len() > MAX_COMMAND_NAME_LENGTH {
             return None;
@@ -64,8 +46,6 @@ impl CommandName {
         })
     }
 
-    /// Redis 的规范命令名（小写），用于错误文本，例如
-    /// `wrong number of arguments for 'rpush' command`。
     pub fn canonical_name(self) -> &'static str {
         match self {
             Self::Get => "get",

@@ -1,5 +1,3 @@
-//! 单连接的输出缓冲与收尾。
-
 use std::cell::RefCell;
 use std::future::{Future, poll_fn};
 use std::pin::{Pin, pin};
@@ -15,36 +13,20 @@ use crate::runtime::watermark_gate::WatermarkGate;
 
 /// 读取任务与写出任务之间的响应缓冲，也是两者之间唯一的收尾通道。
 ///
-/// # 记账
+/// 占用包括尚未确认写出的在飞字节。每个字节编码时计入本连接与全局占用，确认写出或中止
+/// 作废时归还，恰好一次。
 ///
-/// 本连接的占用就是缓冲中与交给写出任务后尚未确认的字节长度，全局占用由
-/// [`WatermarkGate`] 记账。编码后增加占用，确认写出或中止作废时归还，每个字节
-/// 恰好一次。两层水位共同控制读取任务开始下一项工作的时机。
-///
-/// # 批量合并
-///
-/// 写出任务一次取走全部累积字节，因此一批流水线请求的 N 条响应合并成一次
-/// `send`。这是流水线吞吐的主要来源。
-///
-/// # 收尾
-///
-/// 连接有两种结束方式：
-///
-/// * **优雅关闭**（[`finish_reading`](Self::finish_reading)）：读取任务不再产出
-///   响应，写出任务冲干剩余字节后退出。
-/// * **中止**（[`abort`](Self::abort)）：收发出错，连接已经失效。剩余字节作废、
-///   额度归还，两个任务停在哪个等待上都立即醒来退出。
+/// 优雅关闭（[`finish_reading`](Self::finish_reading)）时写出任务冲干剩余字节后退出；
+/// 中止（[`abort`](Self::abort)）时剩余字节作废，两个任务从各自的等待中醒来退出。
 pub struct Outbox {
     state: RefCell<State>,
     watermarks: Watermarks,
     global: Rc<WatermarkGate>,
 }
 
-/// 连接已经中止。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Aborted;
 
-/// outbox 两端的任务，各有一个 waker 槽位。
 #[derive(Debug, Clone, Copy)]
 pub enum Side {
     Reader,
@@ -52,15 +34,13 @@ pub enum Side {
 }
 
 struct State {
-    /// 已编码、还没交给写出任务的响应。
     pending: BytesMut,
-    /// 交给写出任务、还没确认写出的字节。短写剩下的部分留在这里，下一次先发它。
+    /// 交给写出任务、还没确认写出的字节；短写的剩余留在这里先发。
     unsent: Bytes,
     open: bool,
     phase: Phase,
-    /// 正在等待的写出任务：等数据，或在发送期间等中止。每连接只有一个，所以不需要队列。
+    /// 写出任务在等数据或在发送期间等中止。
     writer: Option<Waker>,
-    /// 正在等待的读取任务，本连接闸门重开或中止时唤醒它。
     reader: Option<Waker>,
 }
 
@@ -76,7 +56,7 @@ impl State {
         }
     }
 
-    /// 等数据的写出任务。发送在飞时 `unsent` 非空，写出任务发完会自己回来取，不必唤醒。
+    /// 发送在飞（`unsent` 非空）时写出任务发完会自己回来取，不唤醒它。
     fn idle_writer(&mut self) -> Option<Waker> {
         if self.unsent.is_empty() {
             self.writer.take()
@@ -88,11 +68,8 @@ impl State {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
-    /// 读取任务仍在产出响应。
     Open,
-    /// 读取任务已经收尾，写出任务冲干剩余字节后退出。
     Draining,
-    /// 连接已经失效，不再有字节写出。
     Aborted,
 }
 
@@ -112,19 +89,15 @@ impl Outbox {
         }
     }
 
-    /// 两层闸门都开着时，读取任务可继续处理本轮的下一帧。
     pub fn is_open(&self) -> bool {
         let state = self.state.borrow();
         state.phase != Phase::Aborted && state.open && self.global.is_open()
     }
 
-    /// 等到本连接闸门打开，并通过全局闸门的 FIFO 等待。
-    ///
-    /// 读取任务在取下一帧之前调用它——控制点必须在执行之前，因为已经执行过的
-    /// 命令必须产出响应。
+    /// 必须在执行下一个命令之前调用：已经执行的命令必须产出响应。
     pub async fn wait_for_room(&self) -> Result<(), Aborted> {
         self.unless_aborted(Side::Reader, async {
-            // 本连接只有读取任务会增加占用，等全局闸门期间本连接闸门保持打开。
+            // 只有读取任务会增加本连接占用，所以等全局闸门期间本连接闸门不会关闭。
             poll_fn(|context| {
                 let mut state = self.state.borrow_mut();
                 if state.open {
@@ -140,10 +113,8 @@ impl Outbox {
         .await
     }
 
-    /// `side` 等 `future` 完成；连接先一步中止就放弃它。
-    ///
-    /// 两个任务可能无限期停留的等待都要经过这里——读取任务的接收与等输出空间，写出任务的
-    /// 发送——否则一方判定连接失效之后，另一方会一直占着连接名额和 fd。
+    /// 两个任务可能无限期停留的等待都必须经过这里，否则一方判定连接失效后，另一方会一直
+    /// 占着名额和 fd。
     pub async fn unless_aborted<F: Future>(
         &self,
         side: Side,
@@ -163,15 +134,12 @@ impl Outbox {
         .await
     }
 
-    /// 等到有字节要发，返回还没写出的那一段。
-    ///
-    /// 上一次短写剩下的部分优先，否则一次取走全部累积字节。返回 `None` 表示写出
-    /// 任务该退出了：读取任务已经收尾且字节已冲干，或连接已经中止。
+    /// 短写的剩余优先，否则一次取走全部累积字节，一批流水线响应因此合并成一次 send。
+    /// `None` 表示写出任务该退出。
     pub fn next_to_send(&self) -> impl Future<Output = Option<Bytes>> + '_ {
         NextToSend { outbox: self }
     }
 
-    /// `bytes` 已真正写出：推进发送进度，更新两层占用。
     pub fn confirm_sent(&self, bytes: usize) {
         let reader = {
             let mut state = self.state.borrow_mut();
@@ -179,7 +147,7 @@ impl Outbox {
             if state.phase == Phase::Aborted {
                 return;
             }
-            // 发完时切出的是不引用原分配的空值，`pending` 因此能收回那块内存。
+            // 发完时切出空值、释放对原分配的引用，`pending` 才能收回那块内存。
             state.unsent = state.unsent.slice(bytes..);
             let was_open = state.open;
             state.open = self.watermarks.next_open(was_open, state.buffered());
@@ -195,7 +163,6 @@ impl Outbox {
         }
     }
 
-    /// 读取任务收尾：写出任务冲干剩余字节后退出。
     pub fn finish_reading(&self) {
         let writer = {
             let mut state = self.state.borrow_mut();
@@ -209,7 +176,6 @@ impl Outbox {
         }
     }
 
-    /// 连接已经失效：作废还没写出的字节并归还额度，唤醒两个任务各自退出。
     pub fn abort(&self) {
         let (discarded, wakers) = {
             let mut state = self.state.borrow_mut();
@@ -222,7 +188,6 @@ impl Outbox {
             state.open = self.watermarks.next_open(state.open, state.buffered());
             (discarded, [state.writer.take(), state.reader.take()])
         };
-        // 借用之外归还与唤醒：归还会唤醒等额度的其他连接。
         self.global.release(discarded);
         for waker in wakers.into_iter().flatten() {
             waker.wake();
@@ -231,9 +196,6 @@ impl Outbox {
 }
 
 impl ReplySink for Outbox {
-    /// 编码一个顶层响应值，更新两层占用，并唤醒等数据的写出任务。
-    ///
-    /// 连接已经中止时响应无处可去，编码之后丢弃。
     fn reply<R>(&self, encode: impl FnOnce(&mut ResponseEncoder<'_>) -> R) -> R {
         let (result, written, writer) = {
             let mut state = self.state.borrow_mut();
@@ -255,7 +217,6 @@ impl ReplySink for Outbox {
     }
 }
 
-/// [`Outbox::next_to_send`] 的 future。
 struct NextToSend<'outbox> {
     outbox: &'outbox Outbox,
 }
@@ -270,8 +231,6 @@ impl Future for NextToSend<'_> {
             return Poll::Ready(None);
         }
         if state.unsent.is_empty() && !state.pending.is_empty() {
-            // `split` 把已写内容切出去，剩余容量留在 pending 里继续复用；等切出
-            // 去的那段发完并释放，`reserve` 还能把原分配收回来。
             state.unsent = state.pending.split().freeze();
         }
         if !state.unsent.is_empty() {
@@ -313,15 +272,12 @@ mod tests {
         ))
     }
 
-    /// 尚未交给写出任务的字节数。
     fn pending_len(outbox: &Outbox) -> usize {
         outbox.state.borrow().pending.len()
     }
 
-    /// 模拟写出任务：把每次取到的分段记下来。
     type SentChunks = Rc<RefCell<Vec<Option<Bytes>>>>;
 
-    /// 启动一个只取一次的写出任务。
     fn spawn_one_take(outbox: &Rc<Outbox>) -> SentChunks {
         let chunks = SentChunks::default();
         let sink = Rc::clone(&chunks);
@@ -335,10 +291,8 @@ mod tests {
         chunks
     }
 
-    /// 等待的结果：`None` 表示还在等。
     type Waited = Rc<RefCell<Option<Result<(), Aborted>>>>;
 
-    /// 启动一个等输出空间的读取任务，返回它等到的结果。
     fn spawn_room_wait(outbox: &Rc<Outbox>) -> Waited {
         let outcome = Waited::default();
         let sink = Rc::clone(&outcome);
@@ -352,7 +306,6 @@ mod tests {
         outcome
     }
 
-    /// 启动一个任务，以 `side` 的身份在 `unless_aborted` 里等 `future`。
     fn spawn_abortable_wait(
         outbox: &Rc<Outbox>,
         side: Side,
@@ -370,7 +323,6 @@ mod tests {
         outcome
     }
 
-    /// 永远不完成、记下自己被轮询了几次的 future。
     fn counting_pending(polls: &Rc<Cell<usize>>) -> impl Future<Output = ()> + 'static {
         let polls = Rc::clone(polls);
         poll_fn(move |_| {
@@ -387,7 +339,6 @@ mod tests {
         }
 
         let chunks = spawn_one_take(&outbox);
-        // 三条响应合并成一次发送，这正是流水线吞吐的来源。
         assert_eq!(
             chunks.borrow()[0].as_deref(),
             Some(&b"+OK\r\n+OK\r\n+OK\r\n"[..])
@@ -437,7 +388,6 @@ mod tests {
         let sink = Rc::clone(&chunks);
         let writer = Rc::clone(&outbox);
         spawn(async move {
-            // 一直取到 None，正是写出任务的真实循环形状。
             while let Some(chunk) = writer.next_to_send().await {
                 writer.confirm_sent(chunk.len());
                 sink.borrow_mut().push(Some(chunk));
@@ -460,7 +410,6 @@ mod tests {
         let written = b"$5\r\nhello\r\n".len();
         assert_eq!(pending_len(&outbox), written);
 
-        // 取走之后缓冲空了，但额度仍然占着——内核还没写完。
         let chunks = spawn_one_take(&outbox);
         assert_eq!(pending_len(&outbox), 0);
         assert_eq!(
@@ -510,7 +459,7 @@ mod tests {
         let first = spawn_room_wait(&outbox_sharing(1024, &global));
         assert!(first.borrow().is_none());
 
-        // 部分写出：全局占用落在两道阈值之间，闸门保持关闭。
+        // 全局占用落在两道阈值之间，闸门保持关闭。
         neighbour.confirm_sent(5);
         run_ready_tasks();
         let second = spawn_room_wait(&outbox_sharing(1024, &global));
@@ -571,7 +520,6 @@ mod tests {
 
     #[test]
     fn aborting_releases_a_reader_stuck_behind_the_global_gate() {
-        // 全局额度被别的连接占满：只归还本连接的额度唤不醒它。
         let global = Rc::new(WatermarkGate::new(Watermarks::new(16, 8).unwrap()));
         let neighbour = outbox_sharing(1024, &global);
         neighbour.reply(|encoder| encoder.bulk_string(b"0123456789"));

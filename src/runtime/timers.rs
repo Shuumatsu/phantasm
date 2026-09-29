@@ -1,8 +1,5 @@
-//! 用户态定时器堆。
-//!
-//! `BLPOP` 的超时不走 `IORING_OP_TIMEOUT`：内核侧定时器每个都要占一个 SQE，
-//! 取消还要再发一个 `TIMEOUT_REMOVE`。这里的堆插入 O(log n)、取消 O(1)、零 SQE，
-//! 事件循环只需要把最早的到期时间当作 `io_uring_enter` 的等待上限。
+//! 定时器在用户态维护而不用 `IORING_OP_TIMEOUT`：零 SQE，取消 O(1)。事件循环把最早
+//! 到期时间作为 `io_uring_enter` 的等待上限。
 
 use std::cell::{Cell, RefCell};
 use std::cmp::{Ordering, Reverse};
@@ -17,9 +14,6 @@ thread_local! {
     static TIMERS: RefCell<TimerQueue> = RefCell::new(TimerQueue::new());
 }
 
-/// 等待到 `deadline`。
-///
-/// 返回的 [`Sleep`] 在 drop 时取消定时器。
 pub fn sleep_until(deadline: Instant) -> Sleep {
     Sleep {
         deadline,
@@ -27,26 +21,22 @@ pub fn sleep_until(deadline: Instant) -> Sleep {
     }
 }
 
-/// 最早的到期时间，事件循环据此决定阻塞多久。
 pub fn next_deadline() -> Option<Instant> {
     TIMERS.with_borrow_mut(|timers| timers.next_deadline())
 }
 
-/// 唤醒所有已到期的定时器，返回唤醒数量。
 pub fn wake_expired(now: Instant) -> usize {
     let expired = TIMERS.with_borrow_mut(|timers| timers.take_expired(now));
     let woken = expired.len();
-    // 在借用之外唤醒：waker 会推动运行队列，不该在持有定时器借用时发生。
+    // 在借用之外唤醒：waker 可能重入定时器队列。
     for waker in expired {
         waker.wake();
     }
     woken
 }
 
-/// 等待一个时刻的 future。
 pub struct Sleep {
     deadline: Instant,
-    /// 首次 poll 时才登记，因此没被 await 的 `Sleep` 不占定时器槽位。
     state: Option<Rc<TimerState>>,
 }
 
@@ -84,8 +74,7 @@ impl Future for Sleep {
 
 impl Drop for Sleep {
     fn drop(&mut self) {
-        // 堆里持有的是 `Weak`，所以丢掉 `Rc` 就等于取消。已触发的定时器早已出堆，
-        // 只有等待中的才要告诉队列少了一个活定时器，好让它在死条目占多数时整理一次。
+        // 堆里持有 `Weak`，释放 `Rc` 即取消。已触发的定时器已经出堆，不计为取消。
         if self.state.take().is_some_and(|state| !state.fired.get()) {
             let _ = TIMERS.try_with(|timers| {
                 if let Ok(mut timers) = timers.try_borrow_mut() {
@@ -96,25 +85,21 @@ impl Drop for Sleep {
     }
 }
 
-/// 定时器与它的等待者之间的共享状态。
 struct TimerState {
     fired: Cell<bool>,
     waker: RefCell<Option<Waker>>,
 }
 
 struct TimerQueue {
-    /// 小顶堆（靠 [`Reverse`]）。持有 `Weak`，因此 [`Sleep`] 一 drop 条目就失效。
     entries: BinaryHeap<Reverse<TimerEntry>>,
-    /// 已登记、尚未触发也未取消的定时器数。它只随登记、触发、取消变化，死条目数由
-    /// `entries.len() - live` 推出，所以弹出死条目不用记账。
+    /// 尚未触发也未取消的定时器数。死条目数由 `entries.len() - live` 推出，弹出死条目
+    /// 不用记账。
     live: usize,
     next_sequence: u64,
 }
 
-/// 堆里的一个条目。
 struct TimerEntry {
     deadline: Instant,
-    /// 到期时间相同时的确定性次序。
     sequence: u64,
     state: Weak<TimerState>,
 }
@@ -141,12 +126,9 @@ impl TimerQueue {
 
     fn note_cancellation(&mut self) {
         self.live -= 1;
-        // 死条目会一直占着堆直到它原本的到期时间。客户端要求长超时又很快被满足
-        // 时（`BLPOP key 3600` 立刻拿到元素），这些条目会堆积，所以在它们占多数
-        // 时整理一次，摊销成 O(1)。
-        //
-        // 取消发生在析构调用栈里：`Rc` 释放之后、记账之前，waker 的析构可能重入队列，
-        // 先把这个条目弹掉或整理掉，所以 `live` 可能暂时多于堆长。
+        // 死条目要到原定到期时间才从堆顶弹出，长超时被提前取消时会堆积；过半时整理，
+        // 摊销 O(1)。`Rc` 释放之后、记账之前，waker 的析构可能重入队列弹掉死条目，
+        // 所以 `live` 可能暂时多于堆长。
         let dead = self.entries.len().saturating_sub(self.live);
         if dead > self.entries.len() / 2 {
             self.drop_cancelled();
@@ -158,7 +140,6 @@ impl TimerQueue {
             .retain(|entry| entry.0.state.strong_count() > 0);
     }
 
-    /// 丢弃堆顶所有已取消的条目，返回最早的有效到期时间。
     fn next_deadline(&mut self) -> Option<Instant> {
         loop {
             let top = self.entries.peek()?;
@@ -169,7 +150,6 @@ impl TimerQueue {
         }
     }
 
-    /// 摘下所有到期的定时器，标记为已触发，返回它们的 waker。
     fn take_expired(&mut self, now: Instant) -> Vec<Waker> {
         let mut wakers = Vec::new();
 
@@ -236,7 +216,6 @@ mod tests {
     use super::{entry_count, live_count, next_deadline, sleep_until, wake_expired};
     use crate::runtime::executor::{run_ready_tasks, spawn};
 
-    /// 轮询一次 future，用于不需要执行器的定时器登记/取消测试。
     fn poll_once<F: Future>(future: &mut Pin<Box<F>>) -> Poll<F::Output> {
         future
             .as_mut()
@@ -313,8 +292,7 @@ mod tests {
 
     #[test]
     fn cancelled_timers_are_compacted_instead_of_accumulating() {
-        // 一个更早到期的活定时器挡在堆顶，死条目因此无法从顶部被顺带清掉——
-        // 这正是需要整理的场景（客户端要求长超时却很快被满足）。
+        // 更早到期的活定时器挡在堆顶，死条目无法从顶部顺带弹出。
         let mut live = Box::pin(sleep_until(Instant::now() + Duration::from_secs(1)));
         assert!(poll_once(&mut live).is_pending());
 
@@ -370,7 +348,6 @@ mod tests {
         assert_eq!(live_count(), 1, "已触发的定时器出堆时就不再计入");
     }
 
-    /// 唤醒与析构都会重入定时器队列的 waker。
     struct ReenteringWaker;
 
     impl Wake for ReenteringWaker {
@@ -404,8 +381,7 @@ mod tests {
             assert!(poll_once(sleep).is_pending());
         }
 
-        // 堆里只剩 `earliest` 持有这个 waker：它随 `Rc` 一起释放，析构时重入
-        // `next_deadline`，在记账之前就把刚失效的堆顶条目弹掉。
+        // waker 随 `Rc` 释放，析构时重入 `next_deadline`，在记账之前弹掉刚失效的堆顶。
         drop(earliest);
 
         assert_eq!(entry_count(), 2);

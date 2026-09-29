@@ -1,5 +1,3 @@
-//! 单线程任务执行器。
-
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::future::Future;
@@ -12,24 +10,10 @@ use std::task::Waker;
 pub use async_task::Task;
 
 thread_local! {
-    /// 本线程的运行队列。
-    ///
-    /// 队列只能放 thread_local：`async_task::spawn_local` 要求 schedule 函数是
-    /// `Send + Sync`，因此它无法捕获 `Rc`。这个约束正好契合将来的 thread-per-core
-    /// ——每个线程自然拥有独立队列，且不需要任何原子操作。
-    ///
-    /// 万一 waker 被跨线程唤醒，`Runnable` 会在错误的线程上 run/drop，async-task
-    /// 会 panic 而不是静默 UB。
     static RUN_QUEUE: RefCell<VecDeque<Runnable>> = const { RefCell::new(VecDeque::new()) };
 
-    /// 主动让出的任务。
-    ///
-    /// 让出的任务不立刻回到运行队列，而是在这里等事件循环开启下一轮
-    /// （见 [`requeue_yielded_tasks`]）。这样 [`run_ready_tasks`] 就可以放心地
-    /// 跑到运行队列为空——否则一个反复 `yield_now` 的任务会把它卡死。
-    ///
-    /// "跑到为空"是有实际收益的：连接的读取任务唤醒写出任务之后，写出任务能在
-    /// **同一轮**里提交 send，于是一次请求-响应往返只花一次 `io_uring_enter`。
+    /// 让出的任务在这里等到下一轮才回到运行队列，[`run_ready_tasks`] 因此可以跑到
+    /// 队列为空，不被反复让出的任务卡住。
     static YIELDED: RefCell<Vec<Waker>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -37,10 +21,7 @@ fn schedule(runnable: Runnable) {
     RUN_QUEUE.with_borrow_mut(|queue| queue.push_back(runnable));
 }
 
-/// 在当前线程上启动一个任务。
-///
-/// 返回的 [`Task`] 在 drop 时会**取消**该任务，fire-and-forget 需要
-/// [`Task::detach`]。
+/// 返回的 [`Task`] drop 时取消任务，fire-and-forget 需要 [`Task::detach`]。
 pub fn spawn<F>(future: F) -> Task<F::Output>
 where
     F: Future + 'static,
@@ -51,21 +32,15 @@ where
     task
 }
 
-/// 单轮最多执行多少次任务。
-///
-/// 这是任务与 IO 之间的公平上限：就绪任务极多时截断本轮，让事件循环有机会提交
-/// 并收割完成事件，剩下的任务下一轮继续。顺带也挡住了"某个 future 反复自我唤醒"
-/// 造成的活锁。
+/// 截断就绪任务极多或反复自我唤醒的一轮，让事件循环及时提交并收割 I/O。
 const MAX_TASK_RUNS_PER_ROUND: usize = 8192;
 
-/// 是否还有无需外部唤醒就能推进的任务：运行队列里的，以及主动让出的。事件循环据此
-/// 决定能不能阻塞。
+/// 含主动让出的任务。
 pub fn has_runnable_tasks() -> bool {
     RUN_QUEUE.with_borrow(|queue| !queue.is_empty())
         || YIELDED.with_borrow(|yielded| !yielded.is_empty())
 }
 
-/// 把上一轮让出的任务放回运行队列，返回放回的数量。
 pub fn requeue_yielded_tasks() -> usize {
     let yielded = YIELDED.with_borrow_mut(std::mem::take);
     let count = yielded.len();
@@ -75,13 +50,11 @@ pub fn requeue_yielded_tasks() -> usize {
     count
 }
 
-/// 执行就绪任务直到运行队列为空（或达到 [`MAX_TASK_RUNS_PER_ROUND`]），返回执行次数。
 pub fn run_ready_tasks() -> usize {
     let mut executed = 0;
 
     while executed < MAX_TASK_RUNS_PER_ROUND {
-        // 借用必须在 `run()` 之前结束：任务体会 spawn 或唤醒别的任务，那都要
-        // 重新可变借用同一个队列。
+        // 借用必须在 `run()` 之前结束：任务体 spawn 或唤醒任务时会重新借用队列。
         let Some(runnable) = RUN_QUEUE.with_borrow_mut(VecDeque::pop_front) else {
             break;
         };
@@ -91,14 +64,8 @@ pub fn run_ready_tasks() -> usize {
     executed
 }
 
-/// 让出，等事件循环开启下一轮再继续。
-///
-/// 连接任务用它兑现 [`max_frames_per_poll`] 预算——这是连接之间唯一的 CPU 公平
-/// 机制。
-///
-/// [`max_frames_per_poll`]: crate::config::BackpressureLimits::max_frames_per_poll
+/// 让出到事件循环的下一轮。
 pub async fn yield_now() {
-    /// 第一次 poll 把 waker 交给 [`YIELDED`]，第二次直接完成。
     struct YieldOnce {
         yielded: bool,
     }
@@ -126,7 +93,6 @@ mod tests {
 
     use super::{has_runnable_tasks, requeue_yielded_tasks, run_ready_tasks, spawn, yield_now};
 
-    /// 记录执行顺序的共享日志。用 `Rc` 顺带验证任务不要求 `Send`。
     type EventLog = Rc<RefCell<Vec<&'static str>>>;
 
     fn event_log() -> EventLog {
@@ -179,8 +145,6 @@ mod tests {
 
     #[test]
     fn repeated_yielding_does_not_starve_the_event_loop() {
-        // 无限 yield 的任务不能把 `run_ready_tasks` 卡住——否则 reactor 永远
-        // 收不到完成事件。
         spawn(async {
             loop {
                 yield_now().await;
@@ -206,8 +170,6 @@ mod tests {
         })
         .detach();
 
-        // 同一轮里跑完：连接的读取任务唤醒写出任务后，send 能在本轮的那次
-        // `io_uring_enter` 里提交。
         assert_eq!(run_ready_tasks(), 2);
         assert_eq!(*log.borrow(), ["outer", "inner"]);
     }
@@ -219,7 +181,6 @@ mod tests {
         assert_eq!(poll_once(task), Some(7));
     }
 
-    /// 轮询一次已经完成的 `Task`，取出它的输出。
     fn poll_once<T>(task: super::Task<T>) -> Option<T> {
         use std::task::{Context, Poll, Waker};
 

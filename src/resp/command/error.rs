@@ -1,34 +1,23 @@
-//! 请求解析错误。
-
 use crate::resp::ErrorReply;
 
-/// 请求解析失败——可恢复：回一条错误之后连接照常使用。
-///
-/// 与 [`ProtocolError`](crate::resp::wire::ProtocolError) 的区分做进了类型：后者
-/// 是致命的，回完必须关连接。
+/// 可恢复：回一条错误后连接照常使用。致命错误是 [`ProtocolError`](crate::resp::wire::ProtocolError)。
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ParseError {
-    /// 命令名不在支持列表里。
     #[error("unknown command '{name}'")]
     UnknownCommand { name: String },
 
-    /// 参数个数不对。
     #[error("wrong number of arguments for '{command}' command")]
     WrongArgumentCount { command: &'static str },
 
-    /// `BLPOP` 的 timeout 不是合法浮点数。
     #[error("timeout is not a float or out of range")]
     TimeoutNotAFloat,
 
-    /// `BLPOP` 的 timeout 是负数。
     #[error("timeout is negative")]
     NegativeTimeout,
 
-    /// `HELLO` 请求了本服务不讲的协议版本。
     #[error("unsupported protocol version")]
     UnsupportedProtocolVersion,
 
-    /// `HELLO` 带了本服务不支持的选项（`AUTH` / `SETNAME`）。
     #[error("Syntax error in HELLO option '{option}'")]
     UnsupportedHelloOption { option: String },
 }
@@ -56,10 +45,7 @@ impl ParseError {
     }
 }
 
-/// 把来自客户端的任意字节渲染进错误消息：先截断，再转义。
-///
-/// 截断挡住"用任意长的二进制垃圾当命令名、让服务端在错误路径上反复分配大字符串"；
-/// 转义挡住 CR/LF 让 RESP 流错位——后者等于把协议注入能力交给客户端。
+/// 截断以免错误路径上按客户端输入分配大字符串；转义以免 CR/LF 注入 RESP 流。
 fn render_untrusted_bytes(bytes: &[u8]) -> String {
     const MAX_REPORTED_LENGTH: usize = 64;
     bytes[..bytes.len().min(MAX_REPORTED_LENGTH)]

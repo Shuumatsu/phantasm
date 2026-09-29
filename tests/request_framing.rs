@@ -1,13 +1,9 @@
-//! `RequestAssembler` 的行为测试，走的是 server 层会用的公开接口。
-
 use std::convert::Infallible;
 use std::ops::ControlFlow;
 
 use phantasm::resp::wire::{MAX_BULK_LENGTH, ProtocolError, RequestAssembler, RequestFrame};
 
-/// 处理完一帧后继续；类型保证从不停下。
 const CONTINUE: ControlFlow<Infallible> = ControlFlow::Continue(());
-/// 处理完一帧后停下，模拟 yield 预算耗尽、输出额度用满或请求挂起。
 const STOP: ControlFlow<()> = ControlFlow::Break(());
 
 fn encode(arguments: &[&[u8]]) -> Vec<u8> {
@@ -24,7 +20,6 @@ fn assembler() -> RequestAssembler {
     RequestAssembler::new(MAX_BULK_LENGTH + 1024)
 }
 
-/// 帧的全部参数（含命令名）。
 fn words(frame: &RequestFrame<'_>) -> Vec<Vec<u8>> {
     std::iter::once(frame.name())
         .chain(frame.arguments().iter().copied())
@@ -32,7 +27,6 @@ fn words(frame: &RequestFrame<'_>) -> Vec<Vec<u8>> {
         .collect()
 }
 
-/// 把 `chunks` 依次喂给装配器，收集所有帧的参数。
 fn assemble(chunks: &[&[u8]]) -> Result<Vec<Vec<Vec<u8>>>, ProtocolError> {
     let mut assembler = assembler();
     let mut collected = Vec::new();
@@ -45,7 +39,6 @@ fn assemble(chunks: &[&[u8]]) -> Result<Vec<Vec<Vec<u8>>>, ProtocolError> {
     Ok(collected)
 }
 
-/// 把 `chunk` 喂给装配器并处理到底，返回各帧的命令名。
 fn feed(assembler: &mut RequestAssembler, chunk: &[u8]) -> Vec<Vec<u8>> {
     let mut names = Vec::new();
     let ControlFlow::Continue(()) = assembler
@@ -57,7 +50,6 @@ fn feed(assembler: &mut RequestAssembler, chunk: &[u8]) -> Vec<Vec<u8>> {
     names
 }
 
-/// 装配器停在帧边界上：再来一个完整帧，它必须单独、完整地出现。
 #[track_caller]
 fn assert_at_frame_boundary(assembler: &mut RequestAssembler) {
     assert_eq!(
@@ -142,7 +134,6 @@ fn pause_retains_unconsumed_bytes_for_the_next_call() {
     let mut assembler = assembler();
     let mut seen = Vec::new();
 
-    // 只处理一帧就停下。
     let flow = assembler
         .accept(&wire, |frame| {
             seen.push(frame.name().to_vec());
@@ -152,7 +143,6 @@ fn pause_retains_unconsumed_bytes_for_the_next_call() {
     assert_eq!(flow, STOP, "停下的决定原样交回调用方");
     assert_eq!(seen, [b"PING".to_vec()]);
 
-    // 恢复后剩下的帧照样按顺序出来，一个不丢。
     seen.extend(feed(&mut assembler, &[]));
     assert_eq!(seen, [b"PING".to_vec(), b"GET".to_vec(), b"GET".to_vec()]);
     assert_at_frame_boundary(&mut assembler);
@@ -174,7 +164,7 @@ fn stashed_bytes_wait_behind_the_paused_frame() {
         .unwrap();
     assert_eq!(flow, STOP);
 
-    // 挂起期间到达的字节只收下，不定界；半个帧也照样接得上。
+    // 暂存只收下字节不定界，被截断的半个帧也接得上。
     assembler.stash(&wire[wire.len() - 3..]).unwrap();
     assembler.stash(&arriving).unwrap();
     assert_eq!(seen, [b"BLPOP".to_vec()]);

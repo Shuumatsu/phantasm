@@ -1,9 +1,3 @@
-//! 端到端测试：启动真实服务，用裸 socket 按线上字节交互。
-//!
-//! 客户端一侧刻意不引第三方 redis 客户端——那会把 `url`/IDNA 一整棵依赖树拖进
-//! dev-dependencies。协议级断言用裸字节更精确，互操作性另有一项用真实
-//! `redis-cli` 验证（见文件末尾）。
-
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::process::Command;
@@ -14,10 +8,7 @@ use std::time::{Duration, Instant};
 use phantasm::config::{BackpressureLimits, ConfigError, IoUringConfig, ServerConfig};
 use phantasm::server::{BindError, Server};
 
-/// 所有测试共享的服务实例。
-///
-/// 事件循环是线程私有且永久运行的，所以服务跑在自己的线程上，随测试进程一起
-/// 结束。测试并行执行，因此各用例必须用互不相同的键名。
+/// 各测试共享这一个服务实例且并行执行，用例之间必须使用互不相同的键名。
 fn shared_server() -> SocketAddr {
     static ADDRESS: OnceLock<SocketAddr> = OnceLock::new();
     *ADDRESS.get_or_init(|| start_server(ServerConfig::default()))
@@ -37,7 +28,6 @@ fn start_server(config: ServerConfig) -> SocketAddr {
     address
 }
 
-/// 一条测试用的客户端连接。
 struct Client {
     socket: TcpStream,
 }
@@ -50,19 +40,16 @@ impl Client {
     fn connect_to(address: SocketAddr) -> Self {
         let socket = TcpStream::connect(address).expect("连接服务");
         socket.set_nodelay(true).expect("关闭 Nagle");
-        // 设了超时，行为不对时测试会明确失败而不是永久挂住。
         socket
             .set_read_timeout(Some(Duration::from_secs(5)))
             .expect("设置读超时");
         Self { socket }
     }
 
-    /// 把一条命令编码成 RESP 并发出。
     fn send(&mut self, arguments: &[&[u8]]) {
         self.send_raw(&encode_request(arguments));
     }
 
-    /// 一次发出多条命令（流水线）。
     fn send_pipeline(&mut self, commands: &[&[&[u8]]]) {
         let mut wire = Vec::new();
         for arguments in commands {
@@ -75,7 +62,6 @@ impl Client {
         self.socket.write_all(bytes).expect("发送请求");
     }
 
-    /// 读取恰好 `expected.len()` 个字节并断言相等。
     #[track_caller]
     fn expect(&mut self, expected: &[u8]) {
         let mut actual = vec![0; expected.len()];
@@ -93,7 +79,6 @@ impl Client {
         received
     }
 
-    /// 读到对端关闭为止。
     fn read_until_closed(&mut self) -> Vec<u8> {
         let mut received = Vec::new();
         self.socket
@@ -102,7 +87,6 @@ impl Client {
         received
     }
 
-    /// 确认对端没有立刻发来数据。
     fn expect_silence(&mut self) {
         self.socket
             .set_read_timeout(Some(Duration::from_millis(150)))
@@ -115,7 +99,6 @@ impl Client {
     }
 }
 
-/// `BLPOP` 成功时的回复：`[键, 元素]`。
 fn encode_popped(key: &[u8], element: &[u8]) -> Vec<u8> {
     let mut encoded = b"*2\r\n".to_vec();
     for part in [key, element] {
@@ -135,8 +118,6 @@ fn encode_request(arguments: &[&[u8]]) -> Vec<u8> {
     }
     encoded
 }
-
-// --- 握手与基本命令 -------------------------------------------------------
 
 #[test]
 fn hello_reports_protocol_three() {
@@ -180,7 +161,7 @@ fn wrongly_typed_access_is_reported() {
 
 #[test]
 fn a_value_spanning_many_reads_round_trips() {
-    // 远大于单次 recv 缓冲，走的是跨缓冲拼接的慢路径。
+    // 远大于单块 provided buffer，走跨 buffer 拼接路径。
     let value = vec![b'x'; 512 * 1024];
     let mut client = Client::connect();
     client.send(&[b"SET", b"big:key", &value]);
@@ -192,8 +173,6 @@ fn a_value_spanning_many_reads_round_trips() {
     expected.extend_from_slice(b"\r\n");
     client.expect(&expected);
 }
-
-// --- 顺序与流水线 ---------------------------------------------------------
 
 #[test]
 fn pipelined_requests_are_answered_in_order() {
@@ -237,8 +216,7 @@ fn a_deep_pipeline_is_answered_completely_and_in_order() {
 
 #[test]
 fn a_deep_pipeline_of_tiny_responses_survives_many_yields() {
-    // 每条响应只有 3 字节，输出额度远没用满；推进靠的是条数预算反复让出。
-    // 把条数预算压到 4，强制走满让出-恢复路径。
+    // 响应极小，输出额度用不满；压低条数预算，只能靠反复让出与恢复推进。
     let address = start_server(ServerConfig {
         limits: BackpressureLimits {
             max_frames_per_poll: 4,
@@ -261,8 +239,7 @@ fn a_deep_pipeline_of_tiny_responses_survives_many_yields() {
 
 #[test]
 fn a_tiny_buffer_pool_serves_many_pipelining_connections() {
-    // 池远小于并发需求，连接之间反复经历池耗尽、按 FIFO 等 buffer、重新提交；
-    // 每条请求又比一块 buffer 大，走跨 buffer 的拼接路径。
+    // 池远小于并发需求，连接反复经历池耗尽与等待；每条请求都大于一块 buffer。
     let address = start_server(ServerConfig {
         io_uring: IoUringConfig {
             provided_buffer_count: 8,
@@ -309,11 +286,8 @@ fn empty_frames_produce_no_reply() {
     let mut client = Client::connect();
     client.send_raw(b"*0\r\n*-1\r\n");
     client.send(&[b"PING"]);
-    // 恰好一个响应：空帧不能让响应比请求多。
     client.expect(b"+PONG\r\n");
 }
-
-// --- 阻塞 -----------------------------------------------------------------
 
 #[test]
 fn a_blocked_pop_receives_an_element_pushed_by_another_connection() {
@@ -358,8 +332,6 @@ fn elements_reach_blocked_connections_in_blocking_order() {
 
 #[test]
 fn a_blocked_connection_answers_its_later_pipelined_requests_afterwards() {
-    // 阻塞挂起的是这条连接，不是整个服务；而该连接后续的流水线命令必须等
-    // BLPOP 解除之后才执行（crate 根文档不变量 1）。
     let mut client = Client::connect();
     client.send_pipeline(&[
         &[b"BLPOP", b"block:ordered", b"0"],
@@ -379,7 +351,6 @@ fn a_blocked_connection_answers_its_later_pipelined_requests_afterwards() {
 
 #[test]
 fn requests_arriving_while_blocked_are_answered_after_the_pop() {
-    // 阻塞期间照常接收，但收到的请求要等阻塞解除才执行（crate 根文档不变量 1）。
     let mut client = Client::connect();
     client.send(&[b"BLPOP", b"block:arriving", b"0"]);
     client.expect_silence();
@@ -397,7 +368,6 @@ fn requests_arriving_while_blocked_are_answered_after_the_pop() {
 
 #[test]
 fn a_blocked_client_that_disconnects_leaves_the_queue() {
-    // 断开的等待者若还排在队首，下一个元素就会交给它然后丢掉。
     let mut departed = Client::connect();
     departed.send(&[b"BLPOP", b"block:departed", b"0"]);
     departed.expect_silence();
@@ -413,8 +383,6 @@ fn a_blocked_client_that_disconnects_leaves_the_queue() {
 
     waiting.expect(&encode_popped(b"block:departed", b"x"));
 }
-
-// --- 事务 -----------------------------------------------------------------
 
 #[test]
 fn a_transaction_replays_in_order() {
@@ -440,7 +408,6 @@ fn a_queueing_error_aborts_the_transaction() {
     client.expect(b"+OK\r\n+QUEUED\r\n-ERR unknown command 'NOSUCHCOMMAND'\r\n");
     client.expect(b"-EXECABORT Transaction discarded because of previous errors.\r\n");
 
-    // 事务被拒，SET 不该生效。
     client.send(&[b"GET", b"txabort:key"]);
     client.expect(b"_\r\n");
 }
@@ -468,8 +435,6 @@ fn a_blocking_pop_inside_a_transaction_does_not_block() {
     client.expect(b"+OK\r\n+QUEUED\r\n*1\r\n_\r\n");
 }
 
-// --- 协议错误 -------------------------------------------------------------
-
 #[test]
 fn protocol_errors_are_reported_then_the_connection_closes() {
     for (payload, expected) in [
@@ -494,8 +459,6 @@ fn protocol_errors_are_reported_then_the_connection_closes() {
     }
 }
 
-// --- 准入控制 -------------------------------------------------------------
-
 #[test]
 fn connections_beyond_the_limit_wait_instead_of_being_dropped() {
     let address = start_server(ServerConfig {
@@ -510,12 +473,10 @@ fn connections_beyond_the_limit_wait_instead_of_being_dropped() {
     second.send(&[b"PING"]);
     second.expect(b"+PONG\r\n");
 
-    // 第三条连接在内核 backlog 里排队，服务此时不再 accept。
     let mut third = Client::connect_to(address);
     third.send(&[b"PING"]);
     third.expect_silence();
 
-    // 腾出一个名额，排队的连接随即被接受。
     drop(first);
     third.expect(b"+PONG\r\n");
 }
@@ -532,7 +493,6 @@ fn a_blocked_client_that_disconnects_frees_its_connection_slot() {
     blocked.expect_silence();
     drop(blocked);
 
-    // 名额只有一个：它不归还，这条连接就永远排在 backlog 里。
     let mut next = Client::connect_to(address);
     next.send(&[b"PING"]);
     next.expect(b"+PONG\r\n");
@@ -545,8 +505,7 @@ fn a_client_that_vanishes_under_output_backpressure_frees_its_connection_slot() 
         ..ServerConfig::default()
     });
 
-    // 响应总量远超输出水位加上两端的 socket 缓冲，读取任务停在等输出空间上，
-    // 写出任务的 send 挂在内核里。
+    // 响应总量远超输出水位与两端 socket 缓冲：读取任务停在等输出空间上，send 挂在内核里。
     let value = vec![b'v'; 1 << 20];
     let mut flooding = Client::connect_to(address);
     flooding.send(&[b"SET", b"vanish:key", &value]);
@@ -575,12 +534,8 @@ fn an_invalid_config_is_rejected_before_listening() {
     ));
 }
 
-// --- 互操作性 -------------------------------------------------------------
-
 #[test]
 fn redis_cli_can_talk_to_the_server() {
-    // 用一个独立实现验证"真实客户端读得懂我们的 RESP3"。自己写的字节断言
-    // 覆盖不了这一点。
     let address = shared_server();
     let port = address.port().to_string();
 
@@ -607,7 +562,6 @@ fn redis_cli_can_talk_to_the_server() {
         "interop-value"
     );
 
-    // HELLO 的映射回复也要能被解析。
     let output = Command::new("redis-cli")
         .args(["-3", "-p", &port, "HELLO", "3"])
         .output()
