@@ -2,14 +2,16 @@
 
 use std::io;
 use std::net::SocketAddr;
-use std::os::fd::AsRawFd;
+use std::rc::Rc;
 
-use io_uring::types;
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
 use super::Acceptor;
 
 /// 监听套接字。
+///
+/// 可以跨线程移动：服务在进入事件循环之前绑定端口。socket 在
+/// [`acceptor`](Self::acceptor) 里才交给本线程的租约。
 pub struct TcpListener {
     socket: Socket,
     local_address: SocketAddr,
@@ -38,14 +40,10 @@ impl TcpListener {
         self.local_address
     }
 
-    /// 开始接受连接。
+    /// 开始接受连接。监听 socket 随接受端与它的操作全部结束而关闭。
     ///
     /// `unclaimed_connection_threshold` 是已接受、还没取走的连接数阈值，见 [`Acceptor`]。
-    pub fn acceptor(&self, unclaimed_connection_threshold: usize) -> Acceptor<'_> {
-        Acceptor::new(self, unclaimed_connection_threshold)
-    }
-
-    pub(super) fn file_descriptor(&self) -> types::Fd {
-        types::Fd(self.socket.as_raw_fd())
+    pub fn acceptor(self, unclaimed_connection_threshold: usize) -> Acceptor {
+        Acceptor::new(Rc::new(self.socket), unclaimed_connection_threshold)
     }
 }

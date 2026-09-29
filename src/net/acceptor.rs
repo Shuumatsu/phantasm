@@ -1,10 +1,12 @@
 //! 监听套接字的接受端。
 
 use std::io;
+use std::rc::Rc;
 
 use io_uring::opcode;
+use socket2::Socket;
 
-use super::{TcpListener, TcpStream};
+use super::{TcpStream, file_descriptor};
 use crate::runtime::uring::{self, MultiShot, ResultKind};
 
 /// 一个监听套接字的接受端。
@@ -18,21 +20,19 @@ use crate::runtime::uring::{self, MultiShot, ResultKind};
 ///
 /// 停下期间到达的连接留在内核 backlog 里。内核每轮会把 backlog 里已有的连接
 /// 一次取完，所以待取连接数可能越过阈值，越过的部分大致以一个 backlog 为限。
-pub struct Acceptor<'listener> {
-    listener: &'listener TcpListener,
+pub struct Acceptor {
+    /// 监听 socket。每次提交把一份租约交给操作。
+    socket: Rc<Socket>,
     /// 待取连接的阈值。待取连接已经占着 fd，只是还没交给调用方。
     unclaimed_connection_threshold: usize,
     /// `None` 表示下次接受前要（重新）提交。
     operation: Option<MultiShot>,
 }
 
-impl<'listener> Acceptor<'listener> {
-    pub(super) fn new(
-        listener: &'listener TcpListener,
-        unclaimed_connection_threshold: usize,
-    ) -> Self {
+impl Acceptor {
+    pub(super) fn new(socket: Rc<Socket>, unclaimed_connection_threshold: usize) -> Self {
         Self {
-            listener,
+            socket,
             unclaimed_connection_threshold,
             operation: None,
         }
@@ -43,7 +43,7 @@ impl<'listener> Acceptor<'listener> {
         loop {
             let operation = self
                 .operation
-                .get_or_insert_with(|| arm(self.listener, self.unclaimed_connection_threshold));
+                .get_or_insert_with(|| arm(&self.socket, self.unclaimed_connection_threshold));
             let Some(event) = operation.next_event().await else {
                 // 操作已经结束且事件已经取尽。
                 self.operation = None;
@@ -67,15 +67,16 @@ impl<'listener> Acceptor<'listener> {
     }
 }
 
-fn arm(listener: &TcpListener, unclaimed_connection_threshold: usize) -> MultiShot {
-    let entry = opcode::AcceptMulti::new(listener.file_descriptor()).build();
-    // SAFETY: 多发 accept 不带地址输出参数，不引用调用方内存；非负结果是内核
-    // 刚装入的 fd。
+fn arm(socket: &Rc<Socket>, unclaimed_connection_threshold: usize) -> MultiShot {
+    let entry = opcode::AcceptMulti::new(file_descriptor(socket)).build();
+    // SAFETY: 多发 accept 不带地址输出参数，不引用调用方内存；fd 由随操作保留的租约
+    // 保持打开；非负结果是内核刚装入的 fd。
     unsafe {
         uring::start_multi_shot(
             entry,
             ResultKind::FileDescriptor,
             unclaimed_connection_threshold,
+            Rc::clone(socket),
         )
     }
 }

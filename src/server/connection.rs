@@ -9,7 +9,7 @@ use std::pin::pin;
 use std::rc::Rc;
 use std::task::{Poll, Waker};
 
-use super::outbox::{Aborted, Outbox};
+use super::outbox::{Aborted, Outbox, Side};
 use crate::config::BackpressureLimits;
 use crate::engine::Engine;
 use crate::net::{Receiver, TcpStream};
@@ -96,7 +96,8 @@ impl Drop for ConnectionSlot {
     }
 }
 
-/// 读取与写出两个任务共同持有的连接，最后一个任务退出时 fd 关闭、名额归还。
+/// 读取与写出两个任务共同持有的连接。最后一个任务退出时名额归还、socket 租约释放；
+/// fd 在连接与它的操作都结束后关闭。
 struct Connection {
     client_id: u64,
     stream: TcpStream,
@@ -247,7 +248,11 @@ impl<'connection> Reader<'connection> {
 
     /// 取下一块数据。
     async fn receive(&mut self) -> Result<ProvidedBuffer, ReadEnd> {
-        match self.outbox.unless_aborted(self.receiver.receive()).await? {
+        match self
+            .outbox
+            .unless_aborted(Side::Reader, self.receiver.receive())
+            .await?
+        {
             Ok(Some(buffer)) => Ok(buffer),
             Ok(None) => Err(ReadEnd::PeerClosed),
             Err(error) => Err(ReadEnd::ReceiveFailed(error)),
@@ -342,10 +347,15 @@ async fn write_loop(connection: Rc<Connection>) {
 
 /// 一直发送，直到读取任务收尾且响应冲干，或连接已经中止。
 async fn write_responses(stream: &TcpStream, outbox: &Outbox) -> io::Result<()> {
-    // 同一时刻只有一个在飞的 send（crate 根文档不变量 5）：这个任务顺序地 await
-    // 每一次发送，结构上就不可能并发。
     while let Some(unsent) = outbox.next_to_send().await {
-        let (sent, _) = stream.send(unsent).await;
+        // 同一时刻至多一个在飞的 send（crate 根文档不变量 5）：每次发送要么等到完成，要么在
+        // 连接中止时随 future 丢弃——丢弃即取消——循环就此结束。
+        let Ok((sent, _)) = outbox
+            .unless_aborted(Side::Writer, stream.send(unsent))
+            .await
+        else {
+            return Ok(());
+        };
         match sent? {
             // 不该发生；不当作失败会变成死循环。
             0 => return Err(io::ErrorKind::WriteZero.into()),
@@ -360,15 +370,30 @@ async fn write_responses(stream: &TcpStream, outbox: &Outbox) -> io::Result<()> 
 mod tests {
     use std::cell::RefCell;
     use std::future::Future;
+    use std::io::Read;
+    use std::net::SocketAddr;
     use std::ops::ControlFlow;
     use std::rc::Rc;
+    use std::sync::mpsc;
     use std::task::{Context, Poll, Waker};
+    use std::thread;
+    use std::time::{Duration, Instant};
 
-    use super::{ConnectionSlot, ConnectionSlots, Outbox, Pause, Session, handle_frame};
-    use crate::config::{BackpressureLimits, Watermarks};
+    use socket2::{Domain, Socket, Type};
+
+    use super::{
+        Connection, ConnectionSlot, ConnectionSlots, Outbox, Pause, Session, handle_frame,
+        write_responses,
+    };
+    use crate::config::{BackpressureLimits, IoUringConfig, Watermarks};
     use crate::engine::Engine;
+    use crate::net::TcpListener;
+    use crate::resp::ReplySink;
     use crate::resp::wire::RequestAssembler;
-    use crate::runtime::executor::{run_ready_tasks, spawn};
+    use crate::runtime::EventLoop;
+    use crate::runtime::executor::{run_ready_tasks, spawn, yield_now};
+    use crate::runtime::timers::sleep_until;
+    use crate::runtime::uring::tracked_operation_count;
     use crate::runtime::watermark_gate::WatermarkGate;
 
     fn outbox(connection_limit: usize) -> Outbox {
@@ -503,5 +528,91 @@ mod tests {
         let (handled, flow) = process(&pipeline, &outbox, 64);
         assert_eq!(handled, 1);
         assert!(matches!(flow, ControlFlow::Break(Pause::Closed)));
+    }
+
+    /// 反复让出直到 `condition` 成立，超过轮数上限就失败。
+    async fn spin_until(condition: impl Fn() -> bool) {
+        for _ in 0..10_000 {
+            if condition() {
+                return;
+            }
+            yield_now().await;
+        }
+        panic!("等待的条件始终没有成立");
+    }
+
+    /// 以 4 KiB 的接收缓冲连上 `address`，收到信号才开始读，读到服务端关闭为止，返回
+    /// 读到的字节数。
+    fn spawn_stalled_client(address: SocketAddr) -> (mpsc::Sender<()>, thread::JoinHandle<usize>) {
+        let (start_reading, reading_started) = mpsc::channel::<()>();
+        let client = thread::spawn(move || {
+            let socket = Socket::new(Domain::for_address(address), Type::STREAM, None).unwrap();
+            socket.set_recv_buffer_size(4096).unwrap();
+            socket.connect(&address.into()).unwrap();
+            let mut connection = std::net::TcpStream::from(socket);
+            reading_started.recv().unwrap();
+            connection
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut received = Vec::new();
+            connection
+                .read_to_end(&mut received)
+                .expect("服务端应当关闭连接而不是让客户端超时");
+            received.len()
+        });
+        (start_reading, client)
+    }
+
+    #[test]
+    fn aborting_releases_a_writer_stuck_on_a_send() {
+        let listener = TcpListener::bind("127.0.0.1:0".parse().unwrap(), 16).unwrap();
+        let (start_reading, client) = spawn_stalled_client(listener.local_address());
+
+        let mut event_loop = EventLoop::new(&IoUringConfig::default()).unwrap();
+        let response_length = event_loop
+            .block_on(async move {
+                let stream = listener.acceptor(1).accept().await.unwrap();
+                spin_until(|| tracked_operation_count() == 0).await;
+                let global = Rc::new(WatermarkGate::new(
+                    Watermarks::new(1 << 30, 1 << 29).unwrap(),
+                ));
+                let connection = Rc::new(Connection {
+                    client_id: 1,
+                    stream,
+                    outbox: Outbox::new(
+                        Watermarks::new(1 << 30, 1 << 29).unwrap(),
+                        Rc::clone(&global),
+                    ),
+                    _slot: acquire_now(&mut ConnectionSlots::new(1)),
+                });
+                connection
+                    .outbox
+                    .reply(|encoder| encoder.bulk_string(&vec![b'x'; 16 << 20]));
+                let response_length = global.used();
+
+                let writer = spawn({
+                    let connection = Rc::clone(&connection);
+                    async move { write_responses(&connection.stream, &connection.outbox).await }
+                });
+                sleep_until(Instant::now() + Duration::from_millis(200)).await;
+                assert!(!writer.is_finished(), "客户端不读，发送卡在内核里");
+                assert_eq!(tracked_operation_count(), 1);
+
+                connection.outbox.abort();
+                spin_until(|| writer.is_finished()).await;
+                assert!(writer.await.is_ok(), "中止之后写出任务正常退出");
+
+                drop(connection);
+                spin_until(|| tracked_operation_count() == 0).await;
+                assert_eq!(global.used(), 0);
+                start_reading.send(()).unwrap();
+                response_length
+            })
+            .unwrap();
+
+        assert!(
+            client.join().unwrap() < response_length,
+            "中止之后剩余的响应不再写出"
+        );
     }
 }

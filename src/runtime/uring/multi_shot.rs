@@ -6,6 +6,7 @@
 //! 请求取消。操作停下后，数据留在 socket 缓冲里（TCP 窗口随之关闭），连接留在
 //! backlog 里，背压都端到端传到对端；消费者取尽事件后自行重新提交。
 
+use std::any::Any;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::future::{Future, poll_fn};
@@ -40,9 +41,11 @@ pub struct MultiShotEvent {
 }
 
 /// 一个多发操作的共享状态：消费者与 reactor 各持一个 `Rc`。
-pub(crate) struct MultiShotShared {
+pub(crate) struct MultiShotShared<R: ?Sized> {
     result_kind: ResultKind,
     state: RefCell<State>,
+    /// SQE 引用的 fd 的所有者，保留到最终完成事件被收割。
+    _resources: R,
 }
 
 struct State {
@@ -66,13 +69,17 @@ pub(crate) struct Delivered {
     pub(crate) cancel: bool,
 }
 
-impl MultiShotShared {
-    pub(crate) fn new(result_kind: ResultKind, unclaimed_event_threshold: usize) -> Rc<Self> {
+impl MultiShotShared<dyn Any> {
+    pub(crate) fn new(
+        result_kind: ResultKind,
+        unclaimed_event_threshold: usize,
+        resources: impl Any,
+    ) -> Rc<Self> {
         debug_assert!(
             unclaimed_event_threshold > 0,
             "待取阈值为 0 会让每次投递都触发取消"
         );
-        Rc::new(Self {
+        Rc::new(MultiShotShared {
             result_kind,
             state: RefCell::new(State {
                 events: VecDeque::new(),
@@ -82,6 +89,7 @@ impl MultiShotShared {
                 cancel_requested: false,
                 abandoned: false,
             }),
+            _resources: resources,
         })
     }
 
@@ -164,13 +172,13 @@ impl MultiShotShared {
 
 /// 一个多发操作。drop 时若操作尚未结束就取消它。
 pub struct MultiShot {
-    shared: Rc<MultiShotShared>,
+    shared: Rc<MultiShotShared<dyn Any>>,
     /// 取消请求靠它指认操作。
     id: OperationId,
 }
 
 impl MultiShot {
-    pub(crate) fn new(shared: Rc<MultiShotShared>, id: OperationId) -> Self {
+    pub(crate) fn new(shared: Rc<MultiShotShared<dyn Any>>, id: OperationId) -> Self {
         Self { shared, id }
     }
 
@@ -190,6 +198,7 @@ impl Drop for MultiShot {
 
 #[cfg(test)]
 mod tests {
+    use std::any::Any;
     use std::io::Read;
     use std::os::fd::{AsRawFd, IntoRawFd};
     use std::os::unix::net::UnixStream;
@@ -198,15 +207,15 @@ mod tests {
     use super::{Delivered, MultiShotEvent, MultiShotShared, ResultKind};
     use crate::runtime::uring::Completion;
 
-    fn deliver(shared: &MultiShotShared, result: i32, is_last: bool) -> Delivered {
+    fn deliver(shared: &MultiShotShared<dyn Any>, result: i32, is_last: bool) -> Delivered {
         shared.deliver(Completion { result, flags: 0 }, None, is_last)
     }
 
-    fn poll_event(shared: &MultiShotShared) -> Poll<Option<MultiShotEvent>> {
+    fn poll_event(shared: &MultiShotShared<dyn Any>) -> Poll<Option<MultiShotEvent>> {
         shared.poll_next(Waker::noop())
     }
 
-    fn poll(shared: &MultiShotShared) -> Poll<Option<i32>> {
+    fn poll(shared: &MultiShotShared<dyn Any>) -> Poll<Option<i32>> {
         poll_event(shared).map(|event| event.map(|event| event.completion.result))
     }
 
@@ -217,7 +226,7 @@ mod tests {
 
     #[test]
     fn events_are_taken_in_arrival_order_then_the_end_is_reported() {
-        let shared = MultiShotShared::new(ResultKind::ByteCount, 8);
+        let shared = MultiShotShared::new(ResultKind::ByteCount, 8, ());
         assert_eq!(poll(&shared), Poll::Pending);
 
         deliver(&shared, 1, false);
@@ -229,7 +238,7 @@ mod tests {
 
     #[test]
     fn a_lagging_consumer_triggers_exactly_one_cancellation() {
-        let shared = MultiShotShared::new(ResultKind::ByteCount, 2);
+        let shared = MultiShotShared::new(ResultKind::ByteCount, 2, ());
         assert!(!deliver(&shared, 1, false).cancel);
         assert!(deliver(&shared, 2, false).cancel, "待取数到达阈值");
         assert!(
@@ -241,13 +250,13 @@ mod tests {
     #[test]
     fn the_last_event_never_requests_cancellation() {
         // 操作已经结束，取消只会白白占一个 SQE。
-        let shared = MultiShotShared::new(ResultKind::ByteCount, 1);
+        let shared = MultiShotShared::new(ResultKind::ByteCount, 1, ());
         assert!(!deliver(&shared, 0, true).cancel);
     }
 
     #[test]
     fn a_departing_consumer_cancels_only_a_running_operation() {
-        let running = MultiShotShared::new(ResultKind::ByteCount, 8);
+        let running = MultiShotShared::new(ResultKind::ByteCount, 8, ());
         deliver(&running, 1, false);
         assert!(running.abandon());
         assert!(
@@ -255,18 +264,18 @@ mod tests {
             "未取的事件随消费者离开而释放"
         );
 
-        let finished = MultiShotShared::new(ResultKind::ByteCount, 8);
+        let finished = MultiShotShared::new(ResultKind::ByteCount, 8, ());
         deliver(&finished, 0, true);
         assert!(!finished.abandon());
 
-        let cancelling = MultiShotShared::new(ResultKind::ByteCount, 1);
+        let cancelling = MultiShotShared::new(ResultKind::ByteCount, 1, ());
         deliver(&cancelling, 1, false);
         assert!(!cancelling.abandon(), "已经请求过取消");
     }
 
     #[test]
     fn events_after_departure_are_discarded() {
-        let shared = MultiShotShared::new(ResultKind::ByteCount, 8);
+        let shared = MultiShotShared::new(ResultKind::ByteCount, 8, ());
         shared.abandon();
         let delivered = deliver(&shared, 1, false);
         assert!(delivered.waker.is_none());
@@ -277,14 +286,14 @@ mod tests {
     fn only_non_negative_results_of_descriptor_operations_are_claimed() {
         let (kept, _peer) = UnixStream::pair().unwrap();
         // 字节数恰好等于某个打开的 fd 号时，接管它就会关掉别人的 fd。
-        let counting = MultiShotShared::new(ResultKind::ByteCount, 8);
+        let counting = MultiShotShared::new(ResultKind::ByteCount, 8, ());
         deliver(&counting, kept.as_raw_fd(), false);
         let Poll::Ready(Some(event)) = poll_event(&counting) else {
             panic!("事件已投递");
         };
         assert!(event.file_descriptor.is_none());
 
-        let accepting = MultiShotShared::new(ResultKind::FileDescriptor, 8);
+        let accepting = MultiShotShared::new(ResultKind::FileDescriptor, 8, ());
         deliver(&accepting, -libc::EMFILE, true);
         let Poll::Ready(Some(event)) = poll_event(&accepting) else {
             panic!("事件已投递");
@@ -294,7 +303,7 @@ mod tests {
 
     #[test]
     fn claimed_descriptors_nobody_takes_are_closed() {
-        let shared = MultiShotShared::new(ResultKind::FileDescriptor, 8);
+        let shared = MultiShotShared::new(ResultKind::FileDescriptor, 8, ());
 
         let (queued, queued_peer) = UnixStream::pair().unwrap();
         deliver(&shared, queued_peer.into_raw_fd(), false);

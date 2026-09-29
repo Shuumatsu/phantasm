@@ -1,12 +1,11 @@
-//! 单发操作：一次提交，恰好产出一个完成事件；提交期间调用方的缓冲由内核持有。
+//! 单发操作：一次提交，恰好产出一个完成事件；提交期间调用方的资源由内核使用。
 //!
-//! readiness 式 runtime 里 future 一 drop 就等于取消；完成式不行——drop 时 SQE 可能
-//! 已经交给内核，而内核随时会读写我们的缓冲，提前释放就是 use-after-free。
+//! 资源放在 future 与 reactor 共享的状态里。reactor 那一份引用直到完成事件到达才释放，
+//! 它在不在就是“内核可能仍在使用资源”的唯一凭证：资源随最后一份引用释放，不会早于
+//! 内核放手。
 //!
-//! 因此 [`SingleShot`] 的 `Drop` 不取消操作，而是把资源**寄存**到共享状态里，
-//! 等完成事件到达才真正释放。
+//! drop 即取消：尚未发布的撤回，已经发布的请求内核取消，资源留到完成事件。
 
-use std::any::Any;
 use std::cell::RefCell;
 use std::future::Future;
 use std::pin::Pin;
@@ -14,33 +13,34 @@ use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
 use super::completion::Completion;
+use super::operation_table::OperationId;
 
-/// 提交期间由内核持有的资源。
+/// 提交期间由内核使用的资源。
 ///
 /// # Safety
 ///
-/// 内核保存的是指向缓冲内容的裸指针，而等待中的 future 可以被移动。实现者必须
-/// 保证移动 `Self` 不会移动内核所指向的那块内存：堆上的缓冲（`Bytes`、`Vec`、
-/// `Box<[T]>`）满足，内联数组不满足。
-pub unsafe trait StableResources: Unpin + 'static {}
+/// SQE 在资源移入共享状态之前构造，内核保存的是那时取得的裸指针。实现者必须保证
+/// 移动 `Self` 不会移动内核所指向的那块内存：堆上的缓冲（`Bytes`、`Vec`、`Box<[T]>`）
+/// 满足，内联数组不满足。
+pub unsafe trait StableResources: 'static {}
 
 // SAFETY: 内容在堆上，移动句柄不移动内容。
 unsafe impl StableResources for bytes::Bytes {}
 // SAFETY: 同上。
-unsafe impl<T: Unpin + 'static> StableResources for Vec<T> {}
+unsafe impl<T: 'static> StableResources for Vec<T> {}
 // SAFETY: 同上。
 unsafe impl<T: 'static + ?Sized> StableResources for Box<T> {}
+// SAFETY: 同上。
+unsafe impl<T: 'static + ?Sized> StableResources for Rc<T> {}
 // SAFETY: 没有缓冲，内核不持有任何指针。
 unsafe impl StableResources for () {}
 // SAFETY: 两个分量各自满足，元组只是把它们放在一起。
 unsafe impl<A: StableResources, B: StableResources> StableResources for (A, B) {}
 
 /// 一个单发操作的共享状态：future 与 reactor 各持一个 `Rc`。
-///
-/// 状态由双方共享，future 的 `poll` 与 `drop` 因此无需访问 reactor，取消安全
-/// 收敛成对这一个 `RefCell` 的读写。
-pub(crate) struct SingleShotShared {
+pub(crate) struct SingleShotShared<R: ?Sized> {
     state: RefCell<State>,
+    resources: R,
 }
 
 enum State {
@@ -48,27 +48,22 @@ enum State {
     Waiting(Option<Waker>),
     /// 完成事件已到，future 还没来取。
     Ready(Completion),
-    /// future 已 drop，内核可能仍在读写这些资源；等完成事件到达才释放。
-    Abandoned(Box<dyn Any>),
 }
 
-impl SingleShotShared {
-    pub(crate) fn new() -> Rc<Self> {
+impl<R: StableResources> SingleShotShared<R> {
+    pub(crate) fn new(resources: R) -> Rc<Self> {
         Rc::new(Self {
             state: RefCell::new(State::Waiting(None)),
+            resources,
         })
     }
+}
 
+impl<R: ?Sized> SingleShotShared<R> {
     /// reactor 收到完成事件。返回需要唤醒的 waker。
-    ///
-    /// 资源若寄存在此，会在返回前释放——此刻内核已经交还所有权。
     pub(crate) fn complete(&self, completion: Completion) -> Option<Waker> {
         match self.state.replace(State::Ready(completion)) {
             State::Waiting(waker) => waker,
-            State::Abandoned(resources) => {
-                drop(resources);
-                None
-            }
             State::Ready(_) => {
                 debug_assert!(false, "单发操作收到了两次完成事件");
                 None
@@ -84,43 +79,33 @@ impl SingleShotShared {
                 *registered = Some(waker.clone());
                 None
             }
-            State::Abandoned(_) => unreachable!("future drop 之后不可能再被轮询"),
         }
     }
 
-    /// future 被 drop 而操作还没完成：把资源寄存起来。
-    fn abandon(&self, resources: Box<dyn Any>) {
-        let mut state = self.state.borrow_mut();
-        if matches!(&*state, State::Ready(_)) {
-            // 完成事件已到，内核不再碰这块内存。借用之外释放，避免 Drop 里的
-            // 任意代码重入这个 RefCell。
-            drop(state);
-            drop(resources);
-            return;
-        }
-        debug_assert!(
-            !matches!(&*state, State::Abandoned(_)),
-            "同一个操作的资源被寄存了两次"
-        );
-        *state = State::Abandoned(resources);
+    /// 消费者离开：完成事件到达时不再唤醒它的任务，登记表也不再经 waker 延长那个
+    /// 任务的寿命。
+    fn clear_waker(&self) {
+        // 借用之外析构 waker，避免析构里的任意代码重入这个 `RefCell`。
+        let _waker = match &mut *self.state.borrow_mut() {
+            State::Waiting(waker) => waker.take(),
+            State::Ready(_) => None,
+        };
     }
 }
 
-/// 一个单发操作。
-///
-/// 完成时把资源交还给调用方，这样调用方可以复用缓冲。drop 不取消操作——见模块
-/// 文档。
+/// 一个单发操作。完成时把资源交还给调用方；drop 即取消。
 pub struct SingleShot<R: StableResources> {
-    shared: Rc<SingleShotShared>,
-    /// 随操作保留的资源。`None` 表示已经交还给调用方。
-    resources: Option<R>,
+    /// 取消请求靠它指认操作。
+    id: OperationId,
+    /// `None` 表示结果连同资源已经交还调用方。
+    shared: Option<Rc<SingleShotShared<R>>>,
 }
 
 impl<R: StableResources> SingleShot<R> {
-    pub(crate) fn new(shared: Rc<SingleShotShared>, resources: R) -> Self {
+    pub(crate) fn new(id: OperationId, shared: Rc<SingleShotShared<R>>) -> Self {
         Self {
-            shared,
-            resources: Some(resources),
+            id,
+            shared: Some(shared),
         }
     }
 }
@@ -129,20 +114,27 @@ impl<R: StableResources> Future for SingleShot<R> {
     type Output = (Completion, R);
 
     fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
-        match self.shared.poll(context.waker()) {
-            Some(completion) => {
-                let resources = self.resources.take().expect("同一个操作被轮询到完成两次");
-                Poll::Ready((completion, resources))
-            }
-            None => Poll::Pending,
-        }
+        let shared = self.shared.as_ref().expect("同一个操作被轮询到完成两次");
+        let Some(completion) = shared.poll(context.waker()) else {
+            return Poll::Pending;
+        };
+        // 收割在投递完成事件的同一步里注销登记，完成事件一到，这就是唯一的引用。
+        let SingleShotShared { resources, .. } = self
+            .shared
+            .take()
+            .and_then(Rc::into_inner)
+            .expect("完成事件到达时登记已经注销");
+        Poll::Ready((completion, resources))
     }
 }
 
 impl<R: StableResources> Drop for SingleShot<R> {
     fn drop(&mut self) {
-        if let Some(resources) = self.resources.take() {
-            self.shared.abandon(Box::new(resources));
+        let Some(shared) = &self.shared else { return };
+        // 登记表仍持有另一份引用：内核可能仍在使用资源，交给 reactor 按阶段处理。
+        if Rc::strong_count(shared) > 1 {
+            shared.clear_waker();
+            super::reactor::cancel(self.id);
         }
     }
 }

@@ -1,5 +1,6 @@
 //! io_uring 环的持有者：提交 SQE、收割 CQE。
 
+use std::any::Any;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::io;
@@ -49,18 +50,20 @@ impl Drop for ReactorGuard {
 ///
 /// # Safety
 ///
-/// `entry` 里的裸指针必须指向 `resources` 内部，且在操作完成前保持有效。
+/// `entry` 里的裸指针必须指向 `resources` 的堆内容；`entry` 引用的 fd 必须由 `resources`
+/// 保持打开。二者都要维持到完成事件被收割：操作可能在 future drop 之后才结束。
 /// 调用方应当把这个函数包装成针对具体操作的安全接口。
 pub(crate) unsafe fn start_single_shot<R: StableResources>(
     entry: squeue::Entry,
     resources: R,
 ) -> SingleShot<R> {
     with_reactor(|reactor| {
-        let shared = SingleShotShared::new();
-        let target = CompletionTarget::SingleShot(Rc::clone(&shared));
+        let shared = SingleShotShared::new(resources);
+        let erased: Rc<SingleShotShared<dyn Any>> = shared.clone();
+        let target = CompletionTarget::SingleShot(erased);
         // SAFETY: 由本函数的调用方保证。
-        unsafe { reactor.track(entry, target) };
-        SingleShot::new(shared, resources)
+        let id = unsafe { reactor.track(entry, target) };
+        SingleShot::new(id, shared)
     })
 }
 
@@ -71,8 +74,8 @@ pub(crate) unsafe fn start_single_shot<R: StableResources>(
 ///
 /// # Safety
 ///
-/// `entry` 不得引用任何用户内存：多发操作没有随行资源，数据只能落进
-/// provided buffer 池。
+/// `entry` 不得引用任何用户内存：数据只能落进 provided buffer 池。`entry` 引用的 fd
+/// 必须由 `resources` 保持打开，直到最后一个完成事件被收割。
 ///
 /// `result_kind` 必须如实描述 `entry` 的非负结果：声明为
 /// [`ResultKind::FileDescriptor`] 时，每个非负结果都会被当作无主的新 fd 接管并
@@ -81,9 +84,10 @@ pub(crate) unsafe fn start_multi_shot(
     entry: squeue::Entry,
     result_kind: ResultKind,
     unclaimed_event_threshold: usize,
+    resources: impl Any,
 ) -> MultiShot {
     with_reactor(|reactor| {
-        let shared = MultiShotShared::new(result_kind, unclaimed_event_threshold);
+        let shared = MultiShotShared::new(result_kind, unclaimed_event_threshold, resources);
         let target = CompletionTarget::MultiShot(Rc::clone(&shared));
         // SAFETY: 由本函数的调用方保证。
         let id = unsafe { reactor.track(entry, target) };
@@ -91,7 +95,7 @@ pub(crate) unsafe fn start_multi_shot(
     })
 }
 
-/// 取消一个多发操作，见 [`Reactor::cancel`]。
+/// 取消一个操作，见 [`Reactor::cancel`]。
 ///
 /// 在 drop 路径上调用，所以容忍 reactor 已经卸载（例如线程退出时任务晚于 reactor
 /// 析构）：环已经不在，操作自然也不在了。
@@ -230,7 +234,7 @@ impl Reactor {
     ///
     /// # Safety
     ///
-    /// `entry` 引用的内存在操作的最后一个完成事件到达前必须有效，见
+    /// `entry` 引用的内存与 fd 在操作的最后一个完成事件到达前必须有效，见
     /// [`start_single_shot`]。
     unsafe fn track(&mut self, entry: squeue::Entry, target: CompletionTarget) -> OperationId {
         let id = self.operations.insert(entry, target);
@@ -340,8 +344,9 @@ impl Reactor {
 
     /// 收割完成事件并唤醒等待者。
     ///
-    /// 唤醒在持有 reactor 借用的情况下进行：`Waker::wake` 只是把 `Runnable` 推进
-    /// 运行队列，不会执行任务体，因此不可能重入 reactor。
+    /// 唤醒与注销都在持有 reactor 借用的情况下进行：`Waker::wake` 只是把 `Runnable`
+    /// 推进运行队列，不会执行任务体；注销和丢弃事件时释放的资源（缓冲、socket 租约、
+    /// provided buffer 租约、fd），析构都不访问 reactor。因此不可能重入 reactor。
     fn reap_completions(&mut self) {
         let Self {
             ring,
@@ -400,7 +405,10 @@ impl Reactor {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{self, Read, Write};
     use std::net::{Ipv4Addr, SocketAddr};
+    use std::os::fd::AsRawFd;
+    use std::rc::Rc;
     use std::sync::mpsc;
     use std::thread;
     use std::time::{Duration, Instant};
@@ -411,8 +419,8 @@ mod tests {
     use socket2::{Domain, SockAddr, Socket, Type};
 
     use super::{
-        DriveError, MultiShot, OperationId, Publication, ResultKind, Stage, Wait, start_multi_shot,
-        start_single_shot, tracked_operation_count, with_reactor,
+        DriveError, MultiShot, OperationId, PROVIDED_BUFFER_GROUP, Publication, ResultKind, Stage,
+        Wait, start_multi_shot, start_single_shot, tracked_operation_count, with_reactor,
     };
     use crate::config::IoUringConfig;
     use crate::runtime::executor::yield_now;
@@ -430,31 +438,50 @@ mod tests {
     }
 
     fn file_descriptor(socket: &Socket) -> types::Fd {
-        types::Fd(std::os::fd::AsRawFd::as_raw_fd(socket))
+        types::Fd(socket.as_raw_fd())
     }
 
-    fn listening_socket() -> Socket {
+    fn socket_pair() -> (Socket, Socket) {
+        Socket::pair(Domain::UNIX, Type::STREAM, None).expect("socketpair")
+    }
+
+    fn listening_socket() -> Rc<Socket> {
         let socket = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
         let loopback = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
         socket.bind(&SockAddr::from(loopback)).unwrap();
         socket.listen(16).unwrap();
-        socket
+        Rc::new(socket)
     }
 
     fn local_address(socket: &Socket) -> SocketAddr {
         socket.local_addr().unwrap().as_socket().unwrap()
     }
 
-    fn accept_multi(listener: &Socket) -> MultiShot {
+    fn accept_multi(listener: &Rc<Socket>) -> MultiShot {
         let entry = opcode::AcceptMulti::new(file_descriptor(listener)).build();
-        // SAFETY: 不带地址输出参数，不引用调用方内存；非负结果是新连接的 fd。
-        unsafe { start_multi_shot(entry, ResultKind::FileDescriptor, usize::MAX) }
+        // SAFETY: 不带地址输出参数，不引用调用方内存；fd 由随操作保留的租约保持打开；
+        // 非负结果是新连接的 fd。
+        unsafe {
+            start_multi_shot(
+                entry,
+                ResultKind::FileDescriptor,
+                usize::MAX,
+                Rc::clone(listener),
+            )
+        }
     }
 
     /// 启动一个无操作，用于验证提交/收割回路本身。
     fn start_nop() -> super::SingleShot<()> {
-        // SAFETY: Nop 不引用任何内存。
+        // SAFETY: Nop 不引用任何内存或 fd。
         unsafe { start_single_shot(opcode::Nop::new().build(), ()) }
+    }
+
+    /// 启动一个无操作，资源是 `probe` 的一份克隆：`probe` 的引用计数回到 1，说明资源
+    /// 已经释放。
+    fn start_probed_nop(probe: &Rc<()>) -> super::SingleShot<Rc<()>> {
+        // SAFETY: Nop 不引用任何内存或 fd。
+        unsafe { start_single_shot(opcode::Nop::new().build(), Rc::clone(probe)) }
     }
 
     /// 反复让出直到 `condition` 成立，超过 `rounds` 轮就失败。
@@ -624,24 +651,166 @@ mod tests {
     }
 
     #[test]
-    fn dropping_an_operation_escrows_its_resources_until_the_completion_arrives() {
+    fn dropping_an_unpublished_operation_withdraws_it_and_releases_its_resources() {
+        let _event_loop = event_loop();
+        let probe = Rc::new(());
+        drop(start_probed_nop(&probe));
+        assert_eq!(tracked_operation_count(), 0, "未发布的操作在用户态直接撤回");
+        assert_eq!(Rc::strong_count(&probe), 1, "撤回之后资源随句柄释放");
+    }
+
+    #[test]
+    fn dropping_a_published_operation_keeps_its_resources_until_its_completion_is_reaped() {
+        let (local, peer) = socket_pair();
         let mut event_loop = event_loop();
-        event_loop
-            .block_on(async {
-                let buffer = vec![0_u8; 4096];
-                // SAFETY: Nop 不读这块缓冲；这里只是要一个非空的 resources 来
-                // 验证寄存路径。
-                let operation = unsafe { start_single_shot(opcode::Nop::new().build(), buffer) };
+        let (local, peer) = event_loop
+            .block_on(async move {
+                // 套接字租约兼作探针：操作持有一份，计数回到 1 说明资源已经释放。
+                let local = Rc::new(local);
+                let buffer = vec![0_u8; 64];
+                let entry = opcode::Recv::new(
+                    file_descriptor(&local),
+                    buffer.as_ptr().cast_mut(),
+                    buffer.len() as u32,
+                )
+                .build();
+                // SAFETY: 指针指向 buffer 的堆内容；fd 由随操作保留的租约保持打开。
+                let operation = unsafe { start_single_shot(entry, (buffer, Rc::clone(&local))) };
+                // 经过一次 enter：接收进入内核，停在等数据上。
+                yield_now().await;
+
                 drop(operation);
                 assert_eq!(
                     tracked_operation_count(),
                     1,
-                    "内核可能仍持有资源，登记不能立刻注销"
+                    "内核可能仍在使用资源，登记要等完成事件"
                 );
+                assert_eq!(Rc::strong_count(&local), 2, "资源随登记保留");
 
                 spin_until(1000, || tracked_operation_count() == 0).await;
+                assert_eq!(
+                    Rc::strong_count(&local),
+                    1,
+                    "完成事件收割之后资源随登记释放"
+                );
+                (local, peer)
             })
             .unwrap();
+
+        (&peer).write_all(b"after").unwrap();
+        local.set_nonblocking(true).unwrap();
+        let mut received = [0_u8; 8];
+        let length = (&*local).read(&mut received).expect("数据留在本端");
+        assert_eq!(&received[..length], b"after", "被取消的接收没有取走数据");
+    }
+
+    #[test]
+    fn dropping_an_operation_whose_completion_was_reaped_releases_its_resources() {
+        let mut event_loop = event_loop();
+        event_loop
+            .block_on(async {
+                let probe = Rc::new(());
+                let operation = start_probed_nop(&probe);
+                spin_until(1000, || tracked_operation_count() == 0).await;
+                assert_eq!(Rc::strong_count(&probe), 2, "结果未取，资源留在句柄里");
+
+                drop(operation);
+                assert_eq!(Rc::strong_count(&probe), 1);
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn a_handle_outliving_its_reactor_leaves_the_next_reactor_alone() {
+        let first = event_loop();
+        let stale_id = next_operation_id();
+        let stale = start_nop();
+        drop(first);
+
+        let _second = event_loop();
+        assert_eq!(next_operation_id(), stale_id, "新 reactor 复用了同一个身份");
+        let _fresh = start_nop();
+        drop(stale);
+        assert_eq!(
+            tracked_operation_count(),
+            1,
+            "旧句柄不能以旧身份撤回新 reactor 的操作"
+        );
+    }
+
+    #[test]
+    fn a_published_send_keeps_its_socket_open_until_it_ends() {
+        a_published_operation_keeps_its_socket_open(|socket| {
+            let payload = Bytes::from_static(b"stale");
+            let entry = opcode::Send::new(
+                file_descriptor(socket),
+                payload.as_ptr(),
+                payload.len() as u32,
+            )
+            .build();
+            // SAFETY: 指针指向 payload 的堆缓冲；fd 由随操作保留的租约保持打开。
+            unsafe { start_single_shot(entry, (payload, Rc::clone(socket))) }
+        });
+    }
+
+    #[test]
+    fn a_published_multi_shot_receive_keeps_its_socket_open_until_it_ends() {
+        a_published_operation_keeps_its_socket_open(|socket| {
+            let entry =
+                opcode::RecvMulti::new(file_descriptor(socket), PROVIDED_BUFFER_GROUP).build();
+            // SAFETY: 数据只落进 provided buffer 池；fd 由随操作保留的租约保持打开；非负
+            // 结果是字节数。
+            unsafe { start_multi_shot(entry, ResultKind::ByteCount, usize::MAX, Rc::clone(socket)) }
+        });
+    }
+
+    /// 操作装进 SQ、还没 enter 时连同本地租约一起被 drop。操作持有的租约让 fd 保持打开：
+    /// 号码不会交给新 socket，SQE 被内核取走时也就不会作用到新 socket 上。
+    fn a_published_operation_keeps_its_socket_open<O: 'static>(
+        start: impl FnOnce(&Rc<Socket>) -> O + 'static,
+    ) {
+        let (local, old_peer) = socket_pair();
+        let mut event_loop = event_loop();
+        let (old_peer, fresh_local, fresh_peer) = event_loop
+            .block_on(async move {
+                let local = Rc::new(local);
+                let operation = start(&local);
+                with_reactor(|reactor| reactor.publish());
+                drop(operation);
+                let stale = local.as_raw_fd();
+                drop(local);
+
+                let (fresh_local, fresh_peer) = socket_pair();
+                assert_ne!(fresh_local.as_raw_fd(), stale, "fd 仍由操作的租约占着");
+                assert_ne!(fresh_peer.as_raw_fd(), stale, "fd 仍由操作的租约占着");
+                (&fresh_peer).write_all(b"fresh").unwrap();
+
+                spin_until(1000, || tracked_operation_count() == 0).await;
+                (old_peer, fresh_local, fresh_peer)
+            })
+            .unwrap();
+
+        old_peer
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        (&old_peer)
+            .read_to_end(&mut Vec::new())
+            .expect("操作结束、最后一份租约释放之后 socket 关闭，对端读到 EOF");
+
+        fresh_local.set_nonblocking(true).unwrap();
+        fresh_peer.set_nonblocking(true).unwrap();
+        let mut received = [0_u8; 16];
+        let length = (&fresh_local).read(&mut received).unwrap();
+        assert_eq!(
+            &received[..length],
+            b"fresh",
+            "新 socket 上的数据没有被读走"
+        );
+        assert_eq!(
+            (&fresh_peer).read(&mut received).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock,
+            "新 socket 上没有写入数据"
+        );
     }
 
     #[test]
@@ -683,28 +852,35 @@ mod tests {
 
     #[test]
     fn bytes_round_trip_through_a_socket_pair() {
-        let (sender, receiver) =
-            Socket::pair(Domain::UNIX, Type::STREAM, None).expect("socketpair");
-        let sender_fd = types::Fd(std::os::fd::AsRawFd::as_raw_fd(&sender));
-        let receiver_fd = types::Fd(std::os::fd::AsRawFd::as_raw_fd(&receiver));
+        let (sender, receiver) = socket_pair();
 
         let mut event_loop = event_loop();
         let received = event_loop
             .block_on(async move {
+                let (sender, receiver) = (Rc::new(sender), Rc::new(receiver));
                 let payload = Bytes::from_static(b"*1\r\n$4\r\nPING\r\n");
-                let entry =
-                    opcode::Send::new(sender_fd, payload.as_ptr(), payload.len() as u32).build();
-                // SAFETY: 指针指向 payload 的堆缓冲；payload 随操作一起移动，
-                // 而移动 `Bytes` 不移动它的内容（见 StableResources）。
-                let (completion, payload) = unsafe { start_single_shot(entry, payload) }.await;
+                let entry = opcode::Send::new(
+                    file_descriptor(&sender),
+                    payload.as_ptr(),
+                    payload.len() as u32,
+                )
+                .build();
+                // SAFETY: 指针指向 payload 的堆缓冲，移动 `Bytes` 不移动它的内容（见
+                // StableResources）；fd 由随操作保留的租约保持打开。
+                let (completion, (payload, _)) =
+                    unsafe { start_single_shot(entry, (payload, sender)) }.await;
                 assert_eq!(completion.to_result().unwrap() as usize, payload.len());
 
                 let buffer = vec![0_u8; 64];
-                let entry =
-                    opcode::Recv::new(receiver_fd, buffer.as_ptr().cast_mut(), buffer.len() as u32)
-                        .build();
-                // SAFETY: 同上，缓冲在堆上且随操作移动。
-                let (completion, mut buffer) = unsafe { start_single_shot(entry, buffer) }.await;
+                let entry = opcode::Recv::new(
+                    file_descriptor(&receiver),
+                    buffer.as_ptr().cast_mut(),
+                    buffer.len() as u32,
+                )
+                .build();
+                // SAFETY: 同上，缓冲在堆上。
+                let (completion, (mut buffer, _)) =
+                    unsafe { start_single_shot(entry, (buffer, receiver)) }.await;
                 let received = completion.to_result().unwrap() as usize;
                 buffer.truncate(received);
                 buffer

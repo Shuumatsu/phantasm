@@ -2,13 +2,14 @@
 
 use std::io;
 use std::net::SocketAddr;
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::OwnedFd;
+use std::rc::Rc;
 
 use bytes::Bytes;
-use io_uring::{opcode, types};
+use io_uring::opcode;
 use socket2::Socket;
 
-use super::Receiver;
+use super::{Receiver, file_descriptor};
 use crate::runtime::uring;
 
 /// 一条已连接的 TCP 流。
@@ -17,14 +18,16 @@ use crate::runtime::uring;
 /// 的必然：内核在操作期间持有缓冲，调用方不能同时持有它。接收则不需要调用方的
 /// 缓冲，数据落进共享的 provided buffer 池（见 [`Receiver`]）。
 pub struct TcpStream {
-    socket: Socket,
+    /// 流与它的每个操作各持一份租约，见 [模块文档](super)。租约属于本线程的 runtime，
+    /// 流因此不能跨线程移动。
+    socket: Rc<Socket>,
 }
 
 impl TcpStream {
     /// 接管一个 accept 出来的 fd。
     pub(super) fn from_accepted(fd: OwnedFd) -> Self {
         Self {
-            socket: Socket::from(fd),
+            socket: Rc::new(Socket::from(fd)),
         }
     }
 
@@ -52,11 +55,15 @@ impl TcpStream {
     /// 发送 `payload`，返回实际写出的字节数与 payload。
     ///
     /// 可能短写：调用方必须按返回值推进自己的游标（见 crate 根文档不变量 5）。
+    ///
+    /// drop 即取消：尚未提交给内核的撤回，payload 一个字节也不会写出；已经提交的请求
+    /// 内核取消，payload 可能已全部、部分或完全没有写出，调用方无从得知，这条流此后
+    /// 只能放弃。
     pub async fn send(&self, payload: Bytes) -> (io::Result<usize>, Bytes) {
         debug_assert!(!payload.is_empty(), "空发送没有意义，且无法区分于对端关闭");
 
         let entry = opcode::Send::new(
-            self.file_descriptor(),
+            file_descriptor(&self.socket),
             payload.as_ptr(),
             payload.len() as u32,
         )
@@ -64,8 +71,10 @@ impl TcpStream {
         .flags(libc::MSG_NOSIGNAL)
         .build();
 
-        // SAFETY: 指针指向 payload 的堆缓冲，移动 `Bytes` 不移动内容。
-        let (completion, payload) = unsafe { uring::start_single_shot(entry, payload) }.await;
+        // SAFETY: 指针指向 payload 的堆缓冲，移动 `Bytes` 不移动内容；fd 由随操作保留的
+        // 租约保持打开。
+        let (completion, (payload, _socket)) =
+            unsafe { uring::start_single_shot(entry, (payload, self.lease())) }.await;
         (completion.to_result().map(|sent| sent as usize), payload)
     }
 
@@ -75,13 +84,14 @@ impl TcpStream {
     }
 
     async fn shutdown(&self, how: libc::c_int) -> io::Result<()> {
-        let entry = opcode::Shutdown::new(self.file_descriptor(), how).build();
-        // SAFETY: Shutdown 不引用任何用户内存。
-        let (completion, ()) = unsafe { uring::start_single_shot(entry, ()) }.await;
+        let entry = opcode::Shutdown::new(file_descriptor(&self.socket), how).build();
+        // SAFETY: Shutdown 不引用任何用户内存；fd 由随操作保留的租约保持打开。
+        let (completion, _socket) = unsafe { uring::start_single_shot(entry, self.lease()) }.await;
         completion.to_result().map(drop)
     }
 
-    pub(super) fn file_descriptor(&self) -> types::Fd {
-        types::Fd(self.socket.as_raw_fd())
+    /// 交给一个操作的 socket 租约。
+    pub(super) fn lease(&self) -> Rc<Socket> {
+        Rc::clone(&self.socket)
     }
 }

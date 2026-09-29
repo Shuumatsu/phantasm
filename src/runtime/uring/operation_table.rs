@@ -3,6 +3,7 @@
 //! 身份即 SQE 的 `user_data`，由表分配。查询与注销都按完整身份核对，键与代数的编码
 //! 不出这个模块。
 
+use std::any::Any;
 use std::rc::Rc;
 
 use io_uring::squeue;
@@ -75,10 +76,13 @@ pub(super) enum Stage {
     Published,
 }
 
+/// 操作的完成事件交给谁。
+///
+/// 表里这一份引用直到操作的最终完成事件才释放：此前身份始终有效，取消请求才能指认它；
+/// 操作的资源也随它保留到那一刻。
 pub(super) enum CompletionTarget {
-    SingleShot(Rc<SingleShotShared>),
-    /// 直到最后一个事件才注销，此前它的身份始终有效，取消请求才能指认它。
-    MultiShot(Rc<MultiShotShared>),
+    SingleShot(Rc<SingleShotShared<dyn Any>>),
+    MultiShot(Rc<MultiShotShared<dyn Any>>),
 }
 
 impl OperationTable {

@@ -4,7 +4,7 @@ use std::io;
 
 use io_uring::opcode;
 
-use super::TcpStream;
+use super::{TcpStream, file_descriptor};
 use crate::runtime::uring::{self, MultiShot, ProvidedBuffer, ResultKind};
 
 /// 一条连接的接收端。
@@ -78,11 +78,19 @@ impl<'stream> Receiver<'stream> {
 }
 
 fn arm(stream: &TcpStream, unclaimed_buffer_threshold: usize) -> MultiShot {
+    let socket = stream.lease();
     let entry =
-        opcode::RecvMulti::new(stream.file_descriptor(), uring::PROVIDED_BUFFER_GROUP).build();
-    // SAFETY: 选 buffer 的接收不引用调用方内存，数据只落进 reactor 持有的池；
-    // 非负结果是字节数。
-    unsafe { uring::start_multi_shot(entry, ResultKind::ByteCount, unclaimed_buffer_threshold) }
+        opcode::RecvMulti::new(file_descriptor(&socket), uring::PROVIDED_BUFFER_GROUP).build();
+    // SAFETY: 选 buffer 的接收不引用调用方内存，数据只落进 reactor 持有的池；fd 由随
+    // 操作保留的租约保持打开；非负结果是字节数。
+    unsafe {
+        uring::start_multi_shot(
+            entry,
+            ResultKind::ByteCount,
+            unclaimed_buffer_threshold,
+            socket,
+        )
+    }
 }
 
 #[cfg(test)]

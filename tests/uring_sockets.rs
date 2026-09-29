@@ -7,6 +7,7 @@ use std::future::{Future, poll_fn};
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr};
 use std::pin::pin;
+use std::sync::mpsc;
 use std::task::Poll;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -18,6 +19,7 @@ use phantasm::runtime::EventLoop;
 use phantasm::runtime::executor::{spawn, yield_now};
 use phantasm::runtime::timers::sleep_until;
 use phantasm::runtime::uring::{provided_buffers_in_use, tracked_operation_count};
+use socket2::{Domain, Socket, Type};
 
 /// 测试里不关心背压时给的待取阈值。
 const UNBOUNDED: usize = usize::MAX;
@@ -80,7 +82,7 @@ async fn spin_until(condition: impl Fn() -> bool) {
 
 /// 接受一条连接，撤掉接受端并等它的多发 accept 退场，此后登记的操作只属于这条
 /// 连接。
-async fn accept_one(listener: &TcpListener) -> TcpStream {
+async fn accept_one(listener: TcpListener) -> TcpStream {
     let stream = listener.acceptor(UNBOUNDED).accept().await.unwrap();
     spin_until(|| tracked_operation_count() == 0).await;
     stream
@@ -109,6 +111,26 @@ async fn sleep_for(duration: Duration) {
     sleep_until(Instant::now() + duration).await;
 }
 
+/// 以 4 KiB 的接收缓冲连上 `address`：不读的话，服务端的发送很快就会卡住。
+fn connect_with_a_small_receive_buffer(address: SocketAddr) -> std::net::TcpStream {
+    let socket = Socket::new(Domain::for_address(address), Type::STREAM, None).unwrap();
+    socket.set_recv_buffer_size(4096).unwrap();
+    socket.connect(&address.into()).unwrap();
+    socket.into()
+}
+
+/// 读到服务端关闭为止，返回读到的全部字节。
+fn read_until_closed(connection: &mut std::net::TcpStream) -> Vec<u8> {
+    connection
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut received = Vec::new();
+    connection
+        .read_to_end(&mut received)
+        .expect("服务端应当关闭连接而不是让客户端超时");
+    received
+}
+
 #[test]
 fn accepts_a_connection_then_receives_and_sends() {
     let listener = TcpListener::bind(loopback(), 128).unwrap();
@@ -124,7 +146,7 @@ fn accepts_a_connection_then_receives_and_sends() {
 
     event_loop()
         .block_on(async move {
-            let stream = accept_one(&listener).await;
+            let stream = accept_one(listener).await;
             stream.disable_nagle().unwrap();
             assert!(stream.peer_address().unwrap().ip().is_loopback());
 
@@ -158,7 +180,7 @@ fn one_submission_keeps_receiving() {
 
     event_loop()
         .block_on(async move {
-            let stream = accept_one(&listener).await;
+            let stream = accept_one(listener).await;
             let mut receiver = stream.receiver(UNBOUNDED);
 
             assert_eq!(&receiver.receive().await.unwrap().unwrap()[..], b"first");
@@ -264,9 +286,9 @@ fn dropping_an_acceptor_closes_connections_it_has_not_handed_out() {
         .map(|_| std::net::TcpStream::connect(address).unwrap())
         .collect();
 
-    // 监听套接字留到最后：它一关，backlog 里的连接也会被重置，就分不清连接是
-    // 被我们关掉的还是根本没被接受。
-    let _listener = event_loop()
+    // 监听套接字随接受端关闭。已接受、留在待取队列的连接，客户端读到 FIN；仍在
+    // backlog 的连接收到 RST。
+    event_loop()
         .block_on(async move {
             let mut acceptor = listener.acceptor(UNBOUNDED);
             let _handed_out = acceptor.accept().await.unwrap();
@@ -275,7 +297,6 @@ fn dropping_an_acceptor_closes_connections_it_has_not_handed_out() {
 
             drop(acceptor);
             spin_until(|| tracked_operation_count() == 0).await;
-            listener
         })
         .unwrap();
 
@@ -304,7 +325,7 @@ fn a_closed_peer_reads_as_end_of_stream() {
 
     event_loop()
         .block_on(async move {
-            let stream = accept_one(&listener).await;
+            let stream = accept_one(listener).await;
             let received = stream.receiver(UNBOUNDED).receive().await;
             assert!(
                 received.unwrap().is_none(),
@@ -335,7 +356,7 @@ fn dropping_a_receiver_cancels_its_operation_and_releases_the_socket() {
 
     event_loop()
         .block_on(async move {
-            let stream = accept_one(&listener).await;
+            let stream = accept_one(listener).await;
             let mut receiver = stream.receiver(UNBOUNDED);
             assert_eq!(&receiver.receive().await.unwrap().unwrap()[..], b"hello");
             assert_eq!(tracked_operation_count(), 1);
@@ -365,7 +386,7 @@ fn a_lagging_reader_stops_receiving_at_its_unclaimed_threshold() {
 
     let received = event_loop_with_pool(BUFFER_COUNT, 256)
         .block_on(async move {
-            let stream = accept_one(&listener).await;
+            let stream = accept_one(listener).await;
             let mut receiver = stream.receiver(UNCLAIMED_THRESHOLD);
             let mut collected = Vec::new();
             collected.extend_from_slice(&receiver.receive().await.unwrap().unwrap());
@@ -402,7 +423,7 @@ fn an_exhausted_pool_parks_the_receiver_until_buffers_return() {
 
     let received = event_loop_with_pool(BUFFER_COUNT, 64)
         .block_on(async move {
-            let stream = accept_one(&listener).await;
+            let stream = accept_one(listener).await;
             let mut receiver = stream.receiver(UNBOUNDED);
 
             // 租走整个池。之后到达的数据让内核回 ENOBUFS，多发接收随之终止。
@@ -451,7 +472,7 @@ fn shutting_down_writes_gives_the_peer_an_eof() {
 
     event_loop()
         .block_on(async move {
-            let stream = accept_one(&listener).await;
+            let stream = accept_one(listener).await;
             let (sent, _) = stream.send(Bytes::from_static(b"+OK\r\n")).await;
             sent.unwrap();
             stream.shutdown_writes().await.unwrap();
@@ -507,4 +528,81 @@ fn connections_are_served_concurrently_by_separate_tasks() {
     for (index, client) in clients.into_iter().enumerate() {
         assert_eq!(client.join().unwrap(), format!("echo: request-{index}"));
     }
+}
+
+#[test]
+fn dropping_an_unsubmitted_send_withdraws_it() {
+    let listener = TcpListener::bind(loopback(), 128).unwrap();
+    let address = listener.local_address();
+    let client = thread::spawn(move || {
+        read_until_closed(&mut std::net::TcpStream::connect(address).unwrap())
+    });
+
+    event_loop()
+        .block_on(async move {
+            let stream = accept_one(listener).await;
+            let mut sending = Box::pin(stream.send(Bytes::from_static(b"withdrawn")));
+            let pending =
+                poll_fn(|context| Poll::Ready(sending.as_mut().poll(context).is_pending())).await;
+            assert!(pending, "还没经过 enter，发送不可能完成");
+
+            drop(sending);
+            assert_eq!(tracked_operation_count(), 0, "未提交的发送在用户态直接撤回");
+        })
+        .unwrap();
+
+    assert!(
+        client.join().unwrap().is_empty(),
+        "被撤回的发送一个字节也没有写出"
+    );
+}
+
+#[test]
+fn dropping_a_send_stuck_in_the_kernel_writes_nothing_more() {
+    const CHUNK_LENGTH: usize = 1 << 20;
+
+    let listener = TcpListener::bind(loopback(), 128).unwrap();
+    let address = listener.local_address();
+    let (start_reading, reading_started) = mpsc::channel::<()>();
+    let client = thread::spawn(move || {
+        let mut connection = connect_with_a_small_receive_buffer(address);
+        reading_started.recv().unwrap();
+        read_until_closed(&mut connection).len()
+    });
+
+    let sent = event_loop()
+        .block_on(async move {
+            let stream = accept_one(listener).await;
+            let chunk = Bytes::from(vec![0_u8; CHUNK_LENGTH]);
+            let mut sent = 0;
+            // 客户端不读，发送迟早卡在内核里等缓冲空间。
+            let stuck = loop {
+                let mut sending = Box::pin(stream.send(chunk.clone()));
+                let mut timeout = Box::pin(sleep_for(Duration::from_millis(200)));
+                let completed = poll_fn(|context| {
+                    if let Poll::Ready((result, _)) = sending.as_mut().poll(context) {
+                        return Poll::Ready(Some(result));
+                    }
+                    timeout.as_mut().poll(context).map(|()| None)
+                })
+                .await;
+                match completed {
+                    Some(result) => sent += result.unwrap(),
+                    None => break sending,
+                }
+            };
+
+            drop(stuck);
+            spin_until(|| tracked_operation_count() == 0).await;
+            drop(stream);
+            start_reading.send(()).unwrap();
+            sent
+        })
+        .unwrap();
+
+    assert_eq!(
+        client.join().unwrap(),
+        sent,
+        "被取消的发送一个字节也没有写出，客户端读到的恰好是完成的发送写出的字节"
+    );
 }

@@ -44,6 +44,13 @@ pub struct Outbox {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Aborted;
 
+/// outbox 两端的任务，各有一个 waker 槽位。
+#[derive(Debug, Clone, Copy)]
+pub enum Side {
+    Reader,
+    Writer,
+}
+
 struct State {
     /// 已编码、还没交给写出任务的响应。
     pending: BytesMut,
@@ -51,7 +58,7 @@ struct State {
     unsent: Bytes,
     open: bool,
     phase: Phase,
-    /// 等待有数据可写的写出任务。每连接只有一个，所以不需要队列。
+    /// 正在等待的写出任务：等数据，或在发送期间等中止。每连接只有一个，所以不需要队列。
     writer: Option<Waker>,
     /// 正在等待的读取任务，本连接闸门重开或中止时唤醒它。
     reader: Option<Waker>,
@@ -60,6 +67,22 @@ struct State {
 impl State {
     fn buffered(&self) -> usize {
         self.pending.len() + self.unsent.len()
+    }
+
+    fn waker_slot(&mut self, side: Side) -> &mut Option<Waker> {
+        match side {
+            Side::Reader => &mut self.reader,
+            Side::Writer => &mut self.writer,
+        }
+    }
+
+    /// 等数据的写出任务。发送在飞时 `unsent` 非空，写出任务发完会自己回来取，不必唤醒。
+    fn idle_writer(&mut self) -> Option<Waker> {
+        if self.unsent.is_empty() {
+            self.writer.take()
+        } else {
+            None
+        }
     }
 }
 
@@ -100,7 +123,7 @@ impl Outbox {
     /// 读取任务在取下一帧之前调用它——控制点必须在执行之前，因为已经执行过的
     /// 命令必须产出响应。
     pub async fn wait_for_room(&self) -> Result<(), Aborted> {
-        self.unless_aborted(async {
+        self.unless_aborted(Side::Reader, async {
             // 本连接只有读取任务会增加占用，等全局闸门期间本连接闸门保持打开。
             poll_fn(|context| {
                 let mut state = self.state.borrow_mut();
@@ -117,11 +140,15 @@ impl Outbox {
         .await
     }
 
-    /// 等 `future` 完成；连接先一步中止就放弃它。
+    /// `side` 等 `future` 完成；连接先一步中止就放弃它。
     ///
-    /// 读取任务可能无限期停留的等待都要经过这里，否则写出侧判定连接失效之后，它会
-    /// 一直占着连接名额和 fd。
-    pub async fn unless_aborted<F: Future>(&self, future: F) -> Result<F::Output, Aborted> {
+    /// 两个任务可能无限期停留的等待都要经过这里——读取任务的接收与等输出空间，写出任务的
+    /// 发送——否则一方判定连接失效之后，另一方会一直占着连接名额和 fd。
+    pub async fn unless_aborted<F: Future>(
+        &self,
+        side: Side,
+        future: F,
+    ) -> Result<F::Output, Aborted> {
         let mut future = pin!(future);
         poll_fn(|context| {
             {
@@ -129,7 +156,7 @@ impl Outbox {
                 if state.phase == Phase::Aborted {
                     return Poll::Ready(Err(Aborted));
                 }
-                state.reader = Some(context.waker().clone());
+                *state.waker_slot(side) = Some(context.waker().clone());
             }
             future.as_mut().poll(context).map(Ok)
         })
@@ -175,7 +202,7 @@ impl Outbox {
             if state.phase == Phase::Open {
                 state.phase = Phase::Draining;
             }
-            state.writer.take()
+            state.idle_writer()
         };
         if let Some(writer) = writer {
             writer.wake();
@@ -204,7 +231,7 @@ impl Outbox {
 }
 
 impl ReplySink for Outbox {
-    /// 编码一个顶层响应值，更新两层占用，并唤醒写出任务。
+    /// 编码一个顶层响应值，更新两层占用，并唤醒等数据的写出任务。
     ///
     /// 连接已经中止时响应无处可去，编码之后丢弃。
     fn reply<R>(&self, encode: impl FnOnce(&mut ResponseEncoder<'_>) -> R) -> R {
@@ -217,7 +244,7 @@ impl ReplySink for Outbox {
                 return result;
             }
             state.open = self.watermarks.next_open(state.open, state.buffered());
-            (result, state.pending.len() - before, state.writer.take())
+            (result, state.pending.len() - before, state.idle_writer())
         };
 
         self.global.charge(written);
@@ -260,13 +287,14 @@ impl Future for NextToSend<'_> {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
-    use std::future::pending;
+    use std::cell::{Cell, RefCell};
+    use std::future::{Future, pending, poll_fn};
     use std::rc::Rc;
+    use std::task::Poll;
 
     use bytes::Bytes;
 
-    use super::{Aborted, Outbox, ReplySink, WatermarkGate, Watermarks};
+    use super::{Aborted, Outbox, ReplySink, Side, WatermarkGate, Watermarks};
     use crate::runtime::executor::{run_ready_tasks, spawn};
 
     fn outbox(connection_limit: usize, global_limit: usize) -> Rc<Outbox> {
@@ -307,9 +335,12 @@ mod tests {
         chunks
     }
 
+    /// 等待的结果：`None` 表示还在等。
+    type Waited = Rc<RefCell<Option<Result<(), Aborted>>>>;
+
     /// 启动一个等输出空间的读取任务，返回它等到的结果。
-    fn spawn_room_wait(outbox: &Rc<Outbox>) -> Rc<RefCell<Option<Result<(), Aborted>>>> {
-        let outcome = Rc::new(RefCell::new(None));
+    fn spawn_room_wait(outbox: &Rc<Outbox>) -> Waited {
+        let outcome = Waited::default();
         let sink = Rc::clone(&outcome);
         let reader = Rc::clone(outbox);
         spawn(async move {
@@ -319,6 +350,33 @@ mod tests {
         .detach();
         run_ready_tasks();
         outcome
+    }
+
+    /// 启动一个任务，以 `side` 的身份在 `unless_aborted` 里等 `future`。
+    fn spawn_abortable_wait(
+        outbox: &Rc<Outbox>,
+        side: Side,
+        future: impl Future<Output = ()> + 'static,
+    ) -> Waited {
+        let outcome = Waited::default();
+        let sink = Rc::clone(&outcome);
+        let waiter = Rc::clone(outbox);
+        spawn(async move {
+            let waited = waiter.unless_aborted(side, future).await;
+            *sink.borrow_mut() = Some(waited);
+        })
+        .detach();
+        run_ready_tasks();
+        outcome
+    }
+
+    /// 永远不完成、记下自己被轮询了几次的 future。
+    fn counting_pending(polls: &Rc<Cell<usize>>) -> impl Future<Output = ()> + 'static {
+        let polls = Rc::clone(polls);
+        poll_fn(move |_| {
+            polls.set(polls.get() + 1);
+            Poll::Pending
+        })
     }
 
     #[test]
@@ -550,20 +608,54 @@ mod tests {
     #[test]
     fn aborting_abandons_whatever_the_reader_waits_for() {
         let outbox = outbox(1024, 4096);
-        let outcome = Rc::new(RefCell::new(None));
-        let sink = Rc::clone(&outcome);
-        let reader = Rc::clone(&outbox);
-        spawn(async move {
-            let waited = reader.unless_aborted(pending::<()>()).await;
-            *sink.borrow_mut() = Some(waited);
-        })
-        .detach();
-        run_ready_tasks();
+        let outcome = spawn_abortable_wait(&outbox, Side::Reader, pending());
         assert!(outcome.borrow().is_none());
 
         outbox.abort();
         run_ready_tasks();
         assert_eq!(*outcome.borrow(), Some(Err(Aborted)));
+    }
+
+    #[test]
+    fn a_sending_writer_is_woken_only_by_an_abort() {
+        let outbox = outbox(1024, 4096);
+        outbox.reply(|encoder| encoder.simple_string("OK"));
+        let polls = Rc::new(Cell::new(0));
+        let outcome = Waited::default();
+        let sink = Rc::clone(&outcome);
+        let writer = Rc::clone(&outbox);
+        let sending = counting_pending(&polls);
+        spawn(async move {
+            writer.next_to_send().await.expect("有数据可发");
+            let waited = writer.unless_aborted(Side::Writer, sending).await;
+            *sink.borrow_mut() = Some(waited);
+        })
+        .detach();
+        run_ready_tasks();
+        assert_eq!(polls.get(), 1);
+
+        outbox.reply(|encoder| encoder.simple_string("OK"));
+        run_ready_tasks();
+        outbox.finish_reading();
+        run_ready_tasks();
+        assert_eq!(polls.get(), 1, "发送期间新数据与收尾都不该唤醒写出任务");
+        assert!(outcome.borrow().is_none());
+
+        outbox.abort();
+        run_ready_tasks();
+        assert_eq!(*outcome.borrow(), Some(Err(Aborted)));
+    }
+
+    #[test]
+    fn aborting_wakes_both_sides() {
+        let outbox = outbox(1024, 4096);
+        let reader = spawn_abortable_wait(&outbox, Side::Reader, pending());
+        let writer = spawn_abortable_wait(&outbox, Side::Writer, pending());
+
+        outbox.abort();
+        run_ready_tasks();
+        assert_eq!(*reader.borrow(), Some(Err(Aborted)));
+        assert_eq!(*writer.borrow(), Some(Err(Aborted)));
     }
 
     #[test]
