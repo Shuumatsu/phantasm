@@ -91,7 +91,7 @@ fn cancellation(id: OperationId) -> squeue::Entry {
         .user_data(UNTRACKED)
 }
 
-pub(crate) async fn wait_for_provided_buffers() {
+pub(crate) async fn wait_for_free_provided_buffers() {
     let pool = with_reactor(|reactor| Rc::clone(&reactor.provided_buffers));
     pool.wait_for_free_buffers().await;
 }
@@ -116,8 +116,8 @@ pub(crate) enum DriveError {
     Io(#[from] io::Error),
 }
 
-pub(crate) fn drive(permit: Wait) -> Result<(), DriveError> {
-    with_reactor(|reactor| reactor.drive(permit))
+pub(crate) fn drive(max_wait: Wait) -> Result<(), DriveError> {
+    with_reactor(|reactor| reactor.drive(max_wait))
 }
 
 pub fn tracked_operation_count() -> usize {
@@ -207,18 +207,18 @@ impl Reactor {
         }
     }
 
-    fn drive(&mut self, permit: Wait) -> Result<(), DriveError> {
+    fn drive(&mut self, max_wait: Wait) -> Result<(), DriveError> {
         self.publish();
         let wait = if !self.unpublished.is_empty() {
             // 内核看不见待发布队列，留在里面的请求可能正是唯一能立即完成的那个，
             // 阻塞会把它挡在内核之外。
             Wait::Never
-        } else if self.operations.is_empty() && matches!(permit, Wait::Indefinitely) {
+        } else if self.operations.is_empty() && matches!(max_wait, Wait::Indefinitely) {
             return Err(DriveError::NothingToWaitFor);
         } else {
             // 装进 SQ 未必已被内核取走，但阻塞依然安全：每次 enter 都以 SQ 里的全部 SQE
             // 为 `to_submit`，内核提交数少于 `to_submit` 时跳过等待直接返回。
-            permit
+            max_wait
         };
         self.enter(wait)?;
         self.reap_completions();
@@ -329,7 +329,7 @@ impl Reactor {
                 CompletionTarget::MultiShot(shared) => {
                     let is_last = !cqueue::more(completion.flags);
                     let delivered = shared.deliver(completion, buffer, is_last);
-                    if delivered.cancel {
+                    if delivered.needs_cancellation {
                         unpublished.push_back(Publication::Cancellation(id));
                     }
                     if is_last {
@@ -477,7 +477,7 @@ mod tests {
 
         assert!(
             !rescuer.join().unwrap(),
-            "待发布队列非空时 reactor 仍按许可阻塞"
+            "待发布队列非空时 reactor 仍按等待上限阻塞"
         );
         assert_eq!(
             with_reactor(|reactor| reactor.unpublished.len()),
@@ -639,7 +639,7 @@ mod tests {
     }
 
     #[test]
-    fn a_withdrawn_entry_does_not_publish_the_operation_that_reused_its_key() {
+    fn a_withdrawn_entry_does_not_publish_the_operation_that_reused_its_slot() {
         // SQ 只有一格：一次发布只装得下队列里第一个有效的请求。
         let config = IoUringConfig {
             submission_queue_entries: 1,
@@ -656,7 +656,7 @@ mod tests {
                 let earlier_operation = start_nop();
                 drop(withdrawn_operation);
                 let reuser = next_operation_id();
-                assert!(reuser.same_slot(withdrawn), "键被复用");
+                assert!(reuser.same_slot(withdrawn), "槽位被复用");
                 let reuser_operation = start_nop();
 
                 with_reactor(|reactor| {
@@ -679,7 +679,7 @@ mod tests {
                                 .map(|operation| &operation.stage),
                             Some(Stage::Unpublished(_))
                         ),
-                        "复用了键的操作不能借失效项提前发布"
+                        "复用了槽位的操作不能借失效项提前发布"
                     );
                 });
                 earlier_operation.await;

@@ -22,7 +22,7 @@ impl RequestAssembler {
     }
 
     /// `handle` 返回 `Break` 时停下并原样交回，剩余字节留到下次。
-    pub fn accept<B, Handle>(
+    pub fn feed<B, Handle>(
         &mut self,
         arrived: &[u8],
         handle: Handle,
@@ -45,7 +45,7 @@ impl RequestAssembler {
 
     pub fn stash(&mut self, arrived: &[u8]) -> Result<(), ProtocolError> {
         if self.unprocessed.len() + arrived.len() > self.unprocessed_limit {
-            return Err(ProtocolError::InputBufferLimitExceeded);
+            return Err(ProtocolError::UnprocessedInputLimitExceeded);
         }
         self.unprocessed.extend_from_slice(arrived);
         Ok(())

@@ -56,12 +56,15 @@ impl EventLoop {
 
             timers::wake_expired(Instant::now());
 
-            let permit = match (executor::has_runnable_tasks(), timers::next_deadline()) {
+            let max_wait = match (
+                executor::has_tasks_for_next_round(),
+                timers::next_deadline(),
+            ) {
                 (true, _) => Wait::Never,
                 (false, Some(deadline)) => Wait::Until(deadline),
                 (false, None) => Wait::Indefinitely,
             };
-            uring::drive(permit)?;
+            uring::drive(max_wait)?;
         }
     }
 }

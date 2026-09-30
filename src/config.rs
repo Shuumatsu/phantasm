@@ -1,15 +1,15 @@
-use crate::resp::wire::MAX_BULK_LENGTH;
+use crate::redis::wire::MAX_BULK_LENGTH;
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
     pub listen_address: std::net::SocketAddr,
     pub max_connections: usize,
-    pub limits: BackpressureLimits,
+    pub limits: Limits,
     pub io_uring: IoUringConfig,
 }
 
 #[derive(Debug, Clone)]
-pub struct BackpressureLimits {
+pub struct Limits {
     pub per_connection_output: Watermarks,
     /// 单连接未取走的 provided buffer 块数到达此值即停止接收，数据留在 socket 缓冲里。
     /// 读取任务暂停期间内核仍在从共享池取 buffer，没有这个阈值，一个只发不收的客户端
@@ -17,15 +17,20 @@ pub struct BackpressureLimits {
     pub per_connection_unclaimed_buffer_threshold: usize,
     /// 单连接已收到、还没处理的字节上限，超过即关连接。跨越多个 provided buffer 的帧
     /// 在这里攒齐，所以它也是单个请求帧的大小上限。
-    pub per_connection_input_limit: usize,
-    pub per_connection_queued_command_limit: usize,
-    pub per_connection_queued_byte_limit: usize,
+    pub per_connection_unprocessed_input_limit: usize,
+    pub transaction_queue: TransactionQueueLimits,
 
     pub global_output: Watermarks,
 
     /// 单次轮询最多处理的帧数，到点就让出。这是连接之间唯一的 CPU 公平机制，长流水线
     /// 不会饿死其余连接。
     pub max_frames_per_poll: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TransactionQueueLimits {
+    pub commands: usize,
+    pub bytes: usize,
 }
 
 /// 带滞回的上限：占用到达 `high` 即停止放行，降到 `low` 才恢复。
@@ -84,7 +89,7 @@ impl ServerConfig {
     }
 }
 
-impl BackpressureLimits {
+impl Limits {
     fn validate(&self) -> Result<(), ConfigError> {
         at_least_one(
             "per_connection_unclaimed_buffer_threshold",
@@ -102,7 +107,7 @@ fn at_least_one(name: &'static str, value: usize) -> Result<(), ConfigError> {
     }
 }
 
-impl Default for BackpressureLimits {
+impl Default for Limits {
     fn default() -> Self {
         const PER_CONNECTION_OUTPUT: Watermarks = valid(Watermarks::new(256 * 1024, 64 * 1024));
         const GLOBAL_OUTPUT: Watermarks =
@@ -110,9 +115,11 @@ impl Default for BackpressureLimits {
         Self {
             per_connection_output: PER_CONNECTION_OUTPUT,
             per_connection_unclaimed_buffer_threshold: 8,
-            per_connection_input_limit: MAX_BULK_LENGTH + 1024 * 1024,
-            per_connection_queued_command_limit: 16 * 1024,
-            per_connection_queued_byte_limit: 16 * 1024 * 1024,
+            per_connection_unprocessed_input_limit: MAX_BULK_LENGTH + 1024 * 1024,
+            transaction_queue: TransactionQueueLimits {
+                commands: 16 * 1024,
+                bytes: 16 * 1024 * 1024,
+            },
             global_output: GLOBAL_OUTPUT,
             max_frames_per_poll: 64,
         }
@@ -142,7 +149,7 @@ impl Default for ServerConfig {
         Self {
             listen_address: ([0, 0, 0, 0], 6380).into(),
             max_connections: 64 * 1024,
-            limits: BackpressureLimits::default(),
+            limits: Limits::default(),
             io_uring: IoUringConfig::default(),
         }
     }

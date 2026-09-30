@@ -43,7 +43,7 @@ impl ListWaiters {
             waiters: Rc::clone(waiters),
             key,
             waiter,
-            deadline: deadline.map(sleep_until),
+            timer: deadline.map(sleep_until),
         }
     }
 
@@ -109,7 +109,7 @@ pub struct BlockingPop {
     waiters: Rc<RefCell<ListWaiters>>,
     key: Bytes,
     waiter: Rc<ListWaiter>,
-    deadline: Option<Sleep>,
+    timer: Option<Sleep>,
 }
 
 impl BlockingPop {
@@ -129,8 +129,8 @@ impl Future for BlockingPop {
         if let Some(element) = this.waiter.delivered.borrow_mut().take() {
             return Poll::Ready(Some(element));
         }
-        if let Some(deadline) = &mut this.deadline
-            && Pin::new(deadline).poll(context).is_ready()
+        if let Some(timer) = &mut this.timer
+            && Pin::new(timer).poll(context).is_ready()
         {
             return Poll::Ready(None);
         }

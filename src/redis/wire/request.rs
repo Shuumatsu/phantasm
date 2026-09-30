@@ -227,7 +227,7 @@ fn parse_bulk_header(line: &[u8]) -> Result<usize, ProtocolError> {
 #[cfg(test)]
 mod tests {
     use super::{MAX_ARGUMENT_COUNT, MAX_BULK_LENGTH, RequestFrameScanner};
-    use crate::resp::wire::error::ProtocolError;
+    use crate::redis::wire::error::ProtocolError;
 
     #[track_caller]
     fn scan_error(input: &[u8]) -> ProtocolError {

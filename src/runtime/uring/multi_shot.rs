@@ -45,7 +45,7 @@ struct State {
 
 pub(crate) struct Delivered {
     pub(crate) waker: Option<Waker>,
-    pub(crate) cancel: bool,
+    pub(crate) needs_cancellation: bool,
 }
 
 impl MultiShotShared<dyn Any> {
@@ -100,18 +100,18 @@ impl MultiShotShared<dyn Any> {
             drop(event);
             return Delivered {
                 waker: None,
-                cancel: false,
+                needs_cancellation: false,
             };
         }
 
         state.events.push_back(event);
-        let cancel = !is_last
+        let needs_cancellation = !is_last
             && !state.cancel_requested
             && state.events.len() >= state.unclaimed_event_threshold;
-        state.cancel_requested |= cancel;
+        state.cancel_requested |= needs_cancellation;
         Delivered {
             waker: state.waker.take(),
-            cancel,
+            needs_cancellation,
         }
     }
 
@@ -128,16 +128,16 @@ impl MultiShotShared<dyn Any> {
     }
 
     fn abandon(&self) -> bool {
-        let (unclaimed, needs_cancel) = {
+        let (unclaimed, needs_cancellation) = {
             let mut state = self.state.borrow_mut();
             state.abandoned = true;
             state.waker = None;
-            let needs_cancel = !state.finished && !state.cancel_requested;
+            let needs_cancellation = !state.finished && !state.cancel_requested;
             state.cancel_requested = true;
-            (std::mem::take(&mut state.events), needs_cancel)
+            (std::mem::take(&mut state.events), needs_cancellation)
         };
         drop(unclaimed);
-        needs_cancel
+        needs_cancellation
     }
 }
 
@@ -158,7 +158,8 @@ impl MultiShot {
 
 impl Drop for MultiShot {
     fn drop(&mut self) {
-        if self.shared.abandon() {
+        let needs_cancellation = self.shared.abandon();
+        if needs_cancellation {
             super::reactor::cancel(self.id);
         }
     }
@@ -190,10 +191,13 @@ mod tests {
     #[test]
     fn a_lagging_consumer_triggers_exactly_one_cancellation() {
         let shared = MultiShotShared::new(ResultKind::ByteCount, 2, ());
-        assert!(!deliver(&shared, 1, false).cancel);
-        assert!(deliver(&shared, 2, false).cancel, "待取数到达阈值");
+        assert!(!deliver(&shared, 1, false).needs_cancellation);
         assert!(
-            !deliver(&shared, 3, false).cancel,
+            deliver(&shared, 2, false).needs_cancellation,
+            "待取数到达阈值"
+        );
+        assert!(
+            !deliver(&shared, 3, false).needs_cancellation,
             "取消落地之前的事件不能重复请求"
         );
     }

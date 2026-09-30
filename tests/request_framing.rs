@@ -1,7 +1,7 @@
 use std::convert::Infallible;
 use std::ops::ControlFlow;
 
-use phantasm::resp::wire::{MAX_BULK_LENGTH, ProtocolError, RequestAssembler, RequestFrame};
+use phantasm::redis::wire::{MAX_BULK_LENGTH, ProtocolError, RequestAssembler, RequestFrame};
 
 const CONTINUE: ControlFlow<Infallible> = ControlFlow::Continue(());
 const STOP: ControlFlow<()> = ControlFlow::Break(());
@@ -31,7 +31,7 @@ fn assemble(chunks: &[&[u8]]) -> Result<Vec<Vec<Vec<u8>>>, ProtocolError> {
     let mut assembler = assembler();
     let mut collected = Vec::new();
     for chunk in chunks {
-        let ControlFlow::Continue(()) = assembler.accept(chunk, |frame| {
+        let ControlFlow::Continue(()) = assembler.feed(chunk, |frame| {
             collected.push(words(&frame));
             CONTINUE
         })?;
@@ -39,10 +39,10 @@ fn assemble(chunks: &[&[u8]]) -> Result<Vec<Vec<Vec<u8>>>, ProtocolError> {
     Ok(collected)
 }
 
-fn feed(assembler: &mut RequestAssembler, chunk: &[u8]) -> Vec<Vec<u8>> {
+fn fed_frame_names(assembler: &mut RequestAssembler, chunk: &[u8]) -> Vec<Vec<u8>> {
     let mut names = Vec::new();
     let ControlFlow::Continue(()) = assembler
-        .accept(chunk, |frame| {
+        .feed(chunk, |frame| {
             names.push(frame.name().to_vec());
             CONTINUE
         })
@@ -53,7 +53,7 @@ fn feed(assembler: &mut RequestAssembler, chunk: &[u8]) -> Vec<Vec<u8>> {
 #[track_caller]
 fn assert_at_frame_boundary(assembler: &mut RequestAssembler) {
     assert_eq!(
-        feed(assembler, &encode(&[b"PING"])),
+        fed_frame_names(assembler, &encode(&[b"PING"])),
         [b"PING".to_vec()],
         "不能有悬着的字节"
     );
@@ -85,7 +85,7 @@ fn pause_retains_unconsumed_bytes_for_the_next_call() {
     let mut seen = Vec::new();
 
     let flow = assembler
-        .accept(&wire, |frame| {
+        .feed(&wire, |frame| {
             seen.push(frame.name().to_vec());
             STOP
         })
@@ -93,7 +93,7 @@ fn pause_retains_unconsumed_bytes_for_the_next_call() {
     assert_eq!(flow, STOP, "停下的决定原样交回调用方");
     assert_eq!(seen, [b"PING".to_vec()]);
 
-    seen.extend(feed(&mut assembler, &[]));
+    seen.extend(fed_frame_names(&mut assembler, &[]));
     assert_eq!(seen, [b"PING".to_vec(), b"GET".to_vec(), b"GET".to_vec()]);
     assert_at_frame_boundary(&mut assembler);
 }
@@ -107,7 +107,7 @@ fn stashed_bytes_wait_behind_the_paused_frame() {
     let mut assembler = assembler();
     let mut seen = Vec::new();
     let flow = assembler
-        .accept(&wire[..wire.len() - 3], |frame| {
+        .feed(&wire[..wire.len() - 3], |frame| {
             seen.push(frame.name().to_vec());
             STOP
         })
@@ -119,7 +119,7 @@ fn stashed_bytes_wait_behind_the_paused_frame() {
     assembler.stash(&arriving).unwrap();
     assert_eq!(seen, [b"BLPOP".to_vec()]);
 
-    seen.extend(feed(&mut assembler, &[]));
+    seen.extend(fed_frame_names(&mut assembler, &[]));
     assert_eq!(seen, [b"BLPOP".to_vec(), b"GET".to_vec(), b"PING".to_vec()]);
     assert_at_frame_boundary(&mut assembler);
 }
@@ -130,7 +130,7 @@ fn stashing_counts_against_the_input_buffer_limit() {
     assembler.stash(&[b'x'; 64]).unwrap();
     assert_eq!(
         assembler.stash(b"x"),
-        Err(ProtocolError::InputBufferLimitExceeded),
+        Err(ProtocolError::UnprocessedInputLimitExceeded),
         "阻塞中的客户端不能借收下的数据绕过输入上限"
     );
 }
@@ -144,7 +144,7 @@ fn processed_bytes_do_not_accumulate() {
 
     let handled: usize = stream
         .chunks(7)
-        .map(|chunk| feed(&mut assembler, chunk).len())
+        .map(|chunk| fed_frame_names(&mut assembler, chunk).len())
         .sum();
     assert_eq!(handled, 1000);
 }
@@ -156,6 +156,6 @@ fn rejects_requests_beyond_the_input_buffer_limit() {
 
     let error = wire
         .chunks(16)
-        .find_map(|chunk| assembler.accept(chunk, |_| CONTINUE).err());
-    assert_eq!(error, Some(ProtocolError::InputBufferLimitExceeded));
+        .find_map(|chunk| assembler.feed(chunk, |_| CONTINUE).err());
+    assert_eq!(error, Some(ProtocolError::UnprocessedInputLimitExceeded));
 }

@@ -1,6 +1,6 @@
-use crate::resp::ErrorReply;
+use crate::redis::ErrorReply;
 
-/// 可恢复：回一条错误后连接照常使用。致命错误是 [`ProtocolError`](crate::resp::wire::ProtocolError)。
+/// 可恢复：回一条错误后连接照常使用。致命错误是 [`ProtocolError`](crate::redis::wire::ProtocolError)。
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ParseError {
     #[error("unknown command '{name}'")]

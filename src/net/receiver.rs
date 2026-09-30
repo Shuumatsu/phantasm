@@ -28,7 +28,7 @@ impl<'stream> Receiver<'stream> {
             let operation = match self.operation {
                 Some(ref mut operation) => operation,
                 None => {
-                    uring::wait_for_provided_buffers().await;
+                    uring::wait_for_free_provided_buffers().await;
                     self.operation
                         .insert(arm(self.stream, self.unclaimed_buffer_threshold))
                 }

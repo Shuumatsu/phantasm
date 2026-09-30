@@ -1,6 +1,6 @@
 use super::command::{Borrowed, Command, Owned};
 use super::reply::ErrorReply;
-use crate::config::BackpressureLimits;
+use crate::config::TransactionQueueLimits;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum TransactionError {
@@ -29,32 +29,23 @@ impl ErrorReply for TransactionError {
 #[derive(Debug)]
 pub struct Session {
     client_id: u64,
-    queue_limits: QueueLimits,
+    transaction_queue_limits: TransactionQueueLimits,
     transaction: Option<TransactionQueue>,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct QueueLimits {
-    commands: usize,
-    bytes: usize,
 }
 
 #[derive(Debug)]
 pub struct TransactionQueue {
     commands: Vec<Command<Owned>>,
     queued_bytes: usize,
-    limits: QueueLimits,
-    aborted: bool,
+    limits: TransactionQueueLimits,
+    poisoned: bool,
 }
 
 impl Session {
-    pub fn new(client_id: u64, limits: &BackpressureLimits) -> Self {
+    pub fn new(client_id: u64, transaction_queue_limits: TransactionQueueLimits) -> Self {
         Self {
             client_id,
-            queue_limits: QueueLimits {
-                commands: limits.per_connection_queued_command_limit,
-                bytes: limits.per_connection_queued_byte_limit,
-            },
+            transaction_queue_limits,
             transaction: None,
         }
     }
@@ -63,7 +54,7 @@ impl Session {
         self.client_id
     }
 
-    pub fn queue(&mut self) -> Option<&mut TransactionQueue> {
+    pub fn transaction(&mut self) -> Option<&mut TransactionQueue> {
         self.transaction.as_mut()
     }
 
@@ -74,8 +65,8 @@ impl Session {
         self.transaction = Some(TransactionQueue {
             commands: Vec::new(),
             queued_bytes: 0,
-            limits: self.queue_limits,
-            aborted: false,
+            limits: self.transaction_queue_limits,
+            poisoned: false,
         });
         Ok(())
     }
@@ -83,7 +74,7 @@ impl Session {
     pub fn commit_transaction(&mut self) -> Result<Vec<Command<Owned>>, TransactionError> {
         match self.transaction.take() {
             None => Err(TransactionError::NotInTransaction { command: "EXEC" }),
-            Some(TransactionQueue { aborted: true, .. }) => Err(TransactionError::Aborted),
+            Some(TransactionQueue { poisoned: true, .. }) => Err(TransactionError::Aborted),
             Some(TransactionQueue { commands, .. }) => Ok(commands),
         }
     }
@@ -97,13 +88,13 @@ impl Session {
 }
 
 impl TransactionQueue {
-    /// 超限时中止整个事务：截断执行比整体拒绝危险得多。
+    /// 超限时毒化整个事务：截断执行比整体拒绝危险得多。
     pub fn push(&mut self, command: Command<Borrowed<'_>>) -> Result<(), TransactionError> {
         let size = command.payload_len();
         if self.commands.len() >= self.limits.commands
             || self.queued_bytes + size > self.limits.bytes
         {
-            self.abort();
+            self.poison();
             return Err(TransactionError::QueueFull);
         }
 
@@ -113,27 +104,29 @@ impl TransactionQueue {
     }
 
     /// 排队期间有命令被拒时，`EXEC` 必须整体拒绝（Redis 语义）。
-    pub fn abort(&mut self) {
-        self.aborted = true;
+    pub fn poison(&mut self) {
+        self.poisoned = true;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{Session, TransactionError};
-    use crate::config::BackpressureLimits;
-    use crate::resp::command::Command;
+    use crate::config::{Limits, TransactionQueueLimits};
+    use crate::redis::command::Command;
 
     #[test]
-    fn the_byte_limit_also_aborts() {
-        let limits = BackpressureLimits {
-            per_connection_queued_byte_limit: 8,
-            ..BackpressureLimits::default()
-        };
-        let mut session = Session::new(1, &limits);
+    fn the_byte_limit_also_poisons() {
+        let mut session = Session::new(
+            1,
+            TransactionQueueLimits {
+                bytes: 8,
+                ..Limits::default().transaction_queue
+            },
+        );
         session.begin_transaction().unwrap();
         assert_eq!(
-            session.queue().unwrap().push(Command::Set {
+            session.transaction().unwrap().push(Command::Set {
                 key: b"key",
                 value: b"a-long-enough-value",
             }),

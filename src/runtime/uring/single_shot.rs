@@ -56,12 +56,12 @@ impl<R: ?Sized> SingleShotShared<R> {
         }
     }
 
-    fn poll(&self, waker: &Waker) -> Option<Completion> {
+    fn poll_completion(&self, waker: &Waker) -> Poll<Completion> {
         match &mut *self.state.borrow_mut() {
-            State::Ready(completion) => Some(*completion),
+            State::Ready(completion) => Poll::Ready(*completion),
             State::Waiting(registered) => {
                 *registered = Some(waker.clone());
-                None
+                Poll::Pending
             }
         }
     }
@@ -94,7 +94,7 @@ impl<R: StableResources> Future for SingleShot<R> {
 
     fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
         let shared = self.shared.as_ref().expect("同一个操作被轮询到完成两次");
-        let Some(completion) = shared.poll(context.waker()) else {
+        let Poll::Ready(completion) = shared.poll_completion(context.waker()) else {
             return Poll::Pending;
         };
         let SingleShotShared { resources, .. } = self

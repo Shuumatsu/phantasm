@@ -35,8 +35,7 @@ where
 /// 截断就绪任务极多或反复自我唤醒的一轮，让事件循环及时提交并收割 I/O。
 const MAX_TASK_RUNS_PER_ROUND: usize = 8192;
 
-/// 含主动让出的任务。
-pub fn has_runnable_tasks() -> bool {
+pub fn has_tasks_for_next_round() -> bool {
     RUN_QUEUE.with_borrow(|queue| !queue.is_empty())
         || YIELDED.with_borrow(|yielded| !yielded.is_empty())
 }
@@ -91,7 +90,9 @@ mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    use super::{has_runnable_tasks, requeue_yielded_tasks, run_ready_tasks, spawn, yield_now};
+    use super::{
+        has_tasks_for_next_round, requeue_yielded_tasks, run_ready_tasks, spawn, yield_now,
+    };
 
     type EventLog = Rc<RefCell<Vec<&'static str>>>;
 
@@ -121,7 +122,10 @@ mod tests {
             "让出之后本轮不再轮询它，别的连接先跑完"
         );
 
-        assert!(has_runnable_tasks(), "让出的任务仍待推进，事件循环不能阻塞");
+        assert!(
+            has_tasks_for_next_round(),
+            "让出的任务仍待推进，事件循环不能阻塞"
+        );
         assert_eq!(requeue_yielded_tasks(), 1);
         assert_eq!(run_ready_tasks(), 1);
         assert_eq!(

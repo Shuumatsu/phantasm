@@ -23,7 +23,7 @@ pub(crate) struct ProvidedBufferPool {
     buffer_size: u32,
     index_mask: u16,
     tail: Cell<u16>,
-    leases: WatermarkGate,
+    leased: WatermarkGate,
 }
 
 impl ProvidedBufferPool {
@@ -52,7 +52,7 @@ impl ProvidedBufferPool {
             buffer_size,
             index_mask: buffer_count - 1,
             tail: Cell::new(0),
-            leases: WatermarkGate::new(
+            leased: WatermarkGate::new(
                 Watermarks::new(count, count - reserve)
                     .expect("buffer 个数为正，reserve 在 1..=count 之内"),
             ),
@@ -73,17 +73,17 @@ impl ProvidedBufferPool {
     }
 
     pub(crate) fn in_use(&self) -> usize {
-        self.leases.used()
+        self.leased.used()
     }
 
     pub(crate) fn wait_for_free_buffers(&self) -> impl Future<Output = ()> + '_ {
-        self.leases.wait_open()
+        self.leased.wait_open()
     }
 
     pub(crate) fn lease(self: &Rc<Self>, id: u16, len: u32) -> ProvidedBuffer {
         debug_assert!(id <= self.index_mask, "内核交回了池外的 buffer id {id}");
         debug_assert!(len <= self.buffer_size, "写入长度 {len} 超过 buffer 大小");
-        self.leases.charge(1);
+        self.leased.charge(1);
         ProvidedBuffer {
             pool: Rc::clone(self),
             id,
@@ -94,7 +94,7 @@ impl ProvidedBufferPool {
     fn recycle(&self, id: u16) {
         self.put_on_ring(id);
         self.publish_tail();
-        self.leases.release(1);
+        self.leased.release(1);
     }
 
     /// 要等 [`Self::publish_tail`] 之后内核才看得到。

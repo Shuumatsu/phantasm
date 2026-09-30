@@ -7,14 +7,14 @@ use std::task::{Context, Poll, Waker};
 use bytes::{Bytes, BytesMut};
 
 use crate::config::Watermarks;
-use crate::resp::ReplySink;
-use crate::resp::wire::ResponseEncoder;
+use crate::redis::ReplySink;
+use crate::redis::wire::ResponseEncoder;
 use crate::runtime::watermark_gate::WatermarkGate;
 
 /// 读取任务与写出任务之间的响应缓冲，也是两者之间唯一的收尾通道。
 ///
-/// 占用包括尚未确认写出的在飞字节。每个字节编码时计入本连接与全局占用，确认写出或中止
-/// 作废时归还，恰好一次。
+/// 占用包括已交给写出任务、尚未确认写出的字节。每个字节编码时计入本连接与全局占用，
+/// 确认写出或中止作废时归还，恰好一次。
 ///
 /// 优雅关闭（[`finish_reading`](Self::finish_reading)）时写出任务冲干剩余字节后退出；
 /// 中止（[`abort`](Self::abort)）时剩余字节作废，两个任务从各自的等待中醒来退出。
@@ -36,7 +36,7 @@ pub enum Side {
 struct State {
     pending: BytesMut,
     /// 交给写出任务、还没确认写出的字节；短写的剩余留在这里先发。
-    unsent: Bytes,
+    sending: Bytes,
     open: bool,
     phase: Phase,
     /// 写出任务在等数据或在发送期间等中止。
@@ -46,7 +46,7 @@ struct State {
 
 impl State {
     fn buffered(&self) -> usize {
-        self.pending.len() + self.unsent.len()
+        self.pending.len() + self.sending.len()
     }
 
     fn waker_slot(&mut self, side: Side) -> &mut Option<Waker> {
@@ -56,9 +56,9 @@ impl State {
         }
     }
 
-    /// 发送在飞（`unsent` 非空）时写出任务发完会自己回来取，不唤醒它。
-    fn idle_writer(&mut self) -> Option<Waker> {
-        if self.unsent.is_empty() {
+    /// `sending` 非空时写出任务会自己回来取，不唤醒它。
+    fn take_idle_writer(&mut self) -> Option<Waker> {
+        if self.sending.is_empty() {
             self.writer.take()
         } else {
             None
@@ -68,7 +68,7 @@ impl State {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
-    Open,
+    Reading,
     Draining,
     Aborted,
 }
@@ -78,9 +78,9 @@ impl Outbox {
         Self {
             state: RefCell::new(State {
                 pending: BytesMut::new(),
-                unsent: Bytes::new(),
+                sending: Bytes::new(),
                 open: true,
-                phase: Phase::Open,
+                phase: Phase::Reading,
                 writer: None,
                 reader: None,
             }),
@@ -89,7 +89,7 @@ impl Outbox {
         }
     }
 
-    pub fn is_open(&self) -> bool {
+    pub fn has_room(&self) -> bool {
         let state = self.state.borrow();
         state.phase != Phase::Aborted && state.open && self.global.is_open()
     }
@@ -148,7 +148,7 @@ impl Outbox {
                 return;
             }
             // 发完时切出空值、释放对原分配的引用，`pending` 才能收回那块内存。
-            state.unsent = state.unsent.slice(bytes..);
+            state.sending = state.sending.slice(bytes..);
             let was_open = state.open;
             state.open = self.watermarks.next_open(was_open, state.buffered());
             if state.open && !was_open {
@@ -166,10 +166,10 @@ impl Outbox {
     pub fn finish_reading(&self) {
         let writer = {
             let mut state = self.state.borrow_mut();
-            if state.phase == Phase::Open {
+            if state.phase == Phase::Reading {
                 state.phase = Phase::Draining;
             }
-            state.idle_writer()
+            state.take_idle_writer()
         };
         if let Some(writer) = writer {
             writer.wake();
@@ -184,7 +184,7 @@ impl Outbox {
             }
             state.phase = Phase::Aborted;
             let discarded =
-                std::mem::take(&mut state.pending).len() + std::mem::take(&mut state.unsent).len();
+                std::mem::take(&mut state.pending).len() + std::mem::take(&mut state.sending).len();
             state.open = self.watermarks.next_open(state.open, state.buffered());
             (discarded, [state.writer.take(), state.reader.take()])
         };
@@ -206,7 +206,11 @@ impl ReplySink for Outbox {
                 return result;
             }
             state.open = self.watermarks.next_open(state.open, state.buffered());
-            (result, state.pending.len() - before, state.idle_writer())
+            (
+                result,
+                state.pending.len() - before,
+                state.take_idle_writer(),
+            )
         };
 
         self.global.charge(written);
@@ -230,11 +234,11 @@ impl Future for NextToSend<'_> {
         if state.phase == Phase::Aborted {
             return Poll::Ready(None);
         }
-        if state.unsent.is_empty() && !state.pending.is_empty() {
-            state.unsent = state.pending.split().freeze();
+        if state.sending.is_empty() && !state.pending.is_empty() {
+            state.sending = state.pending.split().freeze();
         }
-        if !state.unsent.is_empty() {
-            return Poll::Ready(Some(state.unsent.clone()));
+        if !state.sending.is_empty() {
+            return Poll::Ready(Some(state.sending.clone()));
         }
         if state.phase == Phase::Draining {
             return Poll::Ready(None);
@@ -453,26 +457,26 @@ mod tests {
     }
 
     #[test]
-    fn the_local_gate_counts_pending_and_unsent_until_the_low_watermark() {
+    fn the_local_gate_counts_pending_and_sending_until_the_low_watermark() {
         let outbox = outbox(16, 4096);
         outbox.reply(|encoder| encoder.simple_string("1234567"));
         spawn_one_take(&outbox);
         outbox.reply(|encoder| encoder.simple_string("1234567"));
         assert_eq!(outbox.state.borrow().buffered(), 20);
-        assert!(!outbox.is_open());
+        assert!(!outbox.has_room());
         let room = spawn_room_wait(&outbox);
 
         outbox.confirm_sent(10);
         run_ready_tasks();
         assert_eq!(outbox.state.borrow().buffered(), 10);
-        assert!(!outbox.is_open());
+        assert!(!outbox.has_room());
         assert!(room.borrow().is_none());
 
         spawn_one_take(&outbox);
         outbox.confirm_sent(2);
         run_ready_tasks();
         assert_eq!(outbox.state.borrow().buffered(), 8);
-        assert!(outbox.is_open());
+        assert!(outbox.has_room());
         assert_eq!(*room.borrow(), Some(Ok(())));
     }
 }

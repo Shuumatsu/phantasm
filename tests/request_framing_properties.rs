@@ -1,7 +1,7 @@
 use std::convert::Infallible;
 use std::ops::ControlFlow;
 
-use phantasm::resp::wire::{MAX_BULK_LENGTH, RequestAssembler};
+use phantasm::redis::wire::{MAX_BULK_LENGTH, RequestAssembler};
 use proptest::prelude::*;
 
 fn encode_request(arguments: &[Vec<u8>]) -> Vec<u8> {
@@ -24,7 +24,7 @@ fn assemble_in_chunks(bytes: &[u8], chunk_sizes: &[usize]) -> Result<Vec<Vec<Vec
         let size = chunk_sizes[size_index % chunk_sizes.len()].max(1);
         let end = (offset + size).min(bytes.len());
         let ControlFlow::Continue(()) = assembler
-            .accept(&bytes[offset..end], |frame| {
+            .feed(&bytes[offset..end], |frame| {
                 collected.push(
                     std::iter::once(frame.name())
                         .chain(frame.arguments().iter().copied())

@@ -6,7 +6,7 @@ use std::time::Instant;
 use bytes::Bytes;
 
 use super::command::{
-    Borrowed, Command, Owned, Payload, Request, TransactionControl, parse_request,
+    Borrowed, Command, Owned, Request, Storage, TransactionControl, parse_request,
 };
 use super::reply::{ReplySink, write_error};
 use super::session::{Session, TransactionError};
@@ -15,16 +15,16 @@ use crate::engine::{BlockingPop, Engine, KeyValueStore, PopOrWait};
 
 pub enum Handled {
     Replied,
-    /// 挂起只携带拥有所有权的数据，由调用方在帧处理之外等待；等待期间不得处理该连接
-    /// 的后续请求，否则回复乱序。
-    Suspended(Suspended),
+    /// 阻塞的命令只携带拥有所有权的数据，由调用方在帧处理之外等待；等待期间不得处理
+    /// 该连接的后续请求，否则回复乱序。
+    Blocked(BlockedCommand),
 }
 
-pub struct Suspended {
+pub struct BlockedCommand {
     blocking: BlockingPop,
 }
 
-impl Future for Suspended {
+impl Future for BlockedCommand {
     type Output = DeferredReply;
 
     fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
@@ -66,15 +66,15 @@ pub fn handle_request(
         Ok(Request::Command(command)) => command,
         Err(error) => {
             write_error(sink, &error);
-            if let Some(queue) = session.queue() {
-                queue.abort();
+            if let Some(transaction) = session.transaction() {
+                transaction.poison();
             }
             return Handled::Replied;
         }
     };
 
-    if let Some(queue) = session.queue() {
-        match queue.push(command) {
+    if let Some(transaction) = session.transaction() {
+        match transaction.push(command) {
             Ok(()) => sink.reply(|encoder| encoder.simple_string("QUEUED")),
             Err(error) => write_error(sink, &error),
         }
@@ -91,7 +91,7 @@ fn execute_now(
     sink: &impl ReplySink,
 ) -> Handled {
     match command {
-        // 挂起必须在创建 encoder 之前判定：挂起时不写回复，而 encoder 要求恰好
+        // 阻塞必须在创建 encoder 之前判定：阻塞时不写回复，而 encoder 要求恰好
         // 一个顶层值。
         Command::PopFrontBlocking { key, timeout } => {
             match engine.pop_front_or_wait(key, timeout.deadline_from(Instant::now())) {
@@ -100,7 +100,7 @@ fn execute_now(
                     sink.reply(|encoder| write_popped(encoder, key, &element));
                 }
                 Ok(PopOrWait::Wait(blocking)) => {
-                    return Handled::Suspended(Suspended { blocking });
+                    return Handled::Blocked(BlockedCommand { blocking });
                 }
             }
             Handled::Replied
@@ -150,8 +150,8 @@ fn report(sink: &impl ReplySink, outcome: Result<(), TransactionError>) {
 }
 
 /// `BLPOP` 在此按立即语义执行（空列表回 null）：Redis 规定事务内不阻塞。
-fn execute<P: Payload>(
-    command: &Command<P>,
+fn execute<S: Storage>(
+    command: &Command<S>,
     store: &mut KeyValueStore,
     client_id: u64,
     encoder: &mut ResponseEncoder<'_>,
@@ -265,10 +265,10 @@ mod tests {
     use bytes::{Bytes, BytesMut};
 
     use super::{Handled, handle_request};
-    use crate::config::BackpressureLimits;
+    use crate::config::{Limits, TransactionQueueLimits};
     use crate::engine::{Engine, PopOrWait};
-    use crate::resp::wire::{RequestAssembler, ResponseEncoder};
-    use crate::resp::{ReplySink, Session};
+    use crate::redis::wire::{RequestAssembler, ResponseEncoder};
+    use crate::redis::{ReplySink, Session};
     use crate::runtime::executor::{run_ready_tasks, spawn};
 
     #[derive(Default)]
@@ -297,13 +297,13 @@ mod tests {
 
     impl Harness {
         fn new() -> Self {
-            Self::with_limits(BackpressureLimits::default())
+            Self::with_limits(Limits::default())
         }
 
-        fn with_limits(limits: BackpressureLimits) -> Self {
+        fn with_limits(limits: Limits) -> Self {
             Self {
                 engine: Engine::new(),
-                session: Session::new(42, &limits),
+                session: Session::new(42, limits.transaction_queue),
                 sink: TestSink::default(),
             }
         }
@@ -312,7 +312,7 @@ mod tests {
         fn run(&mut self, request: &str) -> Vec<u8> {
             assert!(
                 matches!(self.handle(request), Handled::Replied),
-                "{request:?} 不该挂起"
+                "{request:?} 不该阻塞"
             );
             self.sink.take()
         }
@@ -326,7 +326,7 @@ mod tests {
             }
 
             let flow = RequestAssembler::new(wire.len())
-                .accept(wire.as_bytes(), |frame| {
+                .feed(wire.as_bytes(), |frame| {
                     ControlFlow::Break(handle_request(
                         &frame,
                         &mut self.session,
@@ -441,9 +441,12 @@ mod tests {
 
     #[test]
     fn a_full_transaction_queue_aborts_instead_of_truncating() {
-        let mut harness = Harness::with_limits(BackpressureLimits {
-            per_connection_queued_command_limit: 1,
-            ..BackpressureLimits::default()
+        let mut harness = Harness::with_limits(Limits {
+            transaction_queue: TransactionQueueLimits {
+                commands: 1,
+                ..Limits::default().transaction_queue
+            },
+            ..Limits::default()
         });
         harness.run("MULTI");
         assert_eq!(harness.run("PING"), b"+QUEUED\r\n");

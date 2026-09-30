@@ -7,22 +7,22 @@ use slab::Slab;
 use super::multi_shot::MultiShotShared;
 use super::single_shot::SingleShotShared;
 
-/// 取消请求的 `user_data`。它解码出的键是 `u32::MAX`，不会与任何 [`OperationId`] 相撞。
+/// 取消请求的 `user_data`。它解码出的槽位是 `u32::MAX`，不会与任何 [`OperationId`] 相撞。
 pub(super) const UNTRACKED: u64 = u64::MAX;
 
-/// 键会复用：撤回未发布的操作只注销登记，它在待发布队列里的项留到发布时才出队，其间
-/// 键可能已交给新操作。按完整身份核对才能认出失效项，不让新操作越过排在前面的请求
-/// 提前装进 SQ。代数只有 32 位，回绕后同一槽位可能复用完整身份。
+/// 槽位会复用：撤回未发布的操作只注销登记，它在待发布队列里的项留到发布时才出队，
+/// 其间槽位可能已交给新操作。按完整身份核对才能认出失效项，不让新操作越过排在前面的
+/// 请求提前装进 SQ。代数只有 32 位，回绕后同一槽位可能复用完整身份。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct OperationId(u64);
 
 impl OperationId {
-    fn new(key: usize, generation: u32) -> Self {
+    fn new(slot: usize, generation: u32) -> Self {
         debug_assert!(
-            key < u32::MAX as usize,
+            slot < u32::MAX as usize,
             "登记的操作数超出了 user_data 的编码范围"
         );
-        Self(u64::from(generation) << 32 | key as u64)
+        Self(u64::from(generation) << 32 | slot as u64)
     }
 
     pub(super) fn from_user_data(user_data: u64) -> Option<Self> {
@@ -33,13 +33,13 @@ impl OperationId {
         self.0
     }
 
-    fn key(self) -> usize {
+    fn slot(self) -> usize {
         (self.0 & u64::from(u32::MAX)) as usize
     }
 
     #[cfg(test)]
     pub(super) fn same_slot(self, other: Self) -> bool {
-        self.key() == other.key()
+        self.slot() == other.slot()
     }
 }
 
@@ -89,19 +89,19 @@ impl OperationTable {
 
     pub(super) fn get(&self, id: OperationId) -> Option<&Operation> {
         self.slots
-            .get(id.key())
+            .get(id.slot())
             .filter(|operation| operation.id == id)
     }
 
     pub(super) fn get_mut(&mut self, id: OperationId) -> Option<&mut Operation> {
         self.slots
-            .get_mut(id.key())
+            .get_mut(id.slot())
             .filter(|operation| operation.id == id)
     }
 
     pub(super) fn remove(&mut self, id: OperationId) -> Option<Operation> {
         self.get(id)?;
-        Some(self.slots.remove(id.key()))
+        Some(self.slots.remove(id.slot()))
     }
 
     pub(super) fn len(&self) -> usize {

@@ -8,23 +8,23 @@ use std::rc::Rc;
 use std::task::{Poll, Waker};
 
 use super::outbox::{Aborted, Outbox, Side};
-use crate::config::BackpressureLimits;
+use crate::config::Limits;
 use crate::engine::Engine;
 use crate::net::{Receiver, TcpStream};
-use crate::resp::wire::{ProtocolError, RequestAssembler, RequestFrame};
-use crate::resp::{Handled, Session, Suspended, handle_request, write_error};
+use crate::redis::wire::{ProtocolError, RequestAssembler, RequestFrame};
+use crate::redis::{BlockedCommand, Handled, Session, handle_request, write_error};
 use crate::runtime::executor::{spawn, yield_now};
 use crate::runtime::uring::ProvidedBuffer;
 use crate::runtime::watermark_gate::WatermarkGate;
 
 pub struct ServerState {
     engine: Engine,
-    limits: BackpressureLimits,
+    limits: Limits,
     global_output: Rc<WatermarkGate>,
 }
 
 impl ServerState {
-    pub fn new(limits: BackpressureLimits) -> Self {
+    pub fn new(limits: Limits) -> Self {
         let global_output = Rc::new(WatermarkGate::new(limits.global_output));
         Self {
             engine: Engine::new(),
@@ -34,36 +34,36 @@ impl ServerState {
     }
 }
 
-pub struct ConnectionSlots {
-    shared: Rc<SlotState>,
+pub struct ConnectionPermits {
+    shared: Rc<PermitState>,
 }
 
-struct SlotState {
+struct PermitState {
     free: Cell<usize>,
-    acceptor: Cell<Option<Waker>>,
+    waker: Cell<Option<Waker>>,
 }
 
-impl ConnectionSlots {
+impl ConnectionPermits {
     pub fn new(max_connections: usize) -> Self {
         Self {
-            shared: Rc::new(SlotState {
+            shared: Rc::new(PermitState {
                 free: Cell::new(max_connections),
-                acceptor: Cell::new(None),
+                waker: Cell::new(None),
             }),
         }
     }
 
     /// `&mut self` 保证最多一位等待者，所以只需一个 waker 槽位。
-    pub async fn acquire(&mut self) -> ConnectionSlot {
+    pub async fn acquire(&mut self) -> ConnectionPermit {
         poll_fn(|context| {
             let free = self.shared.free.get();
             if free == 0 {
-                self.shared.acceptor.set(Some(context.waker().clone()));
+                self.shared.waker.set(Some(context.waker().clone()));
                 return Poll::Pending;
             }
             self.shared.free.set(free - 1);
-            self.shared.acceptor.take();
-            Poll::Ready(ConnectionSlot {
+            self.shared.waker.take();
+            Poll::Ready(ConnectionPermit {
                 shared: Rc::clone(&self.shared),
             })
         })
@@ -71,11 +71,11 @@ impl ConnectionSlots {
     }
 }
 
-pub struct ConnectionSlot {
-    shared: Rc<SlotState>,
+pub struct ConnectionPermit {
+    shared: Rc<PermitState>,
 }
 
-impl Drop for ConnectionSlot {
+impl Drop for ConnectionPermit {
     fn drop(&mut self) {
         self.shared.free.set(
             self.shared
@@ -84,8 +84,8 @@ impl Drop for ConnectionSlot {
                 .checked_add(1)
                 .expect("连接名额计数溢出"),
         );
-        if let Some(acceptor) = self.shared.acceptor.take() {
-            acceptor.wake();
+        if let Some(waker) = self.shared.waker.take() {
+            waker.wake();
         }
     }
 }
@@ -96,18 +96,18 @@ struct Connection {
     client_id: u64,
     stream: TcpStream,
     outbox: Outbox,
-    _slot: ConnectionSlot,
+    _permit: ConnectionPermit,
 }
 
 /// 写出必须独立于读取：读取任务会在输出空间、`BLPOP`、接收上等待任意久，已产出的响应
 /// 不能被这些等待拖住，否则客户端等响应、服务端等请求，形成死锁。
-pub fn serve(stream: TcpStream, slot: ConnectionSlot, client_id: u64, state: &Rc<ServerState>) {
+pub fn serve(stream: TcpStream, permit: ConnectionPermit, client_id: u64, state: &Rc<ServerState>) {
     let output = state.limits.per_connection_output;
     let connection = Rc::new(Connection {
         client_id,
         stream,
         outbox: Outbox::new(output, Rc::clone(&state.global_output)),
-        _slot: slot,
+        _permit: permit,
     });
 
     spawn(write_loop(Rc::clone(&connection))).detach();
@@ -116,20 +116,20 @@ pub fn serve(stream: TcpStream, slot: ConnectionSlot, client_id: u64, state: &Rc
 
 enum Pause {
     Yield,
-    Closed,
-    Suspended(Suspended),
+    NoRoom,
+    Blocked(BlockedCommand),
 }
 
 enum ReadEnd {
     PeerClosed,
-    Malformed(ProtocolError),
+    Protocol(ProtocolError),
     ReceiveFailed(io::Error),
     Aborted,
 }
 
 impl From<ProtocolError> for ReadEnd {
     fn from(error: ProtocolError) -> Self {
-        Self::Malformed(error)
+        Self::Protocol(error)
     }
 }
 
@@ -146,7 +146,7 @@ async fn read_loop(connection: Rc<Connection>, state: Rc<ServerState>) {
     } = &*connection;
     match end {
         ReadEnd::PeerClosed => outbox.finish_reading(),
-        ReadEnd::Malformed(error) => {
+        ReadEnd::Protocol(error) => {
             tracing::debug!(client_id, %error, "协议错误，回复后关闭连接");
             write_error(outbox, &error);
             outbox.finish_reading();
@@ -175,8 +175,8 @@ impl<'connection> Reader<'connection> {
             receiver: connection
                 .stream
                 .receiver(limits.per_connection_unclaimed_buffer_threshold),
-            assembler: RequestAssembler::new(limits.per_connection_input_limit),
-            session: Session::new(connection.client_id, limits),
+            assembler: RequestAssembler::new(limits.per_connection_unprocessed_input_limit),
+            session: Session::new(connection.client_id, limits.transaction_queue),
             engine: &state.engine,
             outbox: &connection.outbox,
             frames_per_poll: limits.max_frames_per_poll,
@@ -197,8 +197,8 @@ impl<'connection> Reader<'connection> {
             while let ControlFlow::Break(pause) = flow {
                 match pause {
                     Pause::Yield => yield_now().await,
-                    Pause::Closed => {}
-                    Pause::Suspended(suspended) => self.resume(suspended).await?,
+                    Pause::NoRoom => {}
+                    Pause::Blocked(blocked) => self.resume(blocked).await?,
                 }
                 self.outbox.wait_for_room().await?;
                 flow = self.process_frames(&[])?;
@@ -228,13 +228,13 @@ impl<'connection> Reader<'connection> {
             ..
         } = self;
         let mut frames_left = *frames_per_poll;
-        assembler.accept(input, |frame| {
+        assembler.feed(input, |frame| {
             handle_frame(frame, session, engine, outbox, &mut frames_left)
         })
     }
 
-    async fn resume(&mut self, suspended: Suspended) -> Result<(), ReadEnd> {
-        let reply = self.stash_until(suspended).await?;
+    async fn resume(&mut self, blocked: BlockedCommand) -> Result<(), ReadEnd> {
+        let reply = self.stash_until(blocked).await?;
         reply.write(self.outbox);
         Ok(())
     }
@@ -271,11 +271,11 @@ fn handle_frame(
     outbox: &Outbox,
     frames_left: &mut usize,
 ) -> ControlFlow<Pause> {
-    if let Handled::Suspended(suspended) = handle_request(&frame, session, engine, outbox) {
-        return ControlFlow::Break(Pause::Suspended(suspended));
+    if let Handled::Blocked(blocked) = handle_request(&frame, session, engine, outbox) {
+        return ControlFlow::Break(Pause::Blocked(blocked));
     }
-    if !outbox.is_open() {
-        return ControlFlow::Break(Pause::Closed);
+    if !outbox.has_room() {
+        return ControlFlow::Break(Pause::NoRoom);
     }
     *frames_left -= 1;
     if *frames_left == 0 {
@@ -298,10 +298,10 @@ async fn write_loop(connection: Rc<Connection>) {
 }
 
 async fn write_responses(stream: &TcpStream, outbox: &Outbox) -> io::Result<()> {
-    while let Some(unsent) = outbox.next_to_send().await {
+    while let Some(chunk) = outbox.next_to_send().await {
         // 同一时刻至多一个在飞的 send，否则短写会让字节乱序。中止时丢弃 send 即取消它。
         let Ok((sent, _)) = outbox
-            .unless_aborted(Side::Writer, stream.send(unsent))
+            .unless_aborted(Side::Writer, stream.send(chunk))
             .await
         else {
             return Ok(());
@@ -330,14 +330,14 @@ mod tests {
     use socket2::{Domain, Socket, Type};
 
     use super::{
-        Connection, ConnectionSlot, ConnectionSlots, Outbox, Pause, Session, handle_frame,
+        Connection, ConnectionPermit, ConnectionPermits, Outbox, Pause, Session, handle_frame,
         write_responses,
     };
-    use crate::config::{BackpressureLimits, IoUringConfig, Watermarks};
+    use crate::config::{IoUringConfig, Limits, Watermarks};
     use crate::engine::Engine;
     use crate::net::TcpListener;
-    use crate::resp::ReplySink;
-    use crate::resp::wire::RequestAssembler;
+    use crate::redis::ReplySink;
+    use crate::redis::wire::RequestAssembler;
     use crate::runtime::EventLoop;
     use crate::runtime::executor::{spawn, yield_now};
     use crate::runtime::timers::sleep_until;
@@ -358,13 +358,13 @@ mod tests {
         outbox: &Outbox,
         frames_per_poll: usize,
     ) -> (usize, ControlFlow<Pause>) {
-        let limits = BackpressureLimits::default();
+        let limits = Limits::default();
         let engine = Engine::new();
-        let mut session = Session::new(1, &limits);
+        let mut session = Session::new(1, limits.transaction_queue);
         let mut frames_left = frames_per_poll;
         let mut handled = 0;
-        let flow = RequestAssembler::new(limits.per_connection_input_limit)
-            .accept(pipeline, |frame| {
+        let flow = RequestAssembler::new(limits.per_connection_unprocessed_input_limit)
+            .feed(pipeline, |frame| {
                 handled += 1;
                 handle_frame(frame, &mut session, &engine, outbox, &mut frames_left)
             })
@@ -381,22 +381,22 @@ mod tests {
     }
 
     #[test]
-    fn a_closed_outbox_stops_before_the_next_frame() {
+    fn a_full_outbox_stops_before_the_next_frame() {
         // 每条 `+PONG\r\n` 7 字节，第二条就越过 8 字节的额度。
         let pipeline = b"*1\r\n$4\r\nPING\r\n".repeat(10);
         let (handled, flow) = process(&pipeline, &outbox(8), 64);
         assert_eq!(handled, 2);
-        assert!(matches!(flow, ControlFlow::Break(Pause::Closed)));
+        assert!(matches!(flow, ControlFlow::Break(Pause::NoRoom)));
     }
 
-    fn acquire_now(slots: &mut ConnectionSlots) -> ConnectionSlot {
-        let Poll::Ready(slot) = Box::pin(slots.acquire())
+    fn acquire_now(permits: &mut ConnectionPermits) -> ConnectionPermit {
+        let Poll::Ready(permit) = Box::pin(permits.acquire())
             .as_mut()
             .poll(&mut Context::from_waker(Waker::noop()))
         else {
             panic!("应当有空闲连接名额");
         };
-        slot
+        permit
     }
 
     async fn spin_until(condition: impl Fn() -> bool) {
@@ -449,7 +449,7 @@ mod tests {
                         Watermarks::new(1 << 30, 1 << 29).unwrap(),
                         Rc::clone(&global),
                     ),
-                    _slot: acquire_now(&mut ConnectionSlots::new(1)),
+                    _permit: acquire_now(&mut ConnectionPermits::new(1)),
                 });
                 connection
                     .outbox

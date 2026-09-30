@@ -3,7 +3,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::rc::Rc;
 
-use super::connection::{self, ConnectionSlots, ServerState};
+use super::connection::{self, ConnectionPermits, ServerState};
 use crate::config::{ConfigError, ServerConfig};
 use crate::net::TcpListener;
 use crate::runtime::{EventLoop, EventLoopError};
@@ -57,7 +57,7 @@ impl Server {
 
 async fn accept_loop(listener: TcpListener, config: ServerConfig) -> io::Result<Infallible> {
     let state = Rc::new(ServerState::new(config.limits));
-    let mut connection_slots = ConnectionSlots::new(config.max_connections);
+    let mut connection_permits = ConnectionPermits::new(config.max_connections);
     let mut next_client_id: u64 = 1;
 
     tracing::info!(address = %listener.local_address(), "开始监听");
@@ -66,7 +66,7 @@ async fn accept_loop(listener: TcpListener, config: ServerConfig) -> io::Result<
     loop {
         // 先占名额再取连接：名额用尽时停止取连接，背压交给 Acceptor 的阈值与内核
         // backlog。
-        let slot = connection_slots.acquire().await;
+        let permit = connection_permits.acquire().await;
 
         let stream = match acceptor.accept().await {
             Ok(stream) => stream,
@@ -85,7 +85,7 @@ async fn accept_loop(listener: TcpListener, config: ServerConfig) -> io::Result<
         }
         tracing::debug!(client_id, peer = ?stream.peer_address(), "接受连接");
 
-        connection::serve(stream, slot, client_id, &state);
+        connection::serve(stream, permit, client_id, &state);
     }
 }
 

@@ -4,4 +4,4 @@ mod error;
 mod name;
 mod parsed;
 
-pub use parsed::{Borrowed, Command, Owned, Payload, Request, TransactionControl, parse_request};
+pub use parsed::{Borrowed, Command, Owned, Request, Storage, TransactionControl, parse_request};

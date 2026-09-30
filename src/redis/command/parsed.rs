@@ -6,7 +6,7 @@ use bytes::Bytes;
 
 use super::error::ParseError;
 use super::name::CommandName;
-use crate::resp::wire::SUPPORTED_PROTOCOL_VERSION;
+use crate::redis::wire::SUPPORTED_PROTOCOL_VERSION;
 
 type Arguments<'a> = &'a [&'a [u8]];
 
@@ -40,7 +40,7 @@ pub enum TransactionControl {
     Discard,
 }
 
-pub trait Payload {
+pub trait Storage {
     type Bytes: AsRef<[u8]> + fmt::Debug + Clone + Eq;
     type List: AsRef<[Self::Bytes]> + fmt::Debug + Clone + Eq;
 }
@@ -48,7 +48,7 @@ pub trait Payload {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Borrowed<'frame>(PhantomData<&'frame [u8]>);
 
-impl<'frame> Payload for Borrowed<'frame> {
+impl<'frame> Storage for Borrowed<'frame> {
     type Bytes = &'frame [u8];
     type List = &'frame [&'frame [u8]];
 }
@@ -57,48 +57,48 @@ impl<'frame> Payload for Borrowed<'frame> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Owned {}
 
-impl Payload for Owned {
+impl Storage for Owned {
     type Bytes = Bytes;
     type List = Box<[Bytes]>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Command<P: Payload> {
+pub enum Command<S: Storage> {
     Get {
-        key: P::Bytes,
+        key: S::Bytes,
     },
     Set {
-        key: P::Bytes,
-        value: P::Bytes,
+        key: S::Bytes,
+        value: S::Bytes,
     },
     GetMany {
-        keys: P::List,
+        keys: S::List,
     },
     /// 扁平的 `key, value, key, value…`，长度保证为正偶数。
     SetMany {
-        pairs: P::List,
+        pairs: S::List,
     },
     Delete {
-        keys: P::List,
+        keys: S::List,
     },
     PushBack {
-        key: P::Bytes,
-        elements: P::List,
+        key: S::Bytes,
+        elements: S::List,
     },
     PopFront {
-        key: P::Bytes,
+        key: S::Bytes,
     },
     PopFrontBlocking {
-        key: P::Bytes,
+        key: S::Bytes,
         timeout: BlockingTimeout,
     },
     Ping {
-        message: Option<P::Bytes>,
+        message: Option<S::Bytes>,
     },
     Hello,
 }
 
-impl<P: Payload> Command<P> {
+impl<S: Storage> Command<S> {
     pub fn payload_len(&self) -> usize {
         fn total<B: AsRef<[u8]>>(items: &[B]) -> usize {
             items.iter().map(|item| item.as_ref().len()).sum()
@@ -292,7 +292,7 @@ mod tests {
     use rstest::rstest;
 
     use super::{BlockingTimeout, Command, ParseError, Request, parse_request};
-    use crate::resp::ErrorReply;
+    use crate::redis::ErrorReply;
 
     fn words(request: &str) -> Vec<&[u8]> {
         request.split_whitespace().map(str::as_bytes).collect()

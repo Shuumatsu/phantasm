@@ -28,7 +28,7 @@ pub enum ProtocolError {
     MissingCrlfAfterBulk,
 
     #[error("Protocol error: request exceeds the input buffer limit")]
-    InputBufferLimitExceeded,
+    UnprocessedInputLimitExceeded,
 }
 
 #[cfg(test)]
