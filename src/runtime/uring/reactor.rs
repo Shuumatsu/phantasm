@@ -3,15 +3,18 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::io;
 use std::rc::Rc;
+use std::task::Waker;
 use std::time::Instant;
 
 use io_uring::types::{SubmitArgs, Timespec};
 use io_uring::{IoUring, cqueue, opcode, squeue};
 
 use super::completion::Completion;
-use super::multi_shot::{MultiShot, MultiShotShared, ResultKind};
-use super::operation_table::{CompletionTarget, OperationId, OperationTable, Stage, UNTRACKED};
-use super::provided_buffers::{PROVIDED_BUFFER_GROUP, ProvidedBufferPool};
+use super::multi_shot::{MultiShot, MultiShotEvent, MultiShotShared, ResultKind};
+use super::operation_table::{
+    CompletionTarget, Operation, OperationId, OperationTable, Stage, UNTRACKED,
+};
+use super::provided_buffers::{PROVIDED_BUFFER_GROUP, ProvidedBuffer, ProvidedBufferPool};
 use super::single_shot::{SingleShot, SingleShotShared, StableResources};
 use crate::config::IoUringConfig;
 
@@ -78,11 +81,12 @@ pub(crate) unsafe fn start_multi_shot(
 
 /// 在 drop 路径上调用，所以容忍 reactor 已经卸载：环不在了，操作也就不在了。
 pub(crate) fn cancel(id: OperationId) {
-    let _ = REACTOR.try_with(|slot| {
-        if let Some(reactor) = slot.borrow_mut().as_mut() {
-            reactor.cancel(id);
-        }
+    let withdrawn = REACTOR.try_with(|slot| {
+        slot.borrow_mut()
+            .as_mut()
+            .and_then(|reactor| reactor.cancel(id))
     });
+    drop(withdrawn);
 }
 
 fn cancellation(id: OperationId) -> squeue::Entry {
@@ -117,7 +121,11 @@ pub(crate) enum DriveError {
 }
 
 pub(crate) fn drive(max_wait: Wait) -> Result<(), DriveError> {
-    with_reactor(|reactor| reactor.drive(max_wait))
+    with_reactor(|reactor| reactor.publish_and_enter(max_wait))?;
+    while let Some(reaped) = with_reactor(Reactor::reap_one) {
+        reaped.execute();
+    }
+    Ok(())
 }
 
 pub fn tracked_operation_count() -> usize {
@@ -133,6 +141,9 @@ fn with_reactor<T>(action: impl FnOnce(&mut Reactor) -> T) -> T {
     })
 }
 
+/// 方法都在 `REACTOR` 的借用之内运行，所以不调用外部代码：释放的值与待调用的 waker 交还
+/// 调用方，借用结束之后再析构、唤醒。外部代码可以合法地访问 reactor（丢弃句柄即请求取消，
+/// 首次轮询即登记操作），在借用之内运行就会重入，再次借用时 panic。
 struct Reactor {
     ring: IoUring,
     operations: OperationTable,
@@ -149,6 +160,36 @@ struct Reactor {
 enum Publication {
     Operation(OperationId),
     Cancellation(OperationId),
+}
+
+/// 一条 CQE 的效果，在 reactor 的借用结束之后执行。
+#[must_use]
+#[derive(Default)]
+struct Reaped {
+    /// 注销的操作，连同它的资源。
+    finished: Option<Operation>,
+    /// 交给已放弃多发操作的事件。
+    discarded: Option<MultiShotEvent>,
+    /// 没有交给任何消费者的缓冲租约。
+    buffer: Option<ProvidedBuffer>,
+    waker: Option<Waker>,
+}
+
+impl Reaped {
+    fn execute(self) {
+        let Self {
+            finished,
+            discarded,
+            buffer,
+            waker,
+        } = self;
+        // 先释放再唤醒：waker 可能在 `wake` 里同步轮询消费者，单发操作完成时要求登记表
+        // 已经交出它那一份引用。
+        drop((finished, discarded, buffer));
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
 }
 
 impl Reactor {
@@ -194,20 +235,18 @@ impl Reactor {
         id
     }
 
-    fn cancel(&mut self, id: OperationId) {
-        let Some(operation) = self.operations.get(id) else {
-            return;
-        };
-        match operation.stage {
-            Stage::Unpublished(_) => {
-                // 待发布队列里的那一项到发布时身份对不上，被跳过。
-                self.operations.remove(id);
+    fn cancel(&mut self, id: OperationId) -> Option<Operation> {
+        match self.operations.get(id)?.stage {
+            // 待发布队列里的那一项到发布时身份对不上，被跳过。
+            Stage::Unpublished(_) => self.operations.remove(id),
+            Stage::Published => {
+                self.unpublished.push_back(Publication::Cancellation(id));
+                None
             }
-            Stage::Published => self.unpublished.push_back(Publication::Cancellation(id)),
         }
     }
 
-    fn drive(&mut self, max_wait: Wait) -> Result<(), DriveError> {
+    fn publish_and_enter(&mut self, max_wait: Wait) -> Result<(), DriveError> {
         self.publish();
         let wait = if !self.unpublished.is_empty() {
             // 内核看不见待发布队列，留在里面的请求可能正是唯一能立即完成的那个，
@@ -221,7 +260,6 @@ impl Reactor {
             max_wait
         };
         self.enter(wait)?;
-        self.reap_completions();
         Ok(())
     }
 
@@ -287,71 +325,62 @@ impl Reactor {
         }
     }
 
-    /// 唤醒与注销都在 reactor 的借用之内进行：`Waker::wake` 只把 `Runnable` 推进运行队列，
-    /// 注销与丢弃事件时释放的资源（缓冲、socket 租约、provided buffer 租约、fd）析构都
-    /// 不访问 reactor，所以不会重入。
-    fn reap_completions(&mut self) {
-        let Self {
-            ring,
-            operations,
-            unpublished,
-            provided_buffers,
-            ..
-        } = self;
-        let mut queue = ring.completion();
-        queue.sync();
-
-        for event in &mut queue {
-            let completion = Completion {
-                result: event.result(),
-                flags: event.flags(),
-            };
-            // 内核交出 buffer 的这一刻立即立约，此后无论事件交给谁、有没有人要，buffer
-            // 都随租约 drop 回到池里。
-            let buffer = cqueue::buffer_select(completion.flags).map(|id| {
+    fn reap_one(&mut self) -> Option<Reaped> {
+        let event = self.ring.completion().next()?;
+        let completion = Completion {
+            result: event.result(),
+            flags: event.flags(),
+        };
+        // 内核交出 buffer 的这一刻立即立约，此后无论事件交给谁、有没有人要，buffer
+        // 都随租约 drop 回到池里。
+        let mut reaped = Reaped {
+            buffer: cqueue::buffer_select(completion.flags).map(|id| {
                 let received = u32::try_from(completion.result).unwrap_or(0);
-                provided_buffers.lease(id, received)
-            });
-            let Some(id) = OperationId::from_user_data(event.user_data()) else {
-                continue;
-            };
+                self.provided_buffers.lease(id, received)
+            }),
+            ..Reaped::default()
+        };
+        let Some(id) = OperationId::from_user_data(event.user_data()) else {
+            return Some(reaped);
+        };
 
-            let Some(operation) = operations.get(id) else {
-                debug_assert!(false, "完成事件 {id:?} 找不到登记的操作");
-                continue;
-            };
-            let waker = match &operation.target {
-                CompletionTarget::SingleShot(shared) => {
-                    let waker = shared.complete(completion);
-                    operations.remove(id);
-                    waker
+        let Some(operation) = self.operations.get(id) else {
+            debug_assert!(false, "完成事件 {id:?} 找不到登记的操作");
+            return Some(reaped);
+        };
+        match &operation.target {
+            CompletionTarget::SingleShot(shared) => {
+                reaped.waker = shared.complete(completion);
+                reaped.finished = self.operations.remove(id);
+            }
+            CompletionTarget::MultiShot(shared) => {
+                let is_last = !cqueue::more(completion.flags);
+                let delivered = shared.deliver(completion, reaped.buffer.take(), is_last);
+                if delivered.needs_cancellation {
+                    self.unpublished.push_back(Publication::Cancellation(id));
                 }
-                CompletionTarget::MultiShot(shared) => {
-                    let is_last = !cqueue::more(completion.flags);
-                    let delivered = shared.deliver(completion, buffer, is_last);
-                    if delivered.needs_cancellation {
-                        unpublished.push_back(Publication::Cancellation(id));
-                    }
-                    if is_last {
-                        operations.remove(id);
-                    }
-                    delivered.waker
+                if is_last {
+                    reaped.finished = self.operations.remove(id);
                 }
-            };
-            if let Some(waker) = waker {
-                waker.wake();
+                reaped.waker = delivered.waker;
+                reaped.discarded = delivered.discarded;
             }
         }
+        Some(reaped)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+    use std::future::Future;
     use std::io::{self, Read, Write};
     use std::net::{Ipv4Addr, SocketAddr};
     use std::os::fd::AsRawFd;
+    use std::pin::pin;
     use std::rc::Rc;
-    use std::sync::mpsc;
+    use std::sync::{Arc, mpsc};
+    use std::task::{Context, Wake, Waker};
     use std::thread;
     use std::time::Duration;
 
@@ -359,8 +388,9 @@ mod tests {
     use socket2::{Domain, SockAddr, Socket, Type};
 
     use super::{
-        DriveError, MultiShot, OperationId, PROVIDED_BUFFER_GROUP, Publication, ResultKind, Stage,
-        Wait, start_multi_shot, start_single_shot, tracked_operation_count, with_reactor,
+        DriveError, MultiShot, OperationId, PROVIDED_BUFFER_GROUP, Publication, ResultKind,
+        StableResources, Stage, Wait, drive, start_multi_shot, start_single_shot,
+        tracked_operation_count, with_reactor,
     };
     use crate::config::IoUringConfig;
     use crate::runtime::executor::yield_now;
@@ -412,6 +442,36 @@ mod tests {
     fn start_nop() -> super::SingleShot<()> {
         // SAFETY: Nop 不引用任何内存或 fd。
         unsafe { start_single_shot(opcode::Nop::new().build(), ()) }
+    }
+
+    thread_local! {
+        /// 仍有在飞操作的句柄，外部代码从任何地方都够得到。
+        static STRANDED: RefCell<Option<MultiShot>> = const { RefCell::new(None) };
+    }
+
+    fn drop_stranded() {
+        drop(STRANDED.take());
+    }
+
+    /// 析构时丢弃 [`STRANDED`] 的资源。
+    struct DropsStranded;
+
+    impl Drop for DropsStranded {
+        fn drop(&mut self) {
+            drop_stranded();
+        }
+    }
+
+    // SAFETY: 不含缓冲，内核不持有指向它的指针。
+    unsafe impl StableResources for DropsStranded {}
+
+    /// 唤醒时丢弃 [`STRANDED`] 的 waker。
+    struct WakeDropsStranded;
+
+    impl Wake for WakeDropsStranded {
+        fn wake(self: Arc<Self>) {
+            drop_stranded();
+        }
     }
 
     async fn spin_until(rounds: usize, condition: impl Fn() -> bool) {
@@ -472,7 +532,7 @@ mod tests {
 
         let _event_loop = EventLoop::new(&config).unwrap();
         let _accepts: Vec<_> = silent.iter().map(accept_multi).collect();
-        with_reactor(|reactor| reactor.drive(Wait::Indefinitely)).expect("drive 失败");
+        drive(Wait::Indefinitely).expect("drive 失败");
         let _ = returned.send(());
 
         assert!(
@@ -494,7 +554,7 @@ mod tests {
             reactor
                 .unpublished
                 .push_back(Publication::Cancellation(ended));
-            let outcome = reactor.drive(Wait::Indefinitely);
+            let outcome = reactor.publish_and_enter(Wait::Indefinitely);
             assert!(
                 matches!(outcome, Err(DriveError::NothingToWaitFor)),
                 "{outcome:?}"
@@ -550,6 +610,62 @@ mod tests {
         let mut received = [0_u8; 8];
         let length = (&*local).read(&mut received).expect("数据留在本端");
         assert_eq!(&received[..length], b"after", "被取消的接收没有取走数据");
+    }
+
+    #[test]
+    fn resources_released_by_a_completion_may_cancel_other_operations() {
+        let stranded_listener = listening_socket();
+        let (local, _peer) = socket_pair();
+        let mut event_loop = event_loop();
+        event_loop
+            .block_on(async move {
+                STRANDED.set(Some(accept_multi(&stranded_listener)));
+                let local = Rc::new(local);
+                let buffer = vec![0_u8; 64];
+                let entry = opcode::Recv::new(
+                    file_descriptor(&local),
+                    buffer.as_ptr().cast_mut(),
+                    buffer.len() as u32,
+                )
+                .build();
+                // SAFETY: 指针指向 buffer 的堆内容；fd 由随操作保留的租约保持打开。
+                let receive = unsafe { start_single_shot(entry, (buffer, (local, DropsStranded))) };
+                // 让出即经过一次 enter：两个操作都进入内核，停在等数据与等连接上。
+                yield_now().await;
+
+                // 登记表那一份引用成为最后一份，资源在收割最终 CQE 时释放。
+                drop(receive);
+                spin_until(1000, || tracked_operation_count() == 0).await;
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn a_waker_called_by_a_completion_may_cancel_other_operations() {
+        let stranded_listener = listening_socket();
+        let listener = listening_socket();
+        let address = local_address(&listener);
+        let mut event_loop = event_loop();
+        event_loop
+            .block_on(async move {
+                STRANDED.set(Some(accept_multi(&stranded_listener)));
+                let mut accepting = accept_multi(&listener);
+                let mut next = pin!(accepting.next_event());
+                let waker = Waker::from(Arc::new(WakeDropsStranded));
+                // 以这个 waker 登记等待，连接到达时由收割唤醒。
+                assert!(
+                    next.as_mut()
+                        .poll(&mut Context::from_waker(&waker))
+                        .is_pending()
+                );
+                let _client = std::net::TcpStream::connect(address).unwrap();
+
+                // 只剩 `accepting`：被丢弃句柄的 accept 已经取消并收割。
+                spin_until(1000, || tracked_operation_count() == 1).await;
+                let accepted = next.await.expect("连接已经到达");
+                assert!(accepted.file_descriptor.is_some());
+            })
+            .unwrap();
     }
 
     #[test]

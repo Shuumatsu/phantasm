@@ -46,6 +46,8 @@ struct State {
 pub(crate) struct Delivered {
     pub(crate) waker: Option<Waker>,
     pub(crate) needs_cancellation: bool,
+    /// 消费者已经离开，事件交还调用方析构。
+    pub(crate) discarded: Option<MultiShotEvent>,
 }
 
 impl MultiShotShared<dyn Any> {
@@ -96,11 +98,10 @@ impl MultiShotShared<dyn Any> {
         state.finished = is_last;
 
         if state.abandoned {
-            drop(state);
-            drop(event);
             return Delivered {
                 waker: None,
                 needs_cancellation: false,
+                discarded: Some(event),
             };
         }
 
@@ -112,6 +113,7 @@ impl MultiShotShared<dyn Any> {
         Delivered {
             waker: state.waker.take(),
             needs_cancellation,
+            discarded: None,
         }
     }
 
@@ -231,7 +233,10 @@ mod tests {
         assert!(peer_is_closed(&queued), "消费者离开时未取的 fd 随之关闭");
 
         let (late, late_peer) = UnixStream::pair().unwrap();
-        deliver(&shared, late_peer.into_raw_fd(), true);
-        assert!(peer_is_closed(&late), "消费者离开之后到达的 fd 立即关闭");
+        drop(deliver(&shared, late_peer.into_raw_fd(), true));
+        assert!(
+            peer_is_closed(&late),
+            "消费者离开之后到达的 fd 随交还的事件关闭"
+        );
     }
 }
