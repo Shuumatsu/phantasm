@@ -10,7 +10,7 @@ use super::single_shot::SingleShotShared;
 /// 取消请求的 `user_data`。它解码出的槽位是 `u32::MAX`，不会与任何 [`OperationId`] 相撞。
 pub(super) const UNTRACKED: u64 = u64::MAX;
 
-/// 槽位会复用：撤回未发布的操作只注销登记，它在待发布队列里的项留到发布时才出队，
+/// 槽位会复用：取消未发布的操作只注销登记，它在待发布队列里的项留到发布时才出队，
 /// 其间槽位可能已交给新操作。按完整身份核对才能认出失效项，不让新操作越过排在前面的
 /// 请求提前装进 SQ。代数只有 32 位，回绕后同一槽位可能复用完整身份。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,7 +55,7 @@ pub(super) struct Operation {
 }
 
 pub(super) enum Stage {
-    /// 内核还不知道它，可以在用户态直接终止。
+    /// 内核还不知道它，取消时直接注销。
     Unpublished(squeue::Entry),
     /// 内核可能仍在使用它的资源，取消请求也要靠它的身份指认，所以只有它的最后一个完成
     /// 事件能结束它。

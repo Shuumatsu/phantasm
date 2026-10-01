@@ -14,10 +14,10 @@ use crate::runtime::watermark_gate::WatermarkGate;
 /// 读取任务与写出任务之间的响应缓冲，也是两者之间唯一的收尾通道。
 ///
 /// 占用包括已交给写出任务、尚未确认写出的字节。每个字节编码时计入本连接与全局占用，
-/// 确认写出或中止作废时归还，恰好一次。
+/// 确认写出或中止时归还，恰好一次。
 ///
 /// 优雅关闭（[`finish_reading`](Self::finish_reading)）时写出任务冲干剩余字节后退出；
-/// 中止（[`abort`](Self::abort)）时剩余字节作废，两个任务从各自的等待中醒来退出。
+/// 中止（[`abort`](Self::abort)）时清空响应缓冲，两个任务从各自的等待中醒来退出。
 pub struct Outbox {
     state: RefCell<State>,
     watermarks: Watermarks,
@@ -177,18 +177,19 @@ impl Outbox {
     }
 
     pub fn abort(&self) {
-        let (discarded, wakers) = {
+        let (buffered, wakers) = {
             let mut state = self.state.borrow_mut();
             if state.phase == Phase::Aborted {
                 return;
             }
             state.phase = Phase::Aborted;
-            let discarded =
-                std::mem::take(&mut state.pending).len() + std::mem::take(&mut state.sending).len();
+            let buffered = state.buffered();
+            state.pending = BytesMut::new();
+            state.sending = Bytes::new();
             state.open = self.watermarks.next_open(state.open, state.buffered());
-            (discarded, [state.writer.take(), state.reader.take()])
+            (buffered, [state.writer.take(), state.reader.take()])
         };
-        self.global.release(discarded);
+        self.global.release(buffered);
         for waker in wakers.into_iter().flatten() {
             waker.wake();
         }
@@ -372,7 +373,7 @@ mod tests {
     }
 
     #[test]
-    fn aborting_releases_every_unsent_byte() {
+    fn aborting_releases_every_buffered_byte() {
         let global = Rc::new(WatermarkGate::new(Watermarks::new(4096, 2048).unwrap()));
         let outbox = outbox_sharing(1024, &global);
         outbox.reply(|encoder| encoder.bulk_string(b"in flight"));
@@ -384,7 +385,7 @@ mod tests {
         assert_eq!(
             global.used(),
             0,
-            "作废字节的额度不归还，全局额度就随每个失效连接永久缩水"
+            "中止时不归还缓冲字节的额度，全局额度就随每个失效连接永久缩水"
         );
 
         // 在飞的那次 send 晚于中止完成，不能再归还一次。
@@ -410,7 +411,7 @@ mod tests {
         assert_eq!(
             *spawn_one_take(&loaded).borrow(),
             [None],
-            "中止之后剩余字节作废，不再写出"
+            "中止之后缓冲的字节不再写出"
         );
     }
 

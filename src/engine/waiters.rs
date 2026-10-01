@@ -209,7 +209,7 @@ mod tests {
     }
 
     #[test]
-    fn cancelled_waiters_do_not_leak_registry_entries() {
+    fn abandoned_waiters_do_not_leak_registry_entries() {
         let registry = registry();
         for index in 0..64 {
             let key = format!("key-{index}");
@@ -218,7 +218,7 @@ mod tests {
         assert_eq!(
             registry.borrow().tracked_key_count(),
             0,
-            "等待者取消时必须主动摘除，否则登记表会无界增长"
+            "等待者放弃时必须主动摘除，否则登记表会无界增长"
         );
     }
 }

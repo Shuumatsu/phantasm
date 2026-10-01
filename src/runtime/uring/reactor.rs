@@ -10,7 +10,7 @@ use io_uring::types::{SubmitArgs, Timespec};
 use io_uring::{IoUring, cqueue, opcode, squeue};
 
 use super::completion::Completion;
-use super::multi_shot::{MultiShot, MultiShotEvent, MultiShotShared, ResultKind};
+use super::multi_shot::{Delivered, MultiShot, MultiShotEvent, MultiShotShared, ResultKind};
 use super::operation_table::{
     CompletionTarget, Operation, OperationId, OperationTable, Stage, UNTRACKED,
 };
@@ -81,12 +81,12 @@ pub(crate) unsafe fn start_multi_shot(
 
 /// 在 drop 路径上调用，所以容忍 reactor 已经卸载：环不在了，操作也就不在了。
 pub(crate) fn cancel(id: OperationId) {
-    let withdrawn = REACTOR.try_with(|slot| {
+    let removed = REACTOR.try_with(|slot| {
         slot.borrow_mut()
             .as_mut()
             .and_then(|reactor| reactor.cancel(id))
     });
-    drop(withdrawn);
+    drop(removed);
 }
 
 fn cancellation(id: OperationId) -> squeue::Entry {
@@ -142,7 +142,7 @@ fn with_reactor<T>(action: impl FnOnce(&mut Reactor) -> T) -> T {
 }
 
 /// 方法都在 `REACTOR` 的借用之内运行，所以不调用外部代码：释放的值与待调用的 waker 交还
-/// 调用方，借用结束之后再析构、唤醒。外部代码可以合法地访问 reactor（丢弃句柄即请求取消，
+/// 调用方，借用结束之后再析构、唤醒。外部代码可以合法地访问 reactor（drop 句柄可能请求取消，
 /// 首次轮询即登记操作），在借用之内运行就会重入，再次借用时 panic。
 struct Reactor {
     ring: IoUring,
@@ -169,7 +169,7 @@ struct Reaped {
     /// 注销的操作，连同它的资源。
     finished: Option<Operation>,
     /// 交给已放弃多发操作的事件。
-    discarded: Option<MultiShotEvent>,
+    unclaimed: Option<MultiShotEvent>,
     /// 没有交给任何消费者的缓冲租约。
     buffer: Option<ProvidedBuffer>,
     waker: Option<Waker>,
@@ -179,13 +179,13 @@ impl Reaped {
     fn execute(self) {
         let Self {
             finished,
-            discarded,
+            unclaimed,
             buffer,
             waker,
         } = self;
         // 先释放再唤醒：waker 可能在 `wake` 里同步轮询消费者，单发操作完成时要求登记表
         // 已经交出它那一份引用。
-        drop((finished, discarded, buffer));
+        drop((finished, unclaimed, buffer));
         if let Some(waker) = waker {
             waker.wake();
         }
@@ -355,15 +355,21 @@ impl Reactor {
             }
             CompletionTarget::MultiShot(shared) => {
                 let is_last = !cqueue::more(completion.flags);
-                let delivered = shared.deliver(completion, reaped.buffer.take(), is_last);
-                if delivered.needs_cancellation {
-                    self.unpublished.push_back(Publication::Cancellation(id));
+                match shared.deliver(completion, reaped.buffer.take(), is_last) {
+                    Delivered::Queued {
+                        waker,
+                        needs_cancellation,
+                    } => {
+                        if needs_cancellation {
+                            self.unpublished.push_back(Publication::Cancellation(id));
+                        }
+                        reaped.waker = waker;
+                    }
+                    Delivered::Abandoned(event) => reaped.unclaimed = Some(event),
                 }
                 if is_last {
                     reaped.finished = self.operations.remove(id);
                 }
-                reaped.waker = delivered.waker;
-                reaped.discarded = delivered.discarded;
             }
         }
         Some(reaped)
@@ -453,7 +459,7 @@ mod tests {
         drop(STRANDED.take());
     }
 
-    /// 析构时丢弃 [`STRANDED`] 的资源。
+    /// 析构时 drop [`STRANDED`] 的资源。
     struct DropsStranded;
 
     impl Drop for DropsStranded {
@@ -465,7 +471,7 @@ mod tests {
     // SAFETY: 不含缓冲，内核不持有指向它的指针。
     unsafe impl StableResources for DropsStranded {}
 
-    /// 唤醒时丢弃 [`STRANDED`] 的 waker。
+    /// 唤醒时 drop [`STRANDED`] 的 waker。
     struct WakeDropsStranded;
 
     impl Wake for WakeDropsStranded {
@@ -660,7 +666,7 @@ mod tests {
                 );
                 let _client = std::net::TcpStream::connect(address).unwrap();
 
-                // 只剩 `accepting`：被丢弃句柄的 accept 已经取消并收割。
+                // 只剩 `accepting`：被 drop 的句柄的 accept 已经取消并收割。
                 spin_until(1000, || tracked_operation_count() == 1).await;
                 let accepted = next.await.expect("连接已经到达");
                 assert!(accepted.file_descriptor.is_some());
@@ -682,7 +688,7 @@ mod tests {
         assert_eq!(
             tracked_operation_count(),
             1,
-            "旧句柄不能以旧身份撤回新 reactor 的操作"
+            "旧句柄不能以旧身份取消新 reactor 的操作"
         );
     }
 
@@ -741,8 +747,8 @@ mod tests {
     }
 
     #[test]
-    fn a_request_withdrawn_before_publication_is_not_something_to_wait_for() {
-        // 撤回的请求仍在待发布队列里占着一项，但它永远不会产生完成事件。
+    fn an_operation_cancelled_before_publication_is_not_something_to_wait_for() {
+        // 未发布时取消的操作在待发布队列里留下一个失效发布项，但它永远不会产生完成事件。
         let listener = listening_socket();
         let mut event_loop = event_loop();
         let error = event_loop
@@ -750,12 +756,12 @@ mod tests {
                 drop(accept_multi(&listener));
                 std::future::pending::<()>().await
             })
-            .expect_err("只剩撤回的请求时应当报错而不是挂死");
+            .expect_err("只剩失效发布项时应当报错而不是挂死");
         assert!(matches!(error, EventLoopError::Stalled), "{error}");
     }
 
     #[test]
-    fn a_withdrawn_entry_does_not_publish_the_operation_that_reused_its_slot() {
+    fn a_stale_publication_does_not_publish_the_operation_that_reused_its_slot() {
         // SQ 只有一格：一次发布只装得下队列里第一个有效的请求。
         let config = IoUringConfig {
             submission_queue_entries: 1,
@@ -766,13 +772,13 @@ mod tests {
         let mut event_loop = EventLoop::new(&config).unwrap();
         event_loop
             .block_on(async move {
-                let withdrawn = next_operation_id();
-                let withdrawn_operation = accept_multi(&listener);
+                let cancelled = next_operation_id();
+                let cancelled_operation = accept_multi(&listener);
                 let earlier = next_operation_id();
                 let earlier_operation = start_nop();
-                drop(withdrawn_operation);
+                drop(cancelled_operation);
                 let reuser = next_operation_id();
-                assert!(reuser.same_slot(withdrawn), "槽位被复用");
+                assert!(reuser.same_slot(cancelled), "槽位被复用");
                 let reuser_operation = start_nop();
 
                 with_reactor(|reactor| {

@@ -280,7 +280,7 @@ fn an_exhausted_pool_parks_the_receiver_until_buffers_return() {
             let stream = accept_one(listener).await;
             let mut receiver = stream.receiver(UNBOUNDED);
 
-            // 租走整个池：之后到达的数据让内核回 ENOBUFS，多发接收随之终止。
+            // 租走整个池：之后到达的数据让内核回 ENOBUFS，多发接收随之结束。
             let mut held = Vec::new();
             for _ in 0..BUFFER_COUNT {
                 held.push(receiver.receive().await.unwrap().unwrap());
@@ -337,7 +337,7 @@ fn shutting_down_writes_gives_the_peer_an_eof() {
 }
 
 #[test]
-fn dropping_an_unsubmitted_send_withdraws_it() {
+fn dropping_an_unpublished_send_cancels_it_in_user_space() {
     let listener = TcpListener::bind(loopback(), 128).unwrap();
     let address = listener.local_address();
     let client = thread::spawn(move || {
@@ -347,19 +347,19 @@ fn dropping_an_unsubmitted_send_withdraws_it() {
     event_loop()
         .block_on(async move {
             let stream = accept_one(listener).await;
-            let mut sending = Box::pin(stream.send(Bytes::from_static(b"withdrawn")));
+            let mut sending = Box::pin(stream.send(Bytes::from_static(b"cancelled")));
             let pending =
                 poll_fn(|context| Poll::Ready(sending.as_mut().poll(context).is_pending())).await;
             assert!(pending, "还没经过 enter，发送不可能完成");
 
             drop(sending);
-            assert_eq!(tracked_operation_count(), 0, "未提交的发送在用户态直接撤回");
+            assert_eq!(tracked_operation_count(), 0, "未发布的发送在用户态直接取消");
         })
         .unwrap();
 
     assert!(
         client.join().unwrap().is_empty(),
-        "被撤回的发送一个字节也没有写出"
+        "未发布时取消的发送一个字节也没有写出"
     );
 }
 

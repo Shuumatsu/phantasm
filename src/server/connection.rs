@@ -299,7 +299,8 @@ async fn write_loop(connection: Rc<Connection>) {
 
 async fn write_responses(stream: &TcpStream, outbox: &Outbox) -> io::Result<()> {
     while let Some(chunk) = outbox.next_to_send().await {
-        // 同一时刻至多一个在飞的 send，否则短写会让字节乱序。中止时丢弃 send 即取消它。
+        // 同一时刻至多一个在飞的 send，否则短写会让字节乱序。中止时 drop 这次 send，
+        // 未完成的发送随之取消。
         let Ok((sent, _)) = outbox
             .unless_aborted(Side::Writer, stream.send(chunk))
             .await

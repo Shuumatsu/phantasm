@@ -302,20 +302,20 @@ fn requests_arriving_while_blocked_are_answered_after_the_pop() {
 
 #[test]
 fn a_blocked_client_that_disconnects_leaves_the_queue() {
-    let mut departed = Client::connect();
-    departed.send(&[b"BLPOP", b"block:departed", b"0"]);
-    departed.expect_silence();
-    drop(departed);
+    let mut disconnected = Client::connect();
+    disconnected.send(&[b"BLPOP", b"block:disconnected", b"0"]);
+    disconnected.expect_silence();
+    drop(disconnected);
 
     let mut waiting = Client::connect();
-    waiting.send(&[b"BLPOP", b"block:departed", b"0"]);
+    waiting.send(&[b"BLPOP", b"block:disconnected", b"0"]);
     waiting.expect_silence();
 
     let mut pusher = Client::connect();
-    pusher.send(&[b"RPUSH", b"block:departed", b"x"]);
+    pusher.send(&[b"RPUSH", b"block:disconnected", b"x"]);
     pusher.expect(b":1\r\n");
 
-    waiting.expect(&encode_popped(b"block:departed", b"x"));
+    waiting.expect(&encode_popped(b"block:disconnected", b"x"));
 }
 
 #[test]

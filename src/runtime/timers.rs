@@ -1,4 +1,4 @@
-//! 定时器在用户态维护而不用 `IORING_OP_TIMEOUT`：零 SQE，取消 O(1)。事件循环把最早
+//! 定时器在用户态维护而不用 `IORING_OP_TIMEOUT`：零 SQE，放弃 O(1)。事件循环把最早
 //! 到期时间作为 `io_uring_enter` 的等待上限。
 
 use std::cell::{Cell, RefCell};
@@ -74,11 +74,11 @@ impl Future for Sleep {
 
 impl Drop for Sleep {
     fn drop(&mut self) {
-        // 堆里持有 `Weak`，释放 `Rc` 即取消。已触发的定时器已经出堆，不计为取消。
+        // 堆里持有 `Weak`，释放 `Rc` 即放弃。已触发的定时器已经出堆，不计为放弃。
         if self.state.take().is_some_and(|state| !state.fired.get()) {
             let _ = TIMERS.try_with(|timers| {
                 if let Ok(mut timers) = timers.try_borrow_mut() {
-                    timers.note_cancellation();
+                    timers.note_abandonment();
                 }
             });
         }
@@ -92,7 +92,7 @@ struct TimerState {
 
 struct TimerQueue {
     entries: BinaryHeap<Reverse<TimerEntry>>,
-    /// 尚未触发也未取消的定时器数。死条目数由 `entries.len() - live` 推出，弹出死条目
+    /// 尚未触发也未放弃的定时器数。死条目数由 `entries.len() - live` 推出，弹出死条目
     /// 不用记账。
     live: usize,
     next_sequence: u64,
@@ -124,18 +124,18 @@ impl TimerQueue {
         self.live += 1;
     }
 
-    fn note_cancellation(&mut self) {
+    fn note_abandonment(&mut self) {
         self.live -= 1;
-        // 死条目要到原定到期时间才从堆顶弹出，长超时被提前取消时会堆积；过半时整理，
+        // 死条目要到原定到期时间才从堆顶弹出，长超时被提前放弃时会堆积；过半时移除，
         // 摊销 O(1)。`Rc` 释放之后、记账之前，waker 的析构可能重入队列弹掉死条目，
         // 所以 `live` 可能暂时多于堆长。
         let dead = self.entries.len().saturating_sub(self.live);
         if dead > self.entries.len() / 2 {
-            self.drop_cancelled();
+            self.remove_abandoned();
         }
     }
 
-    fn drop_cancelled(&mut self) {
+    fn remove_abandoned(&mut self) {
         self.entries
             .retain(|entry| entry.0.state.strong_count() > 0);
     }
@@ -223,7 +223,7 @@ mod tests {
     }
 
     #[test]
-    fn cancelled_timers_are_compacted_instead_of_accumulating() {
+    fn abandoned_timers_are_removed_instead_of_accumulating() {
         // 更早到期的活定时器挡在堆顶，死条目无法从顶部顺带弹出。
         let mut live = Box::pin(sleep_until(Instant::now() + Duration::from_secs(1)));
         assert!(poll_once(&mut live).is_pending());
@@ -235,7 +235,7 @@ mod tests {
         }
 
         let entries = entry_count();
-        assert!(entries <= 4, "死条目必须被整理，实际残留 {entries} 个");
+        assert!(entries <= 4, "死条目必须被移除，实际残留 {entries} 个");
         assert_eq!(next_deadline(), Some(live.deadline()));
     }
 
@@ -264,7 +264,7 @@ mod tests {
     }
 
     #[test]
-    fn timers_dropped_after_firing_are_not_counted_as_cancelled() {
+    fn timers_dropped_after_firing_are_not_counted_as_abandoned() {
         let now = Instant::now();
         let mut waiting = Box::pin(sleep_until(now + Duration::from_secs(60)));
         assert!(poll_once(&mut waiting).is_pending());
@@ -295,7 +295,7 @@ mod tests {
     }
 
     #[test]
-    fn a_waker_reentering_the_queue_during_cancellation_keeps_the_count_exact() {
+    fn a_waker_reentering_the_queue_during_abandonment_keeps_the_count_exact() {
         let now = Instant::now();
         let mut earliest = Box::pin(sleep_until(now + Duration::from_secs(10)));
         let waker = Waker::from(Arc::new(ReenteringWaker));

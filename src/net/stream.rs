@@ -39,7 +39,8 @@ impl TcpStream {
 
     /// 可能短写：调用方必须按返回的字节数推进自己的游标。
     ///
-    /// drop 即取消：已提交给内核时 payload 可能已部分写出且无从得知，这条流此后只能放弃。
+    /// drop 即放弃结果，未完成的发送随之取消：已发布时 payload 可能已部分写出且无从得知，
+    /// 此后只能关闭这条流。
     pub async fn send(&self, payload: Bytes) -> (io::Result<usize>, Bytes) {
         debug_assert!(!payload.is_empty(), "空发送没有意义，且无法区分于对端关闭");
 

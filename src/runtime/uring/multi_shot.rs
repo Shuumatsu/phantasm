@@ -43,11 +43,13 @@ struct State {
     abandoned: bool,
 }
 
-pub(crate) struct Delivered {
-    pub(crate) waker: Option<Waker>,
-    pub(crate) needs_cancellation: bool,
-    /// 消费者已经离开，事件交还调用方析构。
-    pub(crate) discarded: Option<MultiShotEvent>,
+pub(crate) enum Delivered {
+    Queued {
+        waker: Option<Waker>,
+        needs_cancellation: bool,
+    },
+    /// 事件交还调用方析构。
+    Abandoned(MultiShotEvent),
 }
 
 impl MultiShotShared<dyn Any> {
@@ -98,11 +100,7 @@ impl MultiShotShared<dyn Any> {
         state.finished = is_last;
 
         if state.abandoned {
-            return Delivered {
-                waker: None,
-                needs_cancellation: false,
-                discarded: Some(event),
-            };
+            return Delivered::Abandoned(event);
         }
 
         state.events.push_back(event);
@@ -110,10 +108,9 @@ impl MultiShotShared<dyn Any> {
             && !state.cancel_requested
             && state.events.len() >= state.unclaimed_event_threshold;
         state.cancel_requested |= needs_cancellation;
-        Delivered {
+        Delivered::Queued {
             waker: state.waker.take(),
             needs_cancellation,
-            discarded: None,
         }
     }
 
@@ -182,6 +179,15 @@ mod tests {
         shared.deliver(Completion { result, flags: 0 }, None, is_last)
     }
 
+    fn needs_cancellation(delivered: Delivered) -> bool {
+        match delivered {
+            Delivered::Queued {
+                needs_cancellation, ..
+            } => needs_cancellation,
+            Delivered::Abandoned(_) => panic!("消费者没有放弃"),
+        }
+    }
+
     fn poll_event(shared: &MultiShotShared<dyn Any>) -> Poll<Option<MultiShotEvent>> {
         shared.poll_next(Waker::noop())
     }
@@ -193,13 +199,13 @@ mod tests {
     #[test]
     fn a_lagging_consumer_triggers_exactly_one_cancellation() {
         let shared = MultiShotShared::new(ResultKind::ByteCount, 2, ());
-        assert!(!deliver(&shared, 1, false).needs_cancellation);
+        assert!(!needs_cancellation(deliver(&shared, 1, false)));
         assert!(
-            deliver(&shared, 2, false).needs_cancellation,
+            needs_cancellation(deliver(&shared, 2, false)),
             "待取数到达阈值"
         );
         assert!(
-            !deliver(&shared, 3, false).needs_cancellation,
+            !needs_cancellation(deliver(&shared, 3, false)),
             "取消落地之前的事件不能重复请求"
         );
     }
@@ -230,13 +236,13 @@ mod tests {
         let (queued, queued_peer) = UnixStream::pair().unwrap();
         deliver(&shared, queued_peer.into_raw_fd(), false);
         shared.abandon();
-        assert!(peer_is_closed(&queued), "消费者离开时未取的 fd 随之关闭");
+        assert!(peer_is_closed(&queued), "消费者放弃时未取的 fd 随之关闭");
 
         let (late, late_peer) = UnixStream::pair().unwrap();
         drop(deliver(&shared, late_peer.into_raw_fd(), true));
         assert!(
             peer_is_closed(&late),
-            "消费者离开之后到达的 fd 随交还的事件关闭"
+            "消费者放弃之后到达的 fd 随交还的事件关闭"
         );
     }
 }

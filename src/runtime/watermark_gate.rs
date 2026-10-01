@@ -8,7 +8,7 @@ use std::task::{Context, Poll, Waker};
 use crate::config::Watermarks;
 
 /// 放行只控制开始工作的时机，已经开始的工作仍可记账并超过高水位。等待者按 FIFO
-/// 接力：重开时只唤醒队首，队首通过或取消后再唤醒下一个，每个等待者都在前一个记账
+/// 接力：重开时只唤醒队首，队首通过或放弃后再唤醒下一个，每个等待者都在前一个记账
 /// 之后复查。
 pub struct WatermarkGate {
     watermarks: Watermarks,
@@ -19,8 +19,8 @@ pub struct WatermarkGate {
 
 struct Waiter {
     waker: Cell<Option<Waker>>,
-    /// 已通过或已取消，到达队首时才剔除。
-    departed: Cell<bool>,
+    /// 已放弃的等待者到达队首时才移除。
+    abandoned: Cell<bool>,
 }
 
 impl WatermarkGate {
@@ -76,7 +76,7 @@ impl WatermarkGate {
     fn wake_front(&self) {
         let waker = {
             let mut waiters = self.waiters.borrow_mut();
-            discard_departed(&mut waiters);
+            remove_abandoned(&mut waiters);
             waiters.front().and_then(|waiter| waiter.waker.take())
         };
         if let Some(waker) = waker {
@@ -85,8 +85,8 @@ impl WatermarkGate {
     }
 }
 
-fn discard_departed(waiters: &mut VecDeque<Rc<Waiter>>) {
-    while waiters.front().is_some_and(|waiter| waiter.departed.get()) {
+fn remove_abandoned(waiters: &mut VecDeque<Rc<Waiter>>) {
+    while waiters.front().is_some_and(|waiter| waiter.abandoned.get()) {
         waiters.pop_front();
     }
 }
@@ -102,7 +102,7 @@ impl Future for OpenWait<'_> {
     fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<()> {
         let gate = self.gate;
         let mut waiters = gate.waiters.borrow_mut();
-        discard_departed(&mut waiters);
+        remove_abandoned(&mut waiters);
         let turn = match &self.waiter {
             Some(waiter) => waiters
                 .front()
@@ -111,8 +111,10 @@ impl Future for OpenWait<'_> {
         };
         if gate.is_open() && turn {
             if let Some(waiter) = self.waiter.take() {
-                waiter.departed.set(true);
+                // 轮到它即是队首。`waiter` 可能仍持有 waker，借用结束之后才析构。
+                waiters.pop_front();
                 drop(waiters);
+                drop(waiter);
                 gate.wake_front();
             }
             return Poll::Ready(());
@@ -123,7 +125,7 @@ impl Future for OpenWait<'_> {
         } else {
             let waiter = Rc::new(Waiter {
                 waker: Cell::new(Some(context.waker().clone())),
-                departed: Cell::new(false),
+                abandoned: Cell::new(false),
             });
             waiters.push_back(Rc::clone(&waiter));
             self.waiter = Some(waiter);
@@ -137,7 +139,7 @@ impl Drop for OpenWait<'_> {
         let Some(waiter) = self.waiter.take() else {
             return;
         };
-        waiter.departed.set(true);
+        waiter.abandoned.set(true);
         waiter.waker.take();
         if self.gate.is_open() {
             self.gate.wake_front();

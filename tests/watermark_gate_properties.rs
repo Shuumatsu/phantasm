@@ -17,7 +17,7 @@ enum Action {
     Release(usize),
     Start(usize),
     Poll(usize),
-    Cancel(usize),
+    Abandon(usize),
 }
 
 fn actions() -> impl Strategy<Value = Vec<Action>> {
@@ -27,7 +27,7 @@ fn actions() -> impl Strategy<Value = Vec<Action>> {
             (0..=100usize).prop_map(Action::Release),
             (0..WAITERS).prop_map(Action::Start),
             (0..WAITERS).prop_map(Action::Poll),
-            (0..WAITERS).prop_map(Action::Cancel),
+            (0..WAITERS).prop_map(Action::Abandon),
         ],
         1..512,
     )
@@ -71,7 +71,7 @@ proptest! {
         let mut closed = false;
         let mut epoch_start = 0;
         let mut admissions = 0;
-        let mut cancellations = 0;
+        let mut abandonments = 0;
 
         for action in actions {
             match action {
@@ -89,7 +89,7 @@ proptest! {
                         closed = false;
                         epoch_start = notifications.calls.load(Ordering::Relaxed);
                         admissions = 0;
-                        cancellations = 0;
+                        abandonments = 0;
                     }
                     gate.release(amount);
                 }
@@ -116,9 +116,9 @@ proptest! {
                         queue.push_back(id);
                     }
                 }
-                Action::Cancel(id) if waits[id].is_some() => {
+                Action::Abandon(id) if waits[id].is_some() => {
                     if !closed && queue.front() == Some(&id) {
-                        cancellations += 1;
+                        abandonments += 1;
                     }
                     queue.retain(|&entry| entry != id);
                     registered[id] = false;
@@ -131,7 +131,7 @@ proptest! {
             prop_assert_eq!(gate.used(), used);
             prop_assert_eq!(gate.is_open(), !closed);
             prop_assert!(notifications.calls.load(Ordering::Relaxed) - epoch_start
-                <= admissions + cancellations + 1);
+                <= admissions + abandonments + 1);
             if !closed && let Some(&head) = queue.front() {
                 prop_assert_ne!(notifications.ready.load(Ordering::Relaxed) & (1 << head), 0);
             }
