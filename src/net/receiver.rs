@@ -3,7 +3,7 @@ use std::io;
 use io_uring::opcode;
 
 use super::{TcpStream, file_descriptor};
-use crate::runtime::uring::{self, MultiShot, ProvidedBuffer, ResultKind};
+use crate::runtime::uring::{self, MultiShot, ProvidedBufferLease, ResultKind};
 
 /// 多发接收因待取 buffer 达到阈值被取消、池耗尽（`ENOBUFS`）或被内核结束后，下次接收时
 /// 经过池的水位闸门重新提交。停下期间的数据留在 socket 缓冲里，调用方看到的字节流连续。
@@ -23,12 +23,12 @@ impl<'stream> Receiver<'stream> {
     }
 
     /// `Ok(None)` 表示对端已关闭写方向。取消安全：drop 未完成的 future 不丢数据。
-    pub async fn receive(&mut self) -> io::Result<Option<ProvidedBuffer>> {
+    pub async fn receive(&mut self) -> io::Result<Option<ProvidedBufferLease>> {
         loop {
             let operation = match self.operation {
                 Some(ref mut operation) => operation,
                 None => {
-                    uring::wait_for_free_provided_buffers().await;
+                    uring::wait_for_provided_buffer_admission().await;
                     self.operation
                         .insert(arm(self.stream, self.unclaimed_buffer_threshold))
                 }
@@ -83,11 +83,11 @@ mod tests {
 
     use socket2::{Domain, Socket, Type};
 
-    use super::{ProvidedBuffer, Receiver, TcpStream};
+    use super::{ProvidedBufferLease, Receiver, TcpStream};
     use crate::config::IoUringConfig;
     use crate::runtime::EventLoop;
     use crate::runtime::executor::yield_now;
-    use crate::runtime::uring::{provided_buffers_in_use, tracked_operation_count};
+    use crate::runtime::uring::{leased_provided_buffer_count, tracked_operation_count};
 
     fn pair() -> (Socket, TcpStream) {
         let (peer, socket) = Socket::pair(Domain::UNIX, Type::STREAM, None).unwrap();
@@ -117,7 +117,7 @@ mod tests {
         panic!("多发接收应当结束");
     }
 
-    async fn hold_buffers(receiver: &mut Receiver<'_>, count: usize) -> Vec<ProvidedBuffer> {
+    async fn hold_buffers(receiver: &mut Receiver<'_>, count: usize) -> Vec<ProvidedBufferLease> {
         let mut held = Vec::new();
         for _ in 0..count {
             held.push(receiver.receive().await.unwrap().unwrap());
@@ -135,7 +135,7 @@ mod tests {
                 let mut source = stream.receiver(usize::MAX);
                 let mut held = hold_buffers(&mut source, 16).await;
                 drop(held.pop());
-                assert_eq!(provided_buffers_in_use(), 15);
+                assert_eq!(leased_provided_buffer_count(), 15);
 
                 let (_new_peer, new_stream) = pair();
                 let mut newcomer = new_stream.receiver(usize::MAX);
@@ -151,7 +151,7 @@ mod tests {
                 drop(source);
                 drop(held);
                 wait_until_idle().await;
-                assert_eq!(provided_buffers_in_use(), 0);
+                assert_eq!(leased_provided_buffer_count(), 0);
             })
             .unwrap();
     }
@@ -167,17 +167,17 @@ mod tests {
                 drop(initial);
                 assert_eq!(peer.send(&[1]).unwrap(), 1);
                 wait_until_idle().await;
-                assert_eq!(provided_buffers_in_use(), 1);
+                assert_eq!(leased_provided_buffer_count(), 1);
 
                 let (source_peer, source_stream) = pair();
                 assert_eq!(source_peer.send(&[0; 16]).unwrap(), 16);
                 let mut source = source_stream.receiver(usize::MAX);
                 let mut held = hold_buffers(&mut source, 15).await;
-                assert_eq!(provided_buffers_in_use(), 16);
+                assert_eq!(leased_provided_buffer_count(), 16);
                 let received = receiver.receive().await.unwrap().unwrap();
                 assert_eq!(&*received, &[1], "已收到的事件不受提交闸门阻挡");
                 drop(received);
-                assert_eq!(provided_buffers_in_use(), 15);
+                assert_eq!(leased_provided_buffer_count(), 15);
 
                 let mut next = Box::pin(receiver.receive());
                 assert!(poll(next.as_mut()).is_pending());
@@ -191,7 +191,7 @@ mod tests {
                 drop(source);
                 drop(held);
                 wait_until_idle().await;
-                assert_eq!(provided_buffers_in_use(), 0);
+                assert_eq!(leased_provided_buffer_count(), 0);
             })
             .unwrap();
     }

@@ -72,19 +72,19 @@ impl ProvidedBufferPool {
         self.index_mask + 1
     }
 
-    pub(crate) fn in_use(&self) -> usize {
+    pub(crate) fn leased_count(&self) -> usize {
         self.leased.used()
     }
 
-    pub(crate) fn wait_for_free_buffers(&self) -> impl Future<Output = ()> + '_ {
-        self.leased.wait_open()
+    pub(crate) fn wait_for_admission(&self) -> impl Future<Output = ()> + '_ {
+        self.leased.wait_for_admission()
     }
 
-    pub(crate) fn lease(self: &Rc<Self>, id: u16, len: u32) -> ProvidedBuffer {
+    pub(crate) fn lease(self: &Rc<Self>, id: u16, len: u32) -> ProvidedBufferLease {
         debug_assert!(id <= self.index_mask, "内核交回了池外的 buffer id {id}");
         debug_assert!(len <= self.buffer_size, "写入长度 {len} 超过 buffer 大小");
         self.leased.charge(1);
-        ProvidedBuffer {
+        ProvidedBufferLease {
             pool: Rc::clone(self),
             id,
             len,
@@ -130,13 +130,13 @@ impl ProvidedBufferPool {
     }
 }
 
-pub struct ProvidedBuffer {
+pub struct ProvidedBufferLease {
     pool: Rc<ProvidedBufferPool>,
     id: u16,
     len: u32,
 }
 
-impl Deref for ProvidedBuffer {
+impl Deref for ProvidedBufferLease {
     type Target = [u8];
 
     fn deref(&self) -> &[u8] {
@@ -146,16 +146,16 @@ impl Deref for ProvidedBuffer {
     }
 }
 
-impl Drop for ProvidedBuffer {
+impl Drop for ProvidedBufferLease {
     fn drop(&mut self) {
         self.pool.recycle(self.id);
     }
 }
 
-impl fmt::Debug for ProvidedBuffer {
+impl fmt::Debug for ProvidedBufferLease {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
-            .debug_struct("ProvidedBuffer")
+            .debug_struct("ProvidedBufferLease")
             .field("id", &self.id)
             .field("len", &self.len)
             .finish()
@@ -219,19 +219,19 @@ mod tests {
         let pool = pool(64);
         let mut leases: Vec<_> = (0..64).map(|id| pool.lease(id, 1)).collect();
         drop(leases.pop());
-        assert_eq!(pool.in_use(), 63);
-        let mut wait = Box::pin(pool.wait_for_free_buffers());
+        assert_eq!(pool.leased_count(), 63);
+        let mut wait = Box::pin(pool.wait_for_admission());
         let mut context = Context::from_waker(Waker::noop());
         assert!(wait.as_mut().poll(&mut context).is_pending());
         for remaining in (57..=62).rev() {
             drop(leases.pop());
-            assert_eq!(pool.in_use(), remaining);
+            assert_eq!(pool.leased_count(), remaining);
             assert!(wait.as_mut().poll(&mut context).is_pending());
         }
         drop(leases.pop());
-        assert_eq!(pool.in_use(), 56);
+        assert_eq!(pool.leased_count(), 56);
         assert!(wait.as_mut().poll(&mut context).is_ready());
         drop(leases);
-        assert_eq!(pool.in_use(), 0);
+        assert_eq!(pool.leased_count(), 0);
     }
 }

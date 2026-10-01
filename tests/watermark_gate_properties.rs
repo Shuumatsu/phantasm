@@ -95,7 +95,7 @@ proptest! {
                 }
                 Action::Start(id) if waits[id].is_none() => {
                     notifications.ready.fetch_and(!(1 << id), Ordering::Relaxed);
-                    waits[id] = Some(Box::pin(gate.wait_open()));
+                    waits[id] = Some(Box::pin(gate.wait_for_admission()));
                 }
                 Action::Poll(id) if waits[id].is_some() => {
                     notifications.ready.fetch_and(!(1 << id), Ordering::Relaxed);

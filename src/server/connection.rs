@@ -14,7 +14,7 @@ use crate::net::{Receiver, TcpStream};
 use crate::redis::wire::{ProtocolError, RequestAssembler, RequestFrame};
 use crate::redis::{BlockedCommand, Handled, Session, handle_request, write_error};
 use crate::runtime::executor::{spawn, yield_now};
-use crate::runtime::uring::ProvidedBuffer;
+use crate::runtime::uring::ProvidedBufferLease;
 use crate::runtime::watermark_gate::WatermarkGate;
 
 pub struct ServerState {
@@ -206,7 +206,7 @@ impl<'connection> Reader<'connection> {
         }
     }
 
-    async fn receive(&mut self) -> Result<ProvidedBuffer, ReadEnd> {
+    async fn receive(&mut self) -> Result<ProvidedBufferLease, ReadEnd> {
         match self
             .outbox
             .unless_aborted(Side::Reader, self.receiver.receive())

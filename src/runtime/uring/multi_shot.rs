@@ -12,7 +12,7 @@ use std::task::{Poll, Waker};
 
 use super::completion::Completion;
 use super::operation_table::OperationId;
-use super::provided_buffers::ProvidedBuffer;
+use super::provided_buffers::ProvidedBufferLease;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResultKind {
@@ -23,7 +23,7 @@ pub enum ResultKind {
 #[derive(Debug)]
 pub struct MultiShotEvent {
     pub completion: Completion,
-    pub buffer: Option<ProvidedBuffer>,
+    pub buffer: Option<ProvidedBufferLease>,
     pub file_descriptor: Option<OwnedFd>,
 }
 
@@ -38,15 +38,14 @@ struct State {
     events: VecDeque<MultiShotEvent>,
     unclaimed_event_threshold: usize,
     waker: Option<Waker>,
-    finished: bool,
-    cancel_requested: bool,
-    abandoned: bool,
+    terminal_received: bool,
+    consumer_dropped: bool,
 }
 
 pub(crate) enum Delivered {
     Queued {
         waker: Option<Waker>,
-        needs_cancellation: bool,
+        should_cancel: bool,
     },
     /// 事件交还调用方析构。
     Abandoned(MultiShotEvent),
@@ -68,9 +67,8 @@ impl MultiShotShared<dyn Any> {
                 events: VecDeque::new(),
                 unclaimed_event_threshold,
                 waker: None,
-                finished: false,
-                cancel_requested: false,
-                abandoned: false,
+                terminal_received: false,
+                consumer_dropped: false,
             }),
             _resources: resources,
         })
@@ -79,7 +77,7 @@ impl MultiShotShared<dyn Any> {
     pub(crate) fn deliver(
         &self,
         completion: Completion,
-        buffer: Option<ProvidedBuffer>,
+        buffer: Option<ProvidedBufferLease>,
         is_last: bool,
     ) -> Delivered {
         let file_descriptor = match self.result_kind {
@@ -96,21 +94,18 @@ impl MultiShotShared<dyn Any> {
         };
 
         let mut state = self.state.borrow_mut();
-        debug_assert!(!state.finished, "多发操作结束之后又收到了事件");
-        state.finished = is_last;
+        debug_assert!(!state.terminal_received, "多发操作结束之后又收到了事件");
+        state.terminal_received = is_last;
 
-        if state.abandoned {
+        if state.consumer_dropped {
             return Delivered::Abandoned(event);
         }
 
         state.events.push_back(event);
-        let needs_cancellation = !is_last
-            && !state.cancel_requested
-            && state.events.len() >= state.unclaimed_event_threshold;
-        state.cancel_requested |= needs_cancellation;
+        let should_cancel = !is_last && state.events.len() >= state.unclaimed_event_threshold;
         Delivered::Queued {
             waker: state.waker.take(),
-            needs_cancellation,
+            should_cancel,
         }
     }
 
@@ -119,7 +114,7 @@ impl MultiShotShared<dyn Any> {
         if let Some(event) = state.events.pop_front() {
             return Poll::Ready(Some(event));
         }
-        if state.finished {
+        if state.terminal_received {
             return Poll::Ready(None);
         }
         state.waker = Some(waker.clone());
@@ -127,16 +122,15 @@ impl MultiShotShared<dyn Any> {
     }
 
     fn abandon(&self) -> bool {
-        let (unclaimed, needs_cancellation) = {
+        let (unclaimed, should_cancel) = {
             let mut state = self.state.borrow_mut();
-            state.abandoned = true;
+            state.consumer_dropped = true;
             state.waker = None;
-            let needs_cancellation = !state.finished && !state.cancel_requested;
-            state.cancel_requested = true;
-            (std::mem::take(&mut state.events), needs_cancellation)
+            let should_cancel = !state.terminal_received;
+            (std::mem::take(&mut state.events), should_cancel)
         };
         drop(unclaimed);
-        needs_cancellation
+        should_cancel
     }
 }
 
@@ -157,9 +151,9 @@ impl MultiShot {
 
 impl Drop for MultiShot {
     fn drop(&mut self) {
-        let needs_cancellation = self.shared.abandon();
-        if needs_cancellation {
-            super::reactor::cancel(self.id);
+        let should_cancel = self.shared.abandon();
+        if should_cancel {
+            super::reactor::request_cancel(self.id);
         }
     }
 }
@@ -179,11 +173,9 @@ mod tests {
         shared.deliver(Completion { result, flags: 0 }, None, is_last)
     }
 
-    fn needs_cancellation(delivered: Delivered) -> bool {
+    fn should_cancel(delivered: Delivered) -> bool {
         match delivered {
-            Delivered::Queued {
-                needs_cancellation, ..
-            } => needs_cancellation,
+            Delivered::Queued { should_cancel, .. } => should_cancel,
             Delivered::Abandoned(_) => panic!("消费者没有放弃"),
         }
     }
@@ -197,17 +189,31 @@ mod tests {
     }
 
     #[test]
-    fn a_lagging_consumer_triggers_exactly_one_cancellation() {
+    fn a_lagging_consumer_requests_cancellation_until_the_terminal_event() {
         let shared = MultiShotShared::new(ResultKind::ByteCount, 2, ());
-        assert!(!needs_cancellation(deliver(&shared, 1, false)));
+        assert!(!should_cancel(deliver(&shared, 1, false)));
+        assert!(should_cancel(deliver(&shared, 2, false)), "待取数到达阈值");
         assert!(
-            needs_cancellation(deliver(&shared, 2, false)),
-            "待取数到达阈值"
+            should_cancel(deliver(&shared, 3, false)),
+            "待取数仍超过阈值，停止条件持续成立"
         );
-        assert!(
-            !needs_cancellation(deliver(&shared, 3, false)),
-            "取消落地之前的事件不能重复请求"
-        );
+        assert!(!should_cancel(deliver(&shared, -libc::ECANCELED, true)));
+    }
+
+    #[test]
+    fn a_terminal_event_is_drained_before_the_stream_ends() {
+        let shared = MultiShotShared::new(ResultKind::ByteCount, 8, ());
+        deliver(&shared, 1, false);
+        deliver(&shared, 0, true);
+
+        for result in [1, 0] {
+            let Poll::Ready(Some(event)) = poll_event(&shared) else {
+                panic!("终止之后仍应取出已投递的事件");
+            };
+            assert_eq!(event.completion.result, result);
+        }
+        assert!(matches!(poll_event(&shared), Poll::Ready(None)));
+        assert!(!shared.abandon(), "自然结束之后无需请求取消");
     }
 
     #[test]

@@ -13,7 +13,7 @@ use phantasm::net::{Receiver, TcpListener, TcpStream};
 use phantasm::runtime::EventLoop;
 use phantasm::runtime::executor::yield_now;
 use phantasm::runtime::timers::sleep_until;
-use phantasm::runtime::uring::{provided_buffers_in_use, tracked_operation_count};
+use phantasm::runtime::uring::{leased_provided_buffer_count, tracked_operation_count};
 use socket2::{Domain, Socket, Type};
 
 const UNBOUNDED: usize = usize::MAX;
@@ -247,14 +247,18 @@ fn a_lagging_reader_stops_receiving_at_its_unclaimed_threshold() {
             collected.extend_from_slice(&receiver.receive().await.unwrap().unwrap());
 
             sleep_for(Duration::from_millis(100)).await;
-            let held = provided_buffers_in_use();
+            let held = leased_provided_buffer_count();
             assert!(
                 (UNCLAIMED_THRESHOLD..usize::from(BUFFER_COUNT) / 2).contains(&held),
                 "单连接占用应当停在阈值附近，实际占用 {held} 块"
             );
 
             receive_to_end(&mut receiver, &mut collected).await;
-            assert_eq!(provided_buffers_in_use(), 0, "租约全部释放后池必须满员");
+            assert_eq!(
+                leased_provided_buffer_count(),
+                0,
+                "租约全部释放后池必须满员"
+            );
             collected
         })
         .unwrap();
@@ -303,7 +307,11 @@ fn an_exhausted_pool_parks_the_receiver_until_buffers_return() {
             drop(resumed);
 
             receive_to_end(&mut receiver, &mut collected).await;
-            assert_eq!(provided_buffers_in_use(), 0, "租约全部释放后池必须满员");
+            assert_eq!(
+                leased_provided_buffer_count(),
+                0,
+                "租约全部释放后池必须满员"
+            );
             collected
         })
         .unwrap();

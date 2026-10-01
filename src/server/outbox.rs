@@ -108,7 +108,7 @@ impl Outbox {
                 }
             })
             .await;
-            self.global.wait_open().await;
+            self.global.wait_for_admission().await;
         })
         .await
     }

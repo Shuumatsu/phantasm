@@ -12,9 +12,9 @@ use io_uring::{IoUring, cqueue, opcode, squeue};
 use super::completion::Completion;
 use super::multi_shot::{Delivered, MultiShot, MultiShotEvent, MultiShotShared, ResultKind};
 use super::operation_table::{
-    CompletionTarget, Operation, OperationId, OperationTable, Stage, UNTRACKED,
+    CompletionTarget, Operation, OperationId, OperationState, OperationTable, UNTRACKED,
 };
-use super::provided_buffers::{PROVIDED_BUFFER_GROUP, ProvidedBuffer, ProvidedBufferPool};
+use super::provided_buffers::{PROVIDED_BUFFER_GROUP, ProvidedBufferLease, ProvidedBufferPool};
 use super::single_shot::{SingleShot, SingleShotShared, StableResources};
 use crate::config::IoUringConfig;
 
@@ -80,11 +80,11 @@ pub(crate) unsafe fn start_multi_shot(
 }
 
 /// 在 drop 路径上调用，所以容忍 reactor 已经卸载：环不在了，操作也就不在了。
-pub(crate) fn cancel(id: OperationId) {
+pub(crate) fn request_cancel(id: OperationId) {
     let removed = REACTOR.try_with(|slot| {
         slot.borrow_mut()
             .as_mut()
-            .and_then(|reactor| reactor.cancel(id))
+            .and_then(|reactor| reactor.request_cancel(id))
     });
     drop(removed);
 }
@@ -95,13 +95,13 @@ fn cancellation(id: OperationId) -> squeue::Entry {
         .user_data(UNTRACKED)
 }
 
-pub(crate) async fn wait_for_free_provided_buffers() {
+pub(crate) async fn wait_for_provided_buffer_admission() {
     let pool = with_reactor(|reactor| Rc::clone(&reactor.provided_buffers));
-    pool.wait_for_free_buffers().await;
+    pool.wait_for_admission().await;
 }
 
-pub fn provided_buffers_in_use() -> usize {
-    with_reactor(|reactor| reactor.provided_buffers.in_use())
+pub fn leased_provided_buffer_count() -> usize {
+    with_reactor(|reactor| reactor.provided_buffers.leased_count())
 }
 
 /// 一次 [`drive`] 最多等多久；reactor 可能按自身状态收紧。
@@ -122,8 +122,8 @@ pub(crate) enum DriveError {
 
 pub(crate) fn drive(max_wait: Wait) -> Result<(), DriveError> {
     with_reactor(|reactor| reactor.publish_and_enter(max_wait))?;
-    while let Some(reaped) = with_reactor(Reactor::reap_one) {
-        reaped.execute();
+    while let Some(effects) = with_reactor(Reactor::reap_one) {
+        effects.apply();
     }
     Ok(())
 }
@@ -148,7 +148,7 @@ struct Reactor {
     ring: IoUring,
     operations: OperationTable,
     /// 按提交次序排列。取消请求只为已经发布的操作生成，所以目标总是先于它的取消进入 SQ。
-    unpublished: VecDeque<Publication>,
+    pending_submissions: VecDeque<PendingSubmission>,
     /// 必须排在 `ring` 之后：字段按声明顺序 drop，环先关闭、内核不再写入，buffer
     /// 内存才能释放。
     provided_buffers: Rc<ProvidedBufferPool>,
@@ -157,7 +157,7 @@ struct Reactor {
 /// 只记次序与身份，SQE 留在登记表里。发布时按完整身份核对登记表，对不上说明目标已经
 /// 结束，跳过。
 #[derive(Clone, Copy)]
-enum Publication {
+enum PendingSubmission {
     Operation(OperationId),
     Cancellation(OperationId),
 }
@@ -165,27 +165,27 @@ enum Publication {
 /// 一条 CQE 的效果，在 reactor 的借用结束之后执行。
 #[must_use]
 #[derive(Default)]
-struct Reaped {
+struct CompletionEffects {
     /// 注销的操作，连同它的资源。
-    finished: Option<Operation>,
-    /// 交给已放弃多发操作的事件。
-    unclaimed: Option<MultiShotEvent>,
+    retired_operation: Option<Operation>,
+    /// 消费者已放弃、待释放的多发事件。
+    rejected_event: Option<MultiShotEvent>,
     /// 没有交给任何消费者的缓冲租约。
-    buffer: Option<ProvidedBuffer>,
+    unused_buffer: Option<ProvidedBufferLease>,
     waker: Option<Waker>,
 }
 
-impl Reaped {
-    fn execute(self) {
+impl CompletionEffects {
+    fn apply(self) {
         let Self {
-            finished,
-            unclaimed,
-            buffer,
+            retired_operation,
+            rejected_event,
+            unused_buffer,
             waker,
         } = self;
         // 先释放再唤醒：waker 可能在 `wake` 里同步轮询消费者，单发操作完成时要求登记表
         // 已经交出它那一份引用。
-        drop((finished, unclaimed, buffer));
+        drop((retired_operation, rejected_event, unused_buffer));
         if let Some(waker) = waker {
             waker.wake();
         }
@@ -221,7 +221,7 @@ impl Reactor {
         Ok(Self {
             ring,
             operations: OperationTable::new(),
-            unpublished: VecDeque::new(),
+            pending_submissions: VecDeque::new(),
             provided_buffers,
         })
     }
@@ -231,24 +231,29 @@ impl Reactor {
     /// `entry` 引用的内存与 fd 必须保持有效，直到操作从登记表注销。
     unsafe fn track(&mut self, entry: squeue::Entry, target: CompletionTarget) -> OperationId {
         let id = self.operations.insert(entry, target);
-        self.unpublished.push_back(Publication::Operation(id));
+        self.pending_submissions
+            .push_back(PendingSubmission::Operation(id));
         id
     }
 
-    fn cancel(&mut self, id: OperationId) -> Option<Operation> {
-        match self.operations.get(id)?.stage {
+    fn request_cancel(&mut self, id: OperationId) -> Option<Operation> {
+        let operation = self.operations.get_mut(id)?;
+        match operation.state {
             // 待发布队列里的那一项到发布时身份对不上，被跳过。
-            Stage::Unpublished(_) => self.operations.remove(id),
-            Stage::Published => {
-                self.unpublished.push_back(Publication::Cancellation(id));
+            OperationState::PendingPublication(_) => self.operations.remove(id),
+            OperationState::PublishedToSq => {
+                operation.state = OperationState::CancelRequested;
+                self.pending_submissions
+                    .push_back(PendingSubmission::Cancellation(id));
                 None
             }
+            OperationState::CancelRequested => None,
         }
     }
 
     fn publish_and_enter(&mut self, max_wait: Wait) -> Result<(), DriveError> {
         self.publish();
-        let wait = if !self.unpublished.is_empty() {
+        let wait = if !self.pending_submissions.is_empty() {
             // 内核看不见待发布队列，留在里面的请求可能正是唯一能立即完成的那个，
             // 阻塞会把它挡在内核之外。
             Wait::Never
@@ -267,27 +272,27 @@ impl Reactor {
         let Self {
             ring,
             operations,
-            unpublished,
+            pending_submissions,
             ..
         } = self;
         let mut submission = ring.submission();
-        while let Some(&publication) = unpublished.front() {
+        while let Some(&publication) = pending_submissions.front() {
             match publication {
-                Publication::Operation(id) => {
+                PendingSubmission::Operation(id) => {
                     let Some(operation) = operations.get_mut(id) else {
-                        unpublished.pop_front();
+                        pending_submissions.pop_front();
                         continue;
                     };
-                    let Stage::Unpublished(entry) = &operation.stage else {
+                    let OperationState::PendingPublication(entry) = &operation.state else {
                         unreachable!("操作 {id:?} 在待发布队列里出现了两次");
                     };
                     // SAFETY: 由登记时 `track` 的调用方保证。
                     if unsafe { submission.push(entry) }.is_err() {
                         return;
                     }
-                    operation.stage = Stage::Published;
+                    operation.state = OperationState::PublishedToSq;
                 }
-                Publication::Cancellation(target) => {
+                PendingSubmission::Cancellation(target) => {
                     // SAFETY: 取消请求不引用任何用户内存。
                     if operations.get(target).is_some()
                         && unsafe { submission.push(&cancellation(target)) }.is_err()
@@ -296,7 +301,7 @@ impl Reactor {
                     }
                 }
             }
-            unpublished.pop_front();
+            pending_submissions.pop_front();
         }
     }
 
@@ -325,7 +330,7 @@ impl Reactor {
         }
     }
 
-    fn reap_one(&mut self) -> Option<Reaped> {
+    fn reap_one(&mut self) -> Option<CompletionEffects> {
         let event = self.ring.completion().next()?;
         let completion = Completion {
             result: event.result(),
@@ -333,46 +338,46 @@ impl Reactor {
         };
         // 内核交出 buffer 的这一刻立即立约，此后无论事件交给谁、有没有人要，buffer
         // 都随租约 drop 回到池里。
-        let mut reaped = Reaped {
-            buffer: cqueue::buffer_select(completion.flags).map(|id| {
+        let mut effects = CompletionEffects {
+            unused_buffer: cqueue::buffer_select(completion.flags).map(|id| {
                 let received = u32::try_from(completion.result).unwrap_or(0);
                 self.provided_buffers.lease(id, received)
             }),
-            ..Reaped::default()
+            ..CompletionEffects::default()
         };
         let Some(id) = OperationId::from_user_data(event.user_data()) else {
-            return Some(reaped);
+            return Some(effects);
         };
 
         let Some(operation) = self.operations.get(id) else {
             debug_assert!(false, "完成事件 {id:?} 找不到登记的操作");
-            return Some(reaped);
+            return Some(effects);
         };
         match &operation.target {
             CompletionTarget::SingleShot(shared) => {
-                reaped.waker = shared.complete(completion);
-                reaped.finished = self.operations.remove(id);
+                effects.waker = shared.complete(completion);
+                effects.retired_operation = self.operations.remove(id);
             }
             CompletionTarget::MultiShot(shared) => {
                 let is_last = !cqueue::more(completion.flags);
-                match shared.deliver(completion, reaped.buffer.take(), is_last) {
+                match shared.deliver(completion, effects.unused_buffer.take(), is_last) {
                     Delivered::Queued {
                         waker,
-                        needs_cancellation,
+                        should_cancel,
                     } => {
-                        if needs_cancellation {
-                            self.unpublished.push_back(Publication::Cancellation(id));
+                        if should_cancel {
+                            effects.retired_operation = self.request_cancel(id);
                         }
-                        reaped.waker = waker;
+                        effects.waker = waker;
                     }
-                    Delivered::Abandoned(event) => reaped.unclaimed = Some(event),
+                    Delivered::Abandoned(event) => effects.rejected_event = Some(event),
                 }
                 if is_last {
-                    reaped.finished = self.operations.remove(id);
+                    effects.retired_operation = self.operations.remove(id);
                 }
             }
         }
-        Some(reaped)
+        Some(effects)
     }
 }
 
@@ -386,7 +391,7 @@ mod tests {
     use std::pin::pin;
     use std::rc::Rc;
     use std::sync::{Arc, mpsc};
-    use std::task::{Context, Wake, Waker};
+    use std::task::{Context, Poll, Wake, Waker};
     use std::thread;
     use std::time::Duration;
 
@@ -394,9 +399,9 @@ mod tests {
     use socket2::{Domain, SockAddr, Socket, Type};
 
     use super::{
-        DriveError, MultiShot, OperationId, PROVIDED_BUFFER_GROUP, Publication, ResultKind,
-        StableResources, Stage, Wait, drive, start_multi_shot, start_single_shot,
-        tracked_operation_count, with_reactor,
+        DriveError, MultiShot, OperationId, OperationState, PROVIDED_BUFFER_GROUP,
+        PendingSubmission, ResultKind, StableResources, Wait, drive, start_multi_shot,
+        start_single_shot, tracked_operation_count, with_reactor,
     };
     use crate::config::IoUringConfig;
     use crate::runtime::executor::yield_now;
@@ -546,7 +551,7 @@ mod tests {
             "待发布队列非空时 reactor 仍按等待上限阻塞"
         );
         assert_eq!(
-            with_reactor(|reactor| reactor.unpublished.len()),
+            with_reactor(|reactor| reactor.pending_submissions.len()),
             1,
             "发布之后应当仍有 SQ 装不下的请求"
         );
@@ -558,19 +563,81 @@ mod tests {
         let ended = next_operation_id();
         with_reactor(|reactor| {
             reactor
-                .unpublished
-                .push_back(Publication::Cancellation(ended));
+                .pending_submissions
+                .push_back(PendingSubmission::Cancellation(ended));
             let outcome = reactor.publish_and_enter(Wait::Indefinitely);
             assert!(
                 matches!(outcome, Err(DriveError::NothingToWaitFor)),
                 "{outcome:?}"
             );
-            assert!(reactor.unpublished.is_empty(), "失效的取消请求应当出队");
+            assert!(
+                reactor.pending_submissions.is_empty(),
+                "失效的取消请求应当出队"
+            );
             assert!(
                 reactor.ring.submission().is_empty(),
                 "失效的取消请求不应装进 SQ"
             );
         });
+    }
+
+    #[test]
+    fn backpressure_and_consumer_drop_register_one_cancellation() {
+        let _event_loop = EventLoop::new(&IoUringConfig {
+            provided_buffer_count: 16,
+            provided_buffer_size: 1,
+            ..IoUringConfig::default()
+        })
+        .unwrap();
+        let (local, peer) = socket_pair();
+        let local = Rc::new(local);
+        let id = next_operation_id();
+        let entry = opcode::RecvMulti::new(file_descriptor(&local), PROVIDED_BUFFER_GROUP).build();
+        // SAFETY: 数据只落进 provided buffer 池；fd 由资源租约保持打开；非负结果是字节数。
+        let mut operation =
+            unsafe { start_multi_shot(entry, ResultKind::ByteCount, 1, Rc::clone(&local)) };
+        assert_eq!(peer.send(&[1, 2, 3]).unwrap(), 3);
+        drive(Wait::Indefinitely).unwrap();
+
+        {
+            let mut next = pin!(operation.next_event());
+            let Poll::Ready(Some(event)) =
+                next.as_mut().poll(&mut Context::from_waker(Waker::noop()))
+            else {
+                panic!("接收事件已经到达");
+            };
+            assert!(event.buffer.is_some());
+        }
+
+        with_reactor(|reactor| {
+            assert_eq!(reactor.pending_submissions.len(), 1);
+            assert!(matches!(
+                reactor.pending_submissions.front(),
+                Some(PendingSubmission::Cancellation(target)) if *target == id
+            ));
+            assert!(reactor.request_cancel(id).is_none());
+            assert_eq!(reactor.pending_submissions.len(), 1);
+
+            reactor.publish();
+            assert!(reactor.pending_submissions.is_empty());
+            assert!(reactor.request_cancel(id).is_none());
+            assert!(reactor.pending_submissions.is_empty());
+        });
+
+        drop(operation);
+        assert!(with_reactor(|reactor| reactor
+            .pending_submissions
+            .is_empty()));
+        assert_eq!(tracked_operation_count(), 1);
+        assert_eq!(Rc::strong_count(&local), 2, "资源保留到最终完成事件");
+        for _ in 0..1000 {
+            if tracked_operation_count() == 0 {
+                break;
+            }
+            drive(Wait::Never).unwrap();
+        }
+        assert_eq!(tracked_operation_count(), 0);
+        assert_eq!(Rc::strong_count(&local), 1);
     }
 
     #[test]
@@ -788,8 +855,8 @@ mod tests {
                             reactor
                                 .operations
                                 .get(earlier)
-                                .map(|operation| &operation.stage),
-                            Some(Stage::Published)
+                                .map(|operation| &operation.state),
+                            Some(OperationState::PublishedToSq)
                         ),
                         "排在前面的请求先装进 SQ"
                     );
@@ -798,8 +865,8 @@ mod tests {
                             reactor
                                 .operations
                                 .get(reuser)
-                                .map(|operation| &operation.stage),
-                            Some(Stage::Unpublished(_))
+                                .map(|operation| &operation.state),
+                            Some(OperationState::PendingPublication(_))
                         ),
                         "复用了槽位的操作不能借失效项提前发布"
                     );

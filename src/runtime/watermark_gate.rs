@@ -57,8 +57,8 @@ impl WatermarkGate {
         self.update_gate();
     }
 
-    pub fn wait_open(&self) -> impl Future<Output = ()> + '_ {
-        OpenWait {
+    pub fn wait_for_admission(&self) -> impl Future<Output = ()> + '_ {
+        AdmissionWait {
             gate: self,
             waiter: None,
         }
@@ -91,12 +91,12 @@ fn remove_abandoned(waiters: &mut VecDeque<Rc<Waiter>>) {
     }
 }
 
-struct OpenWait<'gate> {
+struct AdmissionWait<'gate> {
     gate: &'gate WatermarkGate,
     waiter: Option<Rc<Waiter>>,
 }
 
-impl Future for OpenWait<'_> {
+impl Future for AdmissionWait<'_> {
     type Output = ();
 
     fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<()> {
@@ -134,7 +134,7 @@ impl Future for OpenWait<'_> {
     }
 }
 
-impl Drop for OpenWait<'_> {
+impl Drop for AdmissionWait<'_> {
     fn drop(&mut self) {
         let Some(waiter) = self.waiter.take() else {
             return;
@@ -188,8 +188,8 @@ mod tests {
         let first_count = Arc::new(WakeCount::default());
         let old_count = Arc::new(WakeCount::default());
         let new_count = Arc::new(WakeCount::default());
-        let mut first = Box::pin(gate.wait_open());
-        let mut second = Box::pin(gate.wait_open());
+        let mut first = Box::pin(gate.wait_for_admission());
+        let mut second = Box::pin(gate.wait_for_admission());
         assert!(poll(first.as_mut(), &Waker::from(first_count.clone())).is_pending());
         assert!(poll(second.as_mut(), &Waker::from(old_count.clone())).is_pending());
         gate.release(60);

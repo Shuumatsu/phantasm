@@ -7,10 +7,10 @@ mod single_shot;
 
 pub use completion::Completion;
 pub use multi_shot::{MultiShot, MultiShotEvent, ResultKind};
-pub use provided_buffers::{PROVIDED_BUFFER_GROUP, ProvidedBuffer};
+pub use provided_buffers::{PROVIDED_BUFFER_GROUP, ProvidedBufferLease};
 pub(crate) use reactor::{
     DriveError, ReactorGuard, Wait, drive, install, start_multi_shot, start_single_shot,
-    wait_for_free_provided_buffers,
+    wait_for_provided_buffer_admission,
 };
-pub use reactor::{provided_buffers_in_use, tracked_operation_count};
+pub use reactor::{leased_provided_buffer_count, tracked_operation_count};
 pub use single_shot::{SingleShot, StableResources};

@@ -112,7 +112,7 @@ impl<R: StableResources> Drop for SingleShot<R> {
         // 登记表仍持有引用：内核可能仍在使用资源。
         if Rc::strong_count(shared) > 1 {
             shared.clear_waker();
-            super::reactor::cancel(self.id);
+            super::reactor::request_cancel(self.id);
         }
     }
 }

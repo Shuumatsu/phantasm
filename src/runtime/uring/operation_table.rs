@@ -50,16 +50,18 @@ pub(super) struct OperationTable {
 
 pub(super) struct Operation {
     id: OperationId,
-    pub(super) stage: Stage,
+    pub(super) state: OperationState,
     pub(super) target: CompletionTarget,
 }
 
-pub(super) enum Stage {
+pub(super) enum OperationState {
     /// 内核还不知道它，取消时直接注销。
-    Unpublished(squeue::Entry),
+    PendingPublication(squeue::Entry),
     /// 内核可能仍在使用它的资源，取消请求也要靠它的身份指认，所以只有它的最后一个完成
     /// 事件能结束它。
-    Published,
+    PublishedToSq,
+    /// 已登记取消请求，资源保留到目标操作的最终完成事件。
+    CancelRequested,
 }
 
 pub(super) enum CompletionTarget {
@@ -81,7 +83,7 @@ impl OperationTable {
         self.next_generation = self.next_generation.wrapping_add(1);
         vacant.insert(Operation {
             id,
-            stage: Stage::Unpublished(entry.user_data(id.user_data())),
+            state: OperationState::PendingPublication(entry.user_data(id.user_data())),
             target,
         });
         id
