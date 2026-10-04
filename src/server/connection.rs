@@ -1,24 +1,27 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::convert::Infallible;
 use std::future::{Future, poll_fn};
 use std::io;
 use std::ops::ControlFlow;
-use std::pin::pin;
+use std::pin::{Pin, pin};
 use std::rc::Rc;
 use std::task::{Poll, Waker};
 
-use super::outbox::{Aborted, Outbox, Side};
+use super::outbox::{Aborted, BlockedReply, Outbox, Side};
 use crate::config::Limits;
 use crate::engine::Engine;
 use crate::net::{Receiver, TcpStream};
 use crate::redis::wire::{ProtocolError, RequestAssembler, RequestFrame};
 use crate::redis::{BlockedCommand, Handled, Session, handle_request, write_error};
 use crate::runtime::executor::{spawn, yield_now};
+use crate::runtime::timers::sleep_until;
 use crate::runtime::uring::ProvidedBufferLease;
 use crate::runtime::watermark_gate::WatermarkGate;
 
+type SharedEngine = RefCell<Engine<BlockedReply>>;
+
 pub struct ServerState {
-    engine: Engine,
+    engine: SharedEngine,
     limits: Limits,
     global_output: Rc<WatermarkGate>,
 }
@@ -27,7 +30,7 @@ impl ServerState {
     pub fn new(limits: Limits) -> Self {
         let global_output = Rc::new(WatermarkGate::new(limits.global_output));
         Self {
-            engine: Engine::new(),
+            engine: RefCell::new(Engine::new()),
             limits,
             global_output,
         }
@@ -95,7 +98,7 @@ impl Drop for ConnectionPermit {
 struct Connection {
     client_id: u64,
     stream: TcpStream,
-    outbox: Outbox,
+    outbox: Rc<Outbox>,
     _permit: ConnectionPermit,
 }
 
@@ -106,7 +109,7 @@ pub fn serve(stream: TcpStream, permit: ConnectionPermit, client_id: u64, state:
     let connection = Rc::new(Connection {
         client_id,
         stream,
-        outbox: Outbox::new(output, Rc::clone(&state.global_output)),
+        outbox: Rc::new(Outbox::new(output, Rc::clone(&state.global_output))),
         _permit: permit,
     });
 
@@ -114,10 +117,16 @@ pub fn serve(stream: TcpStream, permit: ConnectionPermit, client_id: u64, state:
     spawn(read_loop(connection, Rc::clone(state))).detach();
 }
 
-enum Pause {
+enum Pause<'engine> {
     Yield,
     NoRoom,
-    Blocked(BlockedCommand),
+    Blocked(BlockedCommand<'engine, BlockedReply>),
+}
+
+enum BlockedWake {
+    Answered,
+    Expired,
+    Received(io::Result<Option<ProvidedBufferLease>>),
 }
 
 enum ReadEnd {
@@ -163,8 +172,8 @@ struct Reader<'connection> {
     receiver: Receiver<'connection>,
     assembler: RequestAssembler,
     session: Session,
-    engine: &'connection Engine,
-    outbox: &'connection Outbox,
+    engine: &'connection SharedEngine,
+    outbox: &'connection Rc<Outbox>,
     frames_per_poll: usize,
 }
 
@@ -198,7 +207,7 @@ impl<'connection> Reader<'connection> {
                 match pause {
                     Pause::Yield => yield_now().await,
                     Pause::NoRoom => {}
-                    Pause::Blocked(blocked) => self.resume(blocked).await?,
+                    Pause::Blocked(blocked) => self.wait_for_reply(blocked).await?,
                 }
                 self.outbox.wait_for_room().await?;
                 flow = self.process_frames(&[])?;
@@ -207,18 +216,17 @@ impl<'connection> Reader<'connection> {
     }
 
     async fn receive(&mut self) -> Result<ProvidedBufferLease, ReadEnd> {
-        match self
-            .outbox
-            .unless_aborted(Side::Reader, self.receiver.receive())
-            .await?
-        {
-            Ok(Some(buffer)) => Ok(buffer),
-            Ok(None) => Err(ReadEnd::PeerClosed),
-            Err(error) => Err(ReadEnd::ReceiveFailed(error)),
-        }
+        received(
+            self.outbox
+                .unless_aborted(Side::Reader, self.receiver.receive())
+                .await?,
+        )
     }
 
-    fn process_frames(&mut self, input: &[u8]) -> Result<ControlFlow<Pause>, ProtocolError> {
+    fn process_frames(
+        &mut self,
+        input: &[u8],
+    ) -> Result<ControlFlow<Pause<'connection>>, ProtocolError> {
         let Self {
             assembler,
             session,
@@ -227,50 +235,68 @@ impl<'connection> Reader<'connection> {
             frames_per_poll,
             ..
         } = self;
+        let engine: &'connection SharedEngine = engine;
         let mut frames_left = *frames_per_poll;
         assembler.feed(input, |frame| {
             handle_frame(frame, session, engine, outbox, &mut frames_left)
         })
     }
 
-    async fn resume(&mut self, blocked: BlockedCommand) -> Result<(), ReadEnd> {
-        let reply = self.stash_until(blocked).await?;
-        reply.write(self.outbox);
-        Ok(())
-    }
-
-    /// 等待期间继续接收并暂存字节：不接收就看不到对端关闭，断开的客户端会一直排在等待
-    /// 队首吞掉交给它的元素，名额也不归还。
-    async fn stash_until<F: Future>(&mut self, waited: F) -> Result<F::Output, ReadEnd> {
-        let mut waited = pin!(waited);
+    /// 回复写入、定时器到期、对端离开，三者以任何次序就绪，结局都由登记方最先的摘除决定。
+    ///
+    /// 等待期间继续接收并暂存字节：不接收就看不到对端关闭，离开的客户端会一直占着登记与
+    /// 名额。
+    async fn wait_for_reply(
+        &mut self,
+        blocked: BlockedCommand<'connection, BlockedReply>,
+    ) -> Result<(), ReadEnd> {
+        let mut timer = blocked.deadline().map(sleep_until);
         loop {
-            let step = {
-                let mut receiving = pin!(self.receive());
-                poll_fn(|context| {
-                    // 先看等待的结果：两者同时就绪时，已经交接出来的元素不能丢。
-                    if let Poll::Ready(output) = waited.as_mut().poll(context) {
-                        return Poll::Ready(ControlFlow::Break(output));
+            let wake = {
+                let outbox = self.outbox;
+                let mut receiving = pin!(self.receiver.receive());
+                let waiting = poll_fn(|context| {
+                    if outbox.poll_blocked_answered(context).is_ready() {
+                        return Poll::Ready(BlockedWake::Answered);
                     }
-                    receiving.as_mut().poll(context).map(ControlFlow::Continue)
-                })
-                .await
+                    if let Some(timer) = &mut timer
+                        && Pin::new(timer).poll(context).is_ready()
+                    {
+                        return Poll::Ready(BlockedWake::Expired);
+                    }
+                    receiving.as_mut().poll(context).map(BlockedWake::Received)
+                });
+                outbox.unless_aborted(Side::Reader, waiting).await?
             };
-            let buffer = match step {
-                ControlFlow::Break(output) => return Ok(output),
-                ControlFlow::Continue(received) => received?,
-            };
-            self.assembler.stash(&buffer)?;
+            match wake {
+                BlockedWake::Answered => return Ok(()),
+                BlockedWake::Expired => {
+                    blocked.time_out();
+                    return Ok(());
+                }
+                BlockedWake::Received(result) => self.assembler.stash(&received(result)?)?,
+            }
         }
     }
 }
 
-fn handle_frame(
+fn received(
+    result: io::Result<Option<ProvidedBufferLease>>,
+) -> Result<ProvidedBufferLease, ReadEnd> {
+    match result {
+        Ok(Some(buffer)) => Ok(buffer),
+        Ok(None) => Err(ReadEnd::PeerClosed),
+        Err(error) => Err(ReadEnd::ReceiveFailed(error)),
+    }
+}
+
+fn handle_frame<'engine>(
     frame: RequestFrame<'_>,
     session: &mut Session,
-    engine: &Engine,
-    outbox: &Outbox,
+    engine: &'engine SharedEngine,
+    outbox: &Rc<Outbox>,
     frames_left: &mut usize,
-) -> ControlFlow<Pause> {
+) -> ControlFlow<Pause<'engine>> {
     if let Handled::Blocked(blocked) = handle_request(&frame, session, engine, outbox) {
         return ControlFlow::Break(Pause::Blocked(blocked));
     }
@@ -331,11 +357,10 @@ mod tests {
     use socket2::{Domain, Socket, Type};
 
     use super::{
-        Connection, ConnectionPermit, ConnectionPermits, Outbox, Pause, Session, handle_frame,
-        write_responses,
+        Connection, ConnectionPermit, ConnectionPermits, Outbox, Pause, Session, SharedEngine,
+        handle_frame, write_responses,
     };
     use crate::config::{IoUringConfig, Limits, Watermarks};
-    use crate::engine::Engine;
     use crate::net::TcpListener;
     use crate::redis::ReplySink;
     use crate::redis::wire::RequestAssembler;
@@ -345,29 +370,29 @@ mod tests {
     use crate::runtime::uring::tracked_operation_count;
     use crate::runtime::watermark_gate::WatermarkGate;
 
-    fn outbox(connection_limit: usize) -> Outbox {
-        Outbox::new(
+    fn outbox(connection_limit: usize) -> Rc<Outbox> {
+        Rc::new(Outbox::new(
             Watermarks::new(connection_limit, connection_limit / 2).unwrap(),
             Rc::new(WatermarkGate::new(
                 Watermarks::new(1 << 24, 1 << 23).unwrap(),
             )),
-        )
+        ))
     }
 
-    fn process(
+    fn process<'engine>(
+        engine: &'engine SharedEngine,
         pipeline: &[u8],
-        outbox: &Outbox,
+        outbox: &Rc<Outbox>,
         frames_per_poll: usize,
-    ) -> (usize, ControlFlow<Pause>) {
+    ) -> (usize, ControlFlow<Pause<'engine>>) {
         let limits = Limits::default();
-        let engine = Engine::new();
         let mut session = Session::new(1, limits.transaction_queue);
         let mut frames_left = frames_per_poll;
         let mut handled = 0;
         let flow = RequestAssembler::new(limits.per_connection_unprocessed_input_limit)
             .feed(pipeline, |frame| {
                 handled += 1;
-                handle_frame(frame, &mut session, &engine, outbox, &mut frames_left)
+                handle_frame(frame, &mut session, engine, outbox, &mut frames_left)
             })
             .unwrap();
         (handled, flow)
@@ -376,7 +401,8 @@ mod tests {
     #[test]
     fn the_frame_budget_yields_after_a_fixed_number_of_frames() {
         let pipeline = b"*2\r\n$3\r\nGET\r\n$6\r\nabsent\r\n".repeat(10);
-        let (handled, flow) = process(&pipeline, &outbox(1 << 20), 4);
+        let engine = SharedEngine::default();
+        let (handled, flow) = process(&engine, &pipeline, &outbox(1 << 20), 4);
         assert_eq!(handled, 4);
         assert!(matches!(flow, ControlFlow::Break(Pause::Yield)));
     }
@@ -385,7 +411,8 @@ mod tests {
     fn a_full_outbox_stops_before_the_next_frame() {
         // 每条 `+PONG\r\n` 7 字节，第二条就越过 8 字节的额度。
         let pipeline = b"*1\r\n$4\r\nPING\r\n".repeat(10);
-        let (handled, flow) = process(&pipeline, &outbox(8), 64);
+        let engine = SharedEngine::default();
+        let (handled, flow) = process(&engine, &pipeline, &outbox(8), 64);
         assert_eq!(handled, 2);
         assert!(matches!(flow, ControlFlow::Break(Pause::NoRoom)));
     }
@@ -446,10 +473,10 @@ mod tests {
                 let connection = Rc::new(Connection {
                     client_id: 1,
                     stream,
-                    outbox: Outbox::new(
+                    outbox: Rc::new(Outbox::new(
                         Watermarks::new(1 << 30, 1 << 29).unwrap(),
                         Rc::clone(&global),
-                    ),
+                    )),
                     _permit: acquire_now(&mut ConnectionPermits::new(1)),
                 });
                 connection

@@ -7,8 +7,8 @@ use std::task::{Context, Poll, Waker};
 use bytes::{Bytes, BytesMut};
 
 use crate::config::Watermarks;
-use crate::redis::ReplySink;
 use crate::redis::wire::ResponseEncoder;
+use crate::redis::{Client, ReplySink};
 use crate::runtime::watermark_gate::WatermarkGate;
 
 /// 读取任务与写出任务之间的响应缓冲，也是两者之间唯一的收尾通道。
@@ -18,6 +18,8 @@ use crate::runtime::watermark_gate::WatermarkGate;
 ///
 /// 优雅关闭（[`finish_reading`](Self::finish_reading)）时写出任务冲干剩余字节后退出；
 /// 中止（[`abort`](Self::abort)）时清空响应缓冲，两个任务从各自的等待中醒来退出。
+///
+/// 阻塞命令的回复经由 [`BlockedReply`] 写进这里，同时结束读取任务的暂停。
 pub struct Outbox {
     state: RefCell<State>,
     watermarks: Watermarks,
@@ -42,6 +44,8 @@ struct State {
     /// 写出任务在等数据或在发送期间等中止。
     writer: Option<Waker>,
     reader: Option<Waker>,
+    /// 最近一个 [`BlockedReply`] 已经写入回复。
+    blocked_answered: bool,
 }
 
 impl State {
@@ -83,6 +87,7 @@ impl Outbox {
                 phase: Phase::Reading,
                 writer: None,
                 reader: None,
+                blocked_answered: false,
             }),
             watermarks,
             global,
@@ -111,6 +116,15 @@ impl Outbox {
             self.global.wait_for_admission().await;
         })
         .await
+    }
+
+    pub fn poll_blocked_answered(&self, context: &mut Context<'_>) -> Poll<()> {
+        let mut state = self.state.borrow_mut();
+        if state.blocked_answered {
+            return Poll::Ready(());
+        }
+        state.reader = Some(context.waker().clone());
+        Poll::Pending
     }
 
     /// 两个任务可能无限期停留的等待都必须经过这里，否则一方判定连接失效后，另一方会一直
@@ -217,6 +231,44 @@ impl ReplySink for Outbox {
         self.global.charge(written);
         if let Some(writer) = writer {
             writer.wake();
+        }
+        result
+    }
+}
+
+impl ReplySink for Rc<Outbox> {
+    fn reply<R>(&self, encode: impl FnOnce(&mut ResponseEncoder<'_>) -> R) -> R {
+        Outbox::reply(self, encode)
+    }
+}
+
+impl Client for Rc<Outbox> {
+    type Receiver = BlockedReply;
+
+    /// 一条连接同时至多有一条阻塞的命令，新的回复端从未回复开始。
+    fn receiver(&self) -> BlockedReply {
+        self.state.borrow_mut().blocked_answered = false;
+        BlockedReply {
+            outbox: Rc::clone(self),
+        }
+    }
+}
+
+/// 阻塞命令的回复端，作为接收者登记在 engine 中：交接的元素或超时的 null 由它写入。
+pub struct BlockedReply {
+    outbox: Rc<Outbox>,
+}
+
+impl ReplySink for BlockedReply {
+    fn reply<R>(&self, encode: impl FnOnce(&mut ResponseEncoder<'_>) -> R) -> R {
+        let result = self.outbox.reply(encode);
+        let reader = {
+            let mut state = self.outbox.state.borrow_mut();
+            state.blocked_answered = true;
+            state.reader.take()
+        };
+        if let Some(reader) = reader {
+            reader.wake();
         }
         result
     }

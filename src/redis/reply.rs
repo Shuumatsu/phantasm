@@ -7,6 +7,13 @@ pub trait ReplySink {
     fn reply<R>(&self, encode: impl FnOnce(&mut ResponseEncoder<'_>) -> R) -> R;
 }
 
+/// 发出请求的连接。阻塞的命令以它给出的接收者登记，交接时回复经由接收者写回这条连接。
+pub trait Client: ReplySink {
+    type Receiver: ReplySink;
+
+    fn receiver(&self) -> Self::Receiver;
+}
+
 /// 写成 `-<code> <message>\r\n`，`message` 取 [`fmt::Display`]，措辞与 Redis 一致。
 pub trait ErrorReply: fmt::Display {
     fn code(&self) -> &'static str;
