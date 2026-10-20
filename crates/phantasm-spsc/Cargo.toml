@@ -1,0 +1,9 @@
+[package]
+name = "phantasm-spsc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "分段的无锁单生产者单消费者 FIFO 通道"
+
+[lints]
+workspace = true
