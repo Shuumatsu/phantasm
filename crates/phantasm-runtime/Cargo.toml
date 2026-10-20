@@ -1,0 +1,15 @@
+[package]
+name = "phantasm-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "每核一线程的 io_uring runtime：事件循环、核组、核间邮箱与 TCP socket"
+
+[dependencies]
+thiserror.workspace = true
+async-task.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
