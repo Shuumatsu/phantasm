@@ -241,3 +241,91 @@ impl<M> Drop for SharedState<M> {
 
 #[repr(align(128))]
 struct CachePadded<T>(T);
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use super::channel;
+
+    #[test]
+    fn grows_across_segments_and_delivers_all_messages_in_fifo_order() {
+        let (producer, consumer) = channel(4);
+        for message in 0..25 {
+            producer.push(message);
+        }
+        assert_eq!(consumer.pending(), 25);
+        assert_eq!(producer.allocated_segments(), 7);
+
+        let drained: Vec<_> = std::iter::from_fn(|| consumer.pop()).collect();
+        assert_eq!(drained, (0..25).collect::<Vec<_>>());
+        assert!(!consumer.has_message());
+        assert_eq!(consumer.pending(), 0);
+        assert_eq!(producer.allocated_segments(), 2);
+    }
+
+    #[test]
+    fn steady_ping_pong_reuses_two_segments_and_shrinks_burst_excess() {
+        let (producer, consumer) = channel(4);
+        for message in 0..40 {
+            producer.push(message);
+        }
+        assert_eq!(producer.allocated_segments(), 10);
+
+        while consumer.pop().is_some() {}
+        for round in 0..32 {
+            for offset in 0..4 {
+                producer.push(round * 4 + offset);
+            }
+            for _ in 0..4 {
+                assert!(consumer.pop().is_some());
+            }
+        }
+        assert_eq!(producer.allocated_segments(), 2);
+        assert_eq!(consumer.pending(), 0);
+    }
+
+    struct Counted(Rc<Cell<usize>>);
+
+    impl Drop for Counted {
+        fn drop(&mut self) {
+            self.0.set(self.0.get() + 1);
+        }
+    }
+
+    #[test]
+    fn untaken_messages_across_segments_drop_exactly_once_with_channel() {
+        let dropped = Rc::new(Cell::new(0));
+        let (producer, consumer) = channel(2);
+        for _ in 0..7 {
+            producer.push(Counted(Rc::clone(&dropped)));
+        }
+        drop(consumer.pop());
+        drop(consumer.pop());
+        drop(consumer.pop());
+        assert_eq!(dropped.get(), 3);
+
+        drop(producer);
+        assert_eq!(dropped.get(), 3);
+        drop(consumer);
+        assert_eq!(dropped.get(), 7);
+    }
+
+    #[test]
+    fn consumer_dropped_first_still_cleans_up_later_pushed_messages() {
+        let dropped = Rc::new(Cell::new(0));
+        let (producer, consumer) = channel(2);
+        producer.push(Counted(Rc::clone(&dropped)));
+        drop(consumer.pop());
+        assert_eq!(dropped.get(), 1);
+
+        drop(consumer);
+        for _ in 0..5 {
+            producer.push(Counted(Rc::clone(&dropped)));
+        }
+        assert_eq!(dropped.get(), 1);
+        drop(producer);
+        assert_eq!(dropped.get(), 6);
+    }
+}
