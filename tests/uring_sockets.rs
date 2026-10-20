@@ -8,12 +8,13 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use phantasm::config::IoUringConfig;
 use phantasm::net::{Receiver, TcpListener, TcpStream};
 use phantasm::runtime::EventLoop;
 use phantasm::runtime::executor::yield_now;
 use phantasm::runtime::timers::sleep_until;
-use phantasm::runtime::uring::{leased_provided_buffer_count, tracked_operation_count};
+use phantasm::runtime::uring::{
+    IoUringConfig, leased_provided_buffer_count, tracked_operation_count,
+};
 use socket2::{Domain, Socket, Type};
 
 const UNBOUNDED: usize = usize::MAX;

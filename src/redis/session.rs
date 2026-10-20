@@ -1,6 +1,20 @@
 use super::command::{Borrowed, Command, Owned};
 use super::reply::ErrorReply;
-use crate::config::TransactionQueueLimits;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TransactionQueueLimits {
+    pub commands: usize,
+    pub bytes: usize,
+}
+
+impl Default for TransactionQueueLimits {
+    fn default() -> Self {
+        Self {
+            commands: 16 * 1024,
+            bytes: 16 * 1024 * 1024,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum TransactionError {
@@ -111,8 +125,7 @@ impl TransactionQueue {
 
 #[cfg(test)]
 mod tests {
-    use super::{Session, TransactionError};
-    use crate::config::{Limits, TransactionQueueLimits};
+    use super::{Session, TransactionError, TransactionQueueLimits};
     use crate::redis::command::Command;
 
     #[test]
@@ -121,7 +134,7 @@ mod tests {
             1,
             TransactionQueueLimits {
                 bytes: 8,
-                ..Limits::default().transaction_queue
+                ..TransactionQueueLimits::default()
             },
         );
         session.begin_transaction().unwrap();

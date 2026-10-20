@@ -1,62 +1,32 @@
-use std::cell::RefCell;
-use std::mem::ManuallyDrop;
 use std::time::Instant;
 
-use super::command::{
-    Borrowed, Command, Owned, Request, Storage, TransactionControl, parse_request,
-};
-use super::reply::{Client, ReplySink, write_error};
+use super::command::{Borrowed, Command, Owned, Request, TransactionControl, parse_request};
+use super::pending::Pending;
+use super::reply::{ReplySink, write_error};
 use super::session::{Session, TransactionError};
-use super::wire::{RequestFrame, ResponseEncoder, SUPPORTED_PROTOCOL_VERSION};
-use crate::engine::{Delivery, Engine, KeyValueStore, PopOrWait, WaitId};
+use super::unit::{
+    UnitReply, count_operations, issue, write_blocking_pop, write_hello, write_pong,
+};
+use super::wire::RequestFrame;
+use crate::engine::{Access, Departed, Engine, Operations};
 
-pub enum Handled<'engine, T> {
+#[must_use = "挂起的单元要等它写入回复，否则回复丢失"]
+pub enum Handled<'engine> {
     Replied,
-    /// 由调用方在帧处理之外等待回复写入；等待期间不得处理该连接的后续请求，否则回复乱序。
-    Blocked(BlockedCommand<'engine, T>),
+    /// 单元没有当场完成：调用方在帧处理之外等它完成；等待期间不得处理该连接的后续请求，否则
+    /// 回复乱序。
+    Pending(Pending<'engine>),
 }
 
-/// 等待登记的凭证：析构即撤销，没有被交接的登记总会被撤销。
-pub struct BlockedCommand<'engine, T> {
-    engine: &'engine RefCell<Engine<T>>,
-    id: WaitId,
-    deadline: Option<Instant>,
-}
-
-impl<T: ReplySink> BlockedCommand<'_, T> {
-    /// `None` 表示一直等。
-    pub fn deadline(&self) -> Option<Instant> {
-        self.deadline
-    }
-
-    /// 撤销取回接收者时回复 null；等待者已由交接结束时，交付的回复已经写进接收者。
-    pub fn time_out(self) {
-        let blocked = ManuallyDrop::new(self);
-        let revoked = blocked.engine.borrow_mut().revoke(blocked.id);
-        if let Some(receiver) = revoked {
-            receiver.reply(|encoder| encoder.null());
-        }
-    }
-}
-
-impl<T> Drop for BlockedCommand<'_, T> {
-    fn drop(&mut self) {
-        let revoked = self.engine.borrow_mut().revoke(self.id);
-        // 接收者在 engine 的借用之外析构。
-        drop(revoked);
-    }
-}
-
-pub fn handle_request<'engine, C: Client>(
+pub fn handle_request<'engine>(
     frame: &RequestFrame<'_>,
     session: &mut Session,
-    engine: &'engine RefCell<Engine<C::Receiver>>,
-    client: &C,
-) -> Handled<'engine, C::Receiver> {
+    engine: &'engine Engine,
+    client: &impl ReplySink,
+) -> Handled<'engine> {
     let command = match parse_request(frame.name(), frame.arguments()) {
         Ok(Request::Transaction(control)) => {
-            control_transaction(control, session, engine, client);
-            return Handled::Replied;
+            return control_transaction(control, session, engine, client);
         }
         Ok(Request::Command(command)) => command,
         Err(error) => {
@@ -76,96 +46,110 @@ pub fn handle_request<'engine, C: Client>(
         return Handled::Replied;
     }
 
-    execute_now(command, session.client_id(), engine, client)
+    execute(command, session.client_id(), engine, client)
 }
 
-fn execute_now<'engine, C: Client>(
+const ISSUED_AS_DECLARED: &str = "访问集与操作出自同一段遍历";
+
+fn execute<'engine>(
     command: Command<Borrowed<'_>>,
     client_id: u64,
-    engine: &'engine RefCell<Engine<C::Receiver>>,
-    client: &C,
-) -> Handled<'engine, C::Receiver> {
+    engine: &'engine Engine,
+    client: &impl ReplySink,
+) -> Handled<'engine> {
     match command {
-        // 阻塞必须在创建 encoder 之前判定：阻塞时不写回复，而 encoder 要求恰好
-        // 一个顶层值。
-        Command::PopFrontBlocking { key, timeout } => {
-            let deadline = timeout.deadline_from(Instant::now());
-            let outcome = engine
-                .borrow_mut()
-                .pop_front_or_wait(key, client.receiver());
-            match outcome {
-                PopOrWait::Waiting(id) => {
-                    return Handled::Blocked(BlockedCommand {
-                        engine,
-                        id,
-                        deadline,
-                    });
-                }
-                PopOrWait::Immediate(Ok(element), _) => {
-                    client.reply(|encoder| write_popped(encoder, key, &element));
-                }
-                PopOrWait::Immediate(Err(_), _) => client.reply(write_wrong_type),
+        Command::Ping { message } => {
+            client.reply(|encoder| write_pong(encoder, message));
+            Handled::Replied
+        }
+
+        Command::Hello => {
+            client.reply(|encoder| write_hello(encoder, client_id));
+            Handled::Replied
+        }
+
+        Command::PopFrontBlocking { key, timeout } => match engine.pop_front_or_wait(key) {
+            Departed::Complete(mut outcomes) => {
+                client.reply(|encoder| write_blocking_pop(encoder, key, outcomes.popped()));
+                Handled::Replied
             }
-            Handled::Replied
-        }
+            Departed::Pending(handle) => {
+                let deadline = timeout.deadline_from(Instant::now());
+                Handled::Pending(Pending::blocking_pop(handle, key, deadline))
+            }
+        },
 
-        immediate => {
-            execute_atomically(engine, client, |store, encoder| {
-                execute(&immediate, store, client_id, encoder);
-            });
-            Handled::Replied
+        keyed => {
+            let mut access = Access::default();
+            let Ok(_) = issue(&keyed, &mut access);
+            let mut scope = engine.admit(access);
+            let shape = issue(&keyed, &mut scope).expect(ISSUED_AS_DECLARED);
+            reply_or_pend(scope.depart(), UnitReply::Command(shape), client_id, client)
         }
     }
 }
 
-/// 单条命令与 `EXEC` 都经由这里执行原子单元，交付只在这里处理：发起者的回复在单元内写进
-/// 它的回复端，交接产生的回复在单元结束、借用释放之后的同一步写进各自的接收者。
-fn execute_atomically<T: ReplySink>(
-    engine: &RefCell<Engine<T>>,
-    sink: &impl ReplySink,
-    encode: impl FnOnce(&mut KeyValueStore, &mut ResponseEncoder<'_>),
-) {
-    let ((), deliveries) = engine
-        .borrow_mut()
-        .atomically(|store| sink.reply(|encoder| encode(store, encoder)));
-    for Delivery {
-        receiver,
-        key,
-        element,
-    } in deliveries
-    {
-        receiver.reply(|encoder| write_popped(encoder, &key, &element));
-    }
-}
-
-fn control_transaction<T: ReplySink>(
+fn control_transaction<'engine>(
     control: TransactionControl,
     session: &mut Session,
-    engine: &RefCell<Engine<T>>,
+    engine: &'engine Engine,
     sink: &impl ReplySink,
-) {
+) -> Handled<'engine> {
     match control {
         TransactionControl::Begin => report(sink, session.begin_transaction()),
         TransactionControl::Discard => report(sink, session.discard_transaction()),
         TransactionControl::Commit => match session.commit_transaction() {
-            Ok(queued) => commit(&queued, session.client_id(), engine, sink),
+            Ok(queued) => return commit(&queued, session.client_id(), engine, sink),
             Err(error) => write_error(sink, &error),
         },
     }
+    Handled::Replied
 }
 
-fn commit<T: ReplySink>(
+/// 队列里的全部命令在同一个作用域里按排队次序执行。
+fn commit<'engine>(
     queued: &[Command<Owned>],
     client_id: u64,
-    engine: &RefCell<Engine<T>>,
+    engine: &'engine Engine,
     sink: &impl ReplySink,
-) {
-    execute_atomically(engine, sink, |store, encoder| {
-        encoder.array_header(queued.len());
-        for command in queued {
-            execute(command, store, client_id, encoder);
+) -> Handled<'engine> {
+    // 访问集按整个事务的操作数备一次空间，逐条声明时不再扩容；作用域随后按访问集备好。
+    let mut access = Access::default();
+    access.reserve(count_operations(queued));
+    for command in queued {
+        let Ok(_) = issue(command, &mut access);
+    }
+    let mut scope = engine.admit(access);
+    let shapes = queued
+        .iter()
+        .map(|command| issue(command, &mut scope).expect(ISSUED_AS_DECLARED))
+        .collect();
+    reply_or_pend(
+        scope.depart(),
+        UnitReply::Transaction(shapes),
+        client_id,
+        sink,
+    )
+}
+
+/// 作用域单元当场完成时立即写回复，否则连同回复形状交给调用方等待。
+// 内联进调用方，离开的结果就地取用，不必整体搬进另一个栈帧。
+#[inline(always)]
+fn reply_or_pend<'engine>(
+    departed: Departed<'engine, '_>,
+    reply: UnitReply<&[u8]>,
+    client_id: u64,
+    sink: &impl ReplySink,
+) -> Handled<'engine> {
+    match departed {
+        Departed::Complete(mut outcomes) => {
+            sink.reply(|encoder| reply.write(&mut outcomes, client_id, encoder));
+            Handled::Replied
         }
-    });
+        Departed::Pending(handle) => {
+            Handled::Pending(Pending::results(handle, reply.copied(), client_id))
+        }
+    }
 }
 
 fn report(sink: &impl ReplySink, outcome: Result<(), TransactionError>) {
@@ -175,173 +159,34 @@ fn report(sink: &impl ReplySink, outcome: Result<(), TransactionError>) {
     }
 }
 
-/// `BLPOP` 在此按立即语义执行（空列表回 null）：Redis 规定事务内不阻塞。
-fn execute<S: Storage>(
-    command: &Command<S>,
-    store: &mut KeyValueStore,
-    client_id: u64,
-    encoder: &mut ResponseEncoder<'_>,
-) {
-    match command {
-        Command::Get { key } => match store.get(key.as_ref()) {
-            Ok(Some(value)) => encoder.bulk_string(value),
-            Ok(None) => encoder.null(),
-            Err(_) => write_wrong_type(encoder),
-        },
-
-        Command::Set { key, value } => {
-            store.set(key.as_ref(), value.as_ref());
-            encoder.simple_string("OK");
-        }
-
-        Command::GetMany { keys } => {
-            let keys = keys.as_ref();
-            encoder.array_header(keys.len());
-            for key in keys {
-                // Redis 的 `MGET` 对类型不符的键回 null 而不是报错。
-                match store.get(key.as_ref()) {
-                    Ok(Some(value)) => encoder.bulk_string(value),
-                    Ok(None) | Err(_) => encoder.null(),
-                }
-            }
-        }
-
-        Command::SetMany { pairs } => {
-            for [key, value] in pairs.as_ref().as_chunks::<2>().0 {
-                store.set(key.as_ref(), value.as_ref());
-            }
-            encoder.simple_string("OK");
-        }
-
-        Command::Delete { keys } => {
-            let mut removed = 0;
-            for key in keys.as_ref() {
-                if store.delete(key.as_ref()) {
-                    removed += 1;
-                }
-            }
-            encoder.integer(removed);
-        }
-
-        Command::PushBack { key, elements } => {
-            match store.push_back(key.as_ref(), elements.as_ref()) {
-                Ok(length) => encoder.integer(length as i64),
-                Err(_) => write_wrong_type(encoder),
-            }
-        }
-
-        Command::PopFront { key } => match store.pop_front(key.as_ref()) {
-            Ok(Some(element)) => encoder.bulk_string(&element),
-            Ok(None) => encoder.null(),
-            Err(_) => write_wrong_type(encoder),
-        },
-
-        Command::PopFrontBlocking { key, .. } => match store.pop_front(key.as_ref()) {
-            Ok(Some(element)) => write_popped(encoder, key.as_ref(), &element),
-            Ok(None) => encoder.null(),
-            Err(_) => write_wrong_type(encoder),
-        },
-
-        Command::Ping { message } => match message {
-            None => encoder.simple_string("PONG"),
-            Some(message) => encoder.bulk_string(message.as_ref()),
-        },
-
-        Command::Hello => write_hello(encoder, client_id),
-    }
-}
-
-fn write_popped(encoder: &mut ResponseEncoder<'_>, key: &[u8], element: &[u8]) {
-    encoder.array_header(2);
-    encoder.bulk_string(key);
-    encoder.bulk_string(element);
-}
-
-fn write_hello(encoder: &mut ResponseEncoder<'_>, client_id: u64) {
-    encoder.map_header(7);
-    encoder.bulk_string(b"server");
-    encoder.bulk_string(b"phantasm");
-    encoder.bulk_string(b"version");
-    encoder.bulk_string(env!("CARGO_PKG_VERSION").as_bytes());
-    encoder.bulk_string(b"proto");
-    encoder.integer(SUPPORTED_PROTOCOL_VERSION);
-    encoder.bulk_string(b"id");
-    encoder.integer(client_id as i64);
-    encoder.bulk_string(b"mode");
-    encoder.bulk_string(b"standalone");
-    encoder.bulk_string(b"role");
-    encoder.bulk_string(b"master");
-    encoder.bulk_string(b"modules");
-    encoder.array_header(0);
-}
-
-fn write_wrong_type(encoder: &mut ResponseEncoder<'_>) {
-    encoder.error(
-        "WRONGTYPE",
-        "Operation against a key holding the wrong kind of value",
-    );
-}
-
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
     use std::ops::ControlFlow;
-    use std::rc::Rc;
+    use std::sync::Arc;
+    use std::task::{Context, Poll, Waker};
 
-    use bytes::BytesMut;
-
-    use super::{BlockedCommand, Handled, handle_request};
-    use crate::config::{Limits, TransactionQueueLimits};
+    use super::{Handled, Pending, handle_request};
     use crate::engine::Engine;
-    use crate::redis::wire::{RequestAssembler, ResponseEncoder};
-    use crate::redis::{Client, ReplySink, Session};
-
-    /// 回复端与它给出的接收者写进同一份输出。
-    #[derive(Clone, Default)]
-    struct Output(Rc<RefCell<BytesMut>>);
-
-    impl Output {
-        fn take(&self) -> Vec<u8> {
-            self.0.take().to_vec()
-        }
-    }
-
-    impl ReplySink for Output {
-        fn reply<R>(&self, encode: impl FnOnce(&mut ResponseEncoder<'_>) -> R) -> R {
-            encode(&mut ResponseEncoder::new(&mut self.0.borrow_mut()))
-        }
-    }
-
-    impl Client for Output {
-        type Receiver = Self;
-
-        fn receiver(&self) -> Self {
-            self.clone()
-        }
-    }
-
-    type SharedEngine = RefCell<Engine<Output>>;
-
-    fn engine() -> SharedEngine {
-        RefCell::new(Engine::new())
-    }
+    use crate::engine::testing::{Cores, Flag};
+    use crate::redis::wire::RequestAssembler;
+    use crate::redis::{Replies, ReplyDropped, Session, TransactionQueueLimits};
 
     struct Peer<'engine> {
-        engine: &'engine SharedEngine,
+        engine: &'engine Engine,
         session: Session,
-        output: Output,
+        output: Replies,
     }
 
     impl<'engine> Peer<'engine> {
-        fn new(engine: &'engine SharedEngine) -> Self {
-            Self::with_limits(engine, Limits::default())
+        fn new(engine: &'engine Engine) -> Self {
+            Self::with_limits(engine, TransactionQueueLimits::default())
         }
 
-        fn with_limits(engine: &'engine SharedEngine, limits: Limits) -> Self {
+        fn with_limits(engine: &'engine Engine, limits: TransactionQueueLimits) -> Self {
             Self {
                 engine,
-                session: Session::new(42, limits.transaction_queue),
-                output: Output::default(),
+                session: Session::new(42, limits),
+                output: Replies::default(),
             }
         }
 
@@ -349,22 +194,56 @@ mod tests {
         fn run(&mut self, request: &str) -> Vec<u8> {
             assert!(
                 matches!(self.handle(request), Handled::Replied),
-                "{request:?} 不该阻塞"
+                "{request:?} 不该挂起"
             );
             self.output.take()
         }
 
         #[track_caller]
-        fn block(&mut self, request: &str) -> BlockedCommand<'engine, Output> {
-            let Handled::Blocked(blocked) = self.handle(request) else {
-                panic!("{request:?} 应当阻塞")
+        fn pend(&mut self, request: &str) -> Pending<'engine> {
+            let Handled::Pending(pending) = self.handle(request) else {
+                panic!("{request:?} 应当挂起")
             };
-            assert!(self.output.take().is_empty(), "阻塞时不写回复");
-            blocked
+            assert!(self.output.take().is_empty(), "挂起时不写回复");
+            pending
+        }
+
+        /// 以 `flag` 轮询一次，单元还没完成。
+        #[track_caller]
+        fn poll_pending(&self, pending: &mut Pending<'engine>, flag: &Arc<Flag>) {
+            let waker = Waker::from(Arc::clone(flag));
+            assert!(
+                pending
+                    .poll_reply(&mut Context::from_waker(&waker), &self.output)
+                    .is_pending(),
+                "单元还没完成"
+            );
+        }
+
+        /// 句柄应当已经完成：回复在这次轮询里写入。
+        #[track_caller]
+        fn finish(&mut self, pending: &mut Pending<'engine>) -> Vec<u8> {
+            assert_eq!(
+                pending.poll_reply(&mut Context::from_waker(Waker::noop()), &self.output),
+                Poll::Ready(Ok(())),
+                "单元应当已经完成并回复"
+            );
+            self.output.take()
+        }
+
+        /// 句柄应当已经完成，对端关闭引起的撤销先生效：回复丢弃，什么也不写。
+        #[track_caller]
+        fn dropped(&mut self, pending: &mut Pending<'engine>) {
+            assert_eq!(
+                pending.poll_reply(&mut Context::from_waker(Waker::noop()), &self.output),
+                Poll::Ready(Err(ReplyDropped)),
+                "回复应当已经丢弃"
+            );
+            assert!(self.output.take().is_empty(), "丢弃的回复不写出");
         }
 
         #[track_caller]
-        fn handle(&mut self, request: &str) -> Handled<'engine, Output> {
+        fn handle(&mut self, request: &str) -> Handled<'engine> {
             let words: Vec<&str> = request.split(' ').collect();
             let mut wire = format!("*{}\r\n", words.len());
             for word in words {
@@ -390,7 +269,7 @@ mod tests {
 
     #[test]
     fn mget_returns_null_for_missing_and_wrongly_typed_keys() {
-        let engine = engine();
+        let engine = Engine::new();
         let mut client = Peer::new(&engine);
         client.run("SET hit value");
         client.run("RPUSH list a");
@@ -403,7 +282,7 @@ mod tests {
 
     #[test]
     fn mset_writes_every_pair() {
-        let engine = engine();
+        let engine = Engine::new();
         let mut client = Peer::new(&engine);
         assert_eq!(client.run("MSET a 1 b 2"), b"+OK\r\n");
         assert_eq!(client.run("MGET a b"), b"*2\r\n$1\r\n1\r\n$1\r\n2\r\n");
@@ -411,7 +290,7 @@ mod tests {
 
     #[test]
     fn rpush_reports_the_new_length_and_lpop_drains_in_order() {
-        let engine = engine();
+        let engine = Engine::new();
         let mut client = Peer::new(&engine);
         assert_eq!(client.run("RPUSH list a b"), b":2\r\n");
         assert_eq!(client.run("RPUSH list c"), b":3\r\n");
@@ -424,7 +303,7 @@ mod tests {
 
     #[test]
     fn list_commands_on_a_string_report_wrong_type() {
-        let engine = engine();
+        let engine = Engine::new();
         let mut client = Peer::new(&engine);
         client.run("SET key value");
         for request in ["RPUSH key a", "LPOP key", "BLPOP key 0"] {
@@ -437,7 +316,7 @@ mod tests {
 
     #[test]
     fn blpop_returns_key_and_element_when_the_list_is_not_empty() {
-        let engine = engine();
+        let engine = Engine::new();
         let mut client = Peer::new(&engine);
         client.run("RPUSH list a");
         assert_eq!(
@@ -448,7 +327,7 @@ mod tests {
 
     #[test]
     fn hello_reports_protocol_three_and_the_client_id() {
-        let engine = engine();
+        let engine = Engine::new();
         let mut client = Peer::new(&engine);
         let reply = client.run("HELLO 3");
         assert!(reply.starts_with(b"%7\r\n"), "RESP3 映射");
@@ -459,7 +338,7 @@ mod tests {
 
     #[test]
     fn exec_with_an_empty_transaction_replies_with_an_empty_array() {
-        let engine = engine();
+        let engine = Engine::new();
         let mut client = Peer::new(&engine);
         client.run("MULTI");
         assert_eq!(client.run("EXEC"), b"*0\r\n");
@@ -467,7 +346,7 @@ mod tests {
 
     #[test]
     fn transaction_control_commands_bypass_the_queue() {
-        let engine = engine();
+        let engine = Engine::new();
         let mut client = Peer::new(&engine);
         client.run("MULTI");
         assert_eq!(
@@ -481,15 +360,12 @@ mod tests {
 
     #[test]
     fn a_full_transaction_queue_aborts_instead_of_truncating() {
-        let engine = engine();
+        let engine = Engine::new();
         let mut client = Peer::with_limits(
             &engine,
-            Limits {
-                transaction_queue: TransactionQueueLimits {
-                    commands: 1,
-                    ..Limits::default().transaction_queue
-                },
-                ..Limits::default()
+            TransactionQueueLimits {
+                commands: 1,
+                ..TransactionQueueLimits::default()
             },
         );
         client.run("MULTI");
@@ -505,23 +381,71 @@ mod tests {
     }
 
     #[test]
-    fn a_hand_off_writes_the_reply_into_the_blocked_connection_in_the_same_step() {
-        let engine = engine();
+    fn every_command_inside_exec_replies_as_it_does_alone() {
+        const COMMANDS: [&str; 18] = [
+            "SET string value",
+            "GET string",
+            "GET absent",
+            "MSET a 1 b 2",
+            "RPUSH list x y z",
+            "MGET a string absent list",
+            "RPUSH string w",
+            "GET list",
+            "LPOP list",
+            "BLPOP list 0",
+            "LPOP list",
+            "LPOP list",
+            "LPOP string",
+            "BLPOP string 0",
+            "DEL a b absent",
+            "PING",
+            "PING message",
+            "HELLO 3",
+        ];
+
+        let alone_engine = Engine::new();
+        let mut alone = Peer::new(&alone_engine);
+        let mut expected = format!("*{}\r\n", COMMANDS.len()).into_bytes();
+        for request in COMMANDS {
+            expected.extend(alone.run(request));
+        }
+
+        let engine = Engine::new();
+        let mut client = Peer::new(&engine);
+        client.run("MULTI");
+        for request in COMMANDS {
+            assert_eq!(client.run(request), b"+QUEUED\r\n");
+        }
+        assert_eq!(
+            String::from_utf8_lossy(&client.run("EXEC")),
+            String::from_utf8_lossy(&expected)
+        );
+    }
+
+    #[test]
+    fn a_hand_off_completes_the_blocked_unit_in_the_same_step() {
+        let engine = Engine::new();
         let mut waiter = Peer::new(&engine);
         let mut pusher = Peer::new(&engine);
-        let _blocked = waiter.block("BLPOP list 0");
+        let mut blocked = waiter.pend("BLPOP list 0");
+        let flag = Arc::new(Flag::default());
+        waiter.poll_pending(&mut blocked, &flag);
 
         assert_eq!(pusher.run("RPUSH list a b"), b":2\r\n");
-        assert_eq!(waiter.output.take(), b"*2\r\n$4\r\nlist\r\n$1\r\na\r\n");
+        assert!(flag.is_set(), "交接在 RPUSH 的同一步完成阻塞的单元");
+        assert_eq!(
+            waiter.finish(&mut blocked),
+            b"*2\r\n$4\r\nlist\r\n$1\r\na\r\n"
+        );
         assert_eq!(pusher.run("LPOP list"), b"$1\r\nb\r\n");
     }
 
     #[test]
     fn a_transaction_sees_its_own_push_before_blocked_clients_do() {
-        let engine = engine();
+        let engine = Engine::new();
         let mut client = Peer::new(&engine);
         let mut waiter = Peer::new(&engine);
-        let _blocked = waiter.block("BLPOP list 0");
+        let mut blocked = waiter.pend("BLPOP list 0");
 
         client.run("MULTI");
         client.run("RPUSH list a");
@@ -532,46 +456,267 @@ mod tests {
             "事务自己的 LPOP 必须先拿到元素"
         );
         assert!(
-            waiter.output.take().is_empty(),
+            blocked
+                .poll_reply(&mut Context::from_waker(Waker::noop()), &waiter.output)
+                .is_pending(),
             "元素已被事务取走，阻塞的客户端应当继续等"
         );
     }
 
     #[test]
     fn a_timeout_replies_null_unless_the_hand_off_came_first() {
-        let engine = engine();
+        let engine = Engine::new();
         let mut waiter = Peer::new(&engine);
         let mut pusher = Peer::new(&engine);
 
-        let timed_out = waiter.block("BLPOP list 1");
+        let mut timed_out = waiter.pend("BLPOP list 1");
         assert!(timed_out.deadline().is_some());
-        timed_out.time_out();
-        assert_eq!(waiter.output.take(), b"_\r\n");
+        timed_out.revoke();
+        assert_eq!(waiter.finish(&mut timed_out), b"_\r\n");
 
-        let handed_off = waiter.block("BLPOP list 1");
+        let mut handed_off = waiter.pend("BLPOP list 1");
         pusher.run("RPUSH list a");
-        handed_off.time_out();
+        handed_off.revoke();
         assert_eq!(
-            waiter.output.take(),
+            waiter.finish(&mut handed_off),
             b"*2\r\n$4\r\nlist\r\n$1\r\na\r\n",
-            "交接已经确定了回复，超时不再写"
+            "交接已经确定了回复，超时不再改写"
         );
     }
 
     #[test]
     fn a_departed_waiter_leaves_the_queue() {
-        let engine = engine();
+        let engine = Engine::new();
         let mut departed = Peer::new(&engine);
         let mut waiter = Peer::new(&engine);
         let mut pusher = Peer::new(&engine);
 
-        let forever = departed.block("BLPOP list 0");
+        let forever = departed.pend("BLPOP list 0");
         assert_eq!(forever.deadline(), None);
         drop(forever);
-        let _blocked = waiter.block("BLPOP list 0");
+        let mut blocked = waiter.pend("BLPOP list 0");
 
         pusher.run("RPUSH list a");
-        assert!(departed.output.take().is_empty());
-        assert_eq!(waiter.output.take(), b"*2\r\n$4\r\nlist\r\n$1\r\na\r\n");
+        assert_eq!(
+            pusher.run("LPOP list"),
+            b"_\r\n",
+            "元素交给了还在等的客户端"
+        );
+        assert_eq!(
+            waiter.finish(&mut blocked),
+            b"*2\r\n$4\r\nlist\r\n$1\r\na\r\n"
+        );
+    }
+
+    #[test]
+    fn a_cross_shard_mget_replies_once_both_grants_arrive() {
+        let cores = Cores::new(3);
+        let (one, two) = (cores.key_on(1, "one"), cores.key_on(2, "two"));
+        assert_eq!(
+            Peer::new(cores.engine(1)).run(&format!("SET {one} 1")),
+            b"+OK\r\n"
+        );
+        assert_eq!(
+            Peer::new(cores.engine(2)).run(&format!("SET {two} 2")),
+            b"+OK\r\n"
+        );
+
+        let mut client = Peer::new(cores.engine(0));
+        let mut pending = client.pend(&format!("MGET {one} {two}"));
+        let flag = Arc::new(Flag::default());
+        client.poll_pending(&mut pending, &flag);
+        cores.deliver(0, 1);
+        cores.deliver(0, 2);
+        cores.deliver(1, 0);
+        assert!(!flag.is_set(), "还差 2 号 shard 的结果");
+        client.poll_pending(&mut pending, &flag);
+        cores.deliver(2, 0);
+        assert!(flag.is_set());
+        assert_eq!(client.finish(&mut pending), b"*2\r\n$1\r\n1\r\n$1\r\n2\r\n");
+        assert!(cores.are_quiescent());
+    }
+
+    #[test]
+    fn a_cross_shard_exec_replies_in_queue_order() {
+        let cores = Cores::new(2);
+        let (local, remote, list) = (
+            cores.key_on(0, "local"),
+            cores.key_on(1, "remote"),
+            cores.key_on(1, "list"),
+        );
+        let mut client = Peer::new(cores.engine(0));
+        client.run("MULTI");
+        for request in [
+            format!("SET {local} 1"),
+            format!("SET {remote} 2"),
+            format!("GET {remote}"),
+            format!("GET {local}"),
+            format!("RPUSH {list} a b"),
+            format!("LPOP {list}"),
+            format!("DEL {local} {remote} {list}"),
+            "PING".to_owned(),
+        ] {
+            assert_eq!(client.run(&request), b"+QUEUED\r\n");
+        }
+        let mut pending = client.pend("EXEC");
+        cores.deliver_all();
+        assert_eq!(
+            String::from_utf8_lossy(&client.finish(&mut pending)),
+            "*8\r\n+OK\r\n+OK\r\n$1\r\n2\r\n$1\r\n1\r\n:2\r\n$1\r\na\r\n:3\r\n+PONG\r\n"
+        );
+        assert!(cores.are_quiescent());
+    }
+
+    #[test]
+    fn a_remote_blpop_replies_null_after_its_revocation() {
+        let cores = Cores::new(2);
+        let list = cores.key_on(1, "list");
+        let mut waiter = Peer::new(cores.engine(0));
+        let mut blocked = waiter.pend(&format!("BLPOP {list} 1"));
+        assert!(blocked.deadline().is_some());
+        cores.deliver_all();
+
+        blocked.revoke();
+        let flag = Arc::new(Flag::default());
+        waiter.poll_pending(&mut blocked, &flag);
+        cores.deliver_all();
+        assert!(flag.is_set(), "撤销经远端 shard 确认之后单元完成");
+        assert_eq!(waiter.finish(&mut blocked), b"_\r\n");
+        assert_eq!(
+            Peer::new(cores.engine(1)).run(&format!("RPUSH {list} a")),
+            b":1\r\n",
+            "撤销的等待者已经离开队列"
+        );
+        assert!(cores.are_quiescent());
+    }
+
+    /// `BLPOP` 从 `key` 弹出 `element` 时的回复。
+    fn popped_reply(key: &str, element: &str) -> Vec<u8> {
+        format!(
+            "*2\r\n${}\r\n{key}\r\n${}\r\n{element}\r\n",
+            key.len(),
+            element.len()
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    fn a_remote_blpop_revoked_by_a_peer_close_replies_the_element_popped_at_grant() {
+        let cores = Cores::new(2);
+        let list = cores.key_on(1, "list");
+        assert_eq!(
+            Peer::new(cores.engine(1)).run(&format!("RPUSH {list} a")),
+            b":1\r\n"
+        );
+        let mut client = Peer::new(cores.engine(0));
+        let mut blocked = client.pend(&format!("BLPOP {list} 0"));
+
+        blocked.revoke_for_peer_close();
+        cores.deliver_all();
+        assert_eq!(
+            client.finish(&mut blocked),
+            popped_reply(&list, "a"),
+            "授予时弹出的元素照常回复，与键在本核时一样"
+        );
+        assert!(cores.are_quiescent());
+    }
+
+    #[test]
+    fn a_blpop_revoked_by_a_peer_close_drops_its_reply_once_the_revocation_takes_effect() {
+        let cores = Cores::new(2);
+        for shard in [0, 1] {
+            let list = cores.key_on(shard, "list");
+            let mut client = Peer::new(cores.engine(0));
+            let mut blocked = client.pend(&format!("BLPOP {list} 0"));
+            cores.deliver_all();
+
+            blocked.revoke_for_peer_close();
+            cores.deliver_all();
+            client.dropped(&mut blocked);
+            let mut pusher = Peer::new(cores.engine(shard));
+            assert_eq!(pusher.run(&format!("RPUSH {list} a")), b":1\r\n");
+            assert_eq!(
+                pusher.run(&format!("LPOP {list}")),
+                b"$1\r\na\r\n",
+                "撤销的等待者已经离开队列，元素留在列表里"
+            );
+            assert!(cores.are_quiescent());
+        }
+    }
+
+    #[test]
+    fn the_first_revocation_decides_the_reply_once_it_takes_effect() {
+        let cores = Cores::new(2);
+        for shard in [0, 1] {
+            let list = cores.key_on(shard, "list");
+            let mut client = Peer::new(cores.engine(0));
+
+            let mut expired = client.pend(&format!("BLPOP {list} 1"));
+            cores.deliver_all();
+            expired.revoke();
+            expired.revoke_for_peer_close();
+            cores.deliver_all();
+            assert_eq!(
+                client.finish(&mut expired),
+                b"_\r\n",
+                "期限先撤销了等待，回复 null，与键在本核时一样"
+            );
+
+            let mut closed = client.pend(&format!("BLPOP {list} 1"));
+            cores.deliver_all();
+            closed.revoke_for_peer_close();
+            closed.revoke();
+            cores.deliver_all();
+            client.dropped(&mut closed);
+            assert!(
+                cores.are_quiescent(),
+                "此后的期限不再撤销，没有残留的消息与条目"
+            );
+        }
+    }
+
+    #[test]
+    fn a_remote_blpop_revoked_by_a_peer_close_replies_an_element_handed_off_first() {
+        let cores = Cores::new(2);
+        let list = cores.key_on(1, "list");
+        let mut client = Peer::new(cores.engine(0));
+        let mut blocked = client.pend(&format!("BLPOP {list} 0"));
+        cores.deliver_all();
+
+        blocked.revoke_for_peer_close();
+        assert_eq!(
+            Peer::new(cores.engine(1)).run(&format!("RPUSH {list} a")),
+            b":1\r\n"
+        );
+        cores.deliver_all();
+        assert_eq!(
+            client.finish(&mut blocked),
+            popped_reply(&list, "a"),
+            "交接先于撤销生效，元素照常回复，不随对端关闭丢失"
+        );
+        assert!(cores.are_quiescent());
+    }
+
+    #[test]
+    fn a_remote_blpop_revoked_by_its_deadline_replies_an_element_handed_off_first() {
+        let cores = Cores::new(2);
+        let list = cores.key_on(1, "list");
+        let mut client = Peer::new(cores.engine(0));
+        let mut blocked = client.pend(&format!("BLPOP {list} 1"));
+        cores.deliver_all();
+
+        blocked.revoke();
+        assert_eq!(
+            Peer::new(cores.engine(1)).run(&format!("RPUSH {list} a")),
+            b":1\r\n"
+        );
+        blocked.revoke_for_peer_close();
+        cores.deliver_all();
+        assert_eq!(
+            client.finish(&mut blocked),
+            popped_reply(&list, "a"),
+            "交接先于期限的撤销生效，回复元素，此后的对端关闭不改写结局"
+        );
+        assert!(cores.are_quiescent());
     }
 }

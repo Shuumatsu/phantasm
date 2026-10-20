@@ -4,13 +4,17 @@ mod operation_table;
 mod provided_buffers;
 mod reactor;
 mod single_shot;
+#[cfg(test)]
+pub(crate) mod testing;
+mod wake;
 
 pub use completion::Completion;
 pub use multi_shot::{MultiShot, MultiShotEvent, ResultKind};
 pub use provided_buffers::{PROVIDED_BUFFER_GROUP, ProvidedBufferLease};
 pub(crate) use reactor::{
-    DriveError, ReactorGuard, Wait, drive, install, start_multi_shot, start_single_shot,
-    wait_for_provided_buffer_admission,
+    DriveError, ReactorGuard, Wait, drive, install, join, start_multi_shot, start_single_shot,
+    submit_wake, wait_for_provided_buffer_admission,
 };
-pub use reactor::{leased_provided_buffer_count, tracked_operation_count};
+pub use reactor::{IoUringConfig, leased_provided_buffer_count, tracked_operation_count};
 pub use single_shot::{SingleShot, StableResources};
+pub(crate) use wake::{Rings, wake_from_outside};

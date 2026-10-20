@@ -1,13 +1,29 @@
+//! 服务的配置：按核、按连接的额度，连同 runtime 与 protocol 层各自定义的参数。只有 serving
+//! 层读取，下层不依赖这里。
+
+use std::num::NonZeroUsize;
+
+use crate::redis::TransactionQueueLimits;
 use crate::redis::wire::MAX_BULK_LENGTH;
+use crate::runtime::uring::IoUringConfig;
+use crate::runtime::watermark_gate::{InvertedWatermarks, Watermarks};
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
     pub listen_address: std::net::SocketAddr,
+    /// 核数 N：每核一个绑核的线程，各有一个监听、一个环和一个 shard。默认取进程可用的 CPU 数。
+    /// 第 i 个核绑在启动服务的线程允许运行的第 i 个 CPU 上，按编号升序，核多于 CPU 时回绕。
+    pub cores: usize,
+    /// 全部核合计；均分到各核，余数分给编号靠前的核。
     pub max_connections: usize,
+    /// 全部核合计的输出占用；均分到各核，每个核按自己的份额放行。
+    pub global_output: Watermarks,
     pub limits: Limits,
+    /// 每个核的环与 provided buffer 池各按此建立。
     pub io_uring: IoUringConfig,
 }
 
+/// 按连接计的限额，各核原样使用。
 #[derive(Debug, Clone)]
 pub struct Limits {
     pub per_connection_output: Watermarks,
@@ -20,72 +36,63 @@ pub struct Limits {
     pub per_connection_unprocessed_input_limit: usize,
     pub transaction_queue: TransactionQueueLimits,
 
-    pub global_output: Watermarks,
-
     /// 单次轮询最多处理的帧数，到点就让出。这是连接之间唯一的 CPU 公平机制，长流水线
     /// 不会饿死其余连接。
     pub max_frames_per_poll: usize,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TransactionQueueLimits {
-    pub commands: usize,
-    pub bytes: usize,
-}
-
-/// 带滞回的上限：占用到达 `high` 即停止放行，降到 `low` 才恢复。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Watermarks {
-    high: usize,
-    low: usize,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("低水位 {low} 必须低于高水位 {high}")]
-pub struct InvertedWatermarks {
-    pub high: usize,
-    pub low: usize,
-}
-
-impl Watermarks {
-    pub const fn new(high: usize, low: usize) -> Result<Self, InvertedWatermarks> {
-        if low < high {
-            Ok(Self { high, low })
-        } else {
-            Err(InvertedWatermarks { high, low })
-        }
-    }
-
-    pub fn next_open(self, was_open: bool, used: usize) -> bool {
-        if was_open {
-            used < self.high
-        } else {
-            used <= self.low
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct IoUringConfig {
-    pub submission_queue_entries: u32,
-    /// 多发操作的 CQE 远多于 SQE，必须显著大于提交队列。
-    pub completion_queue_entries: u32,
-    /// 内核要求是 2 的幂，且不超过 32768。
-    pub provided_buffer_count: u16,
-    pub provided_buffer_size: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ConfigError {
     #[error("{name} 必须至少为 1")]
     Zero { name: &'static str },
+    #[error(
+        "max_connections（{max_connections}）不能少于核数（{cores}）：每个核至少要有一个连接名额"
+    )]
+    FewerConnectionsThanCores {
+        max_connections: usize,
+        cores: usize,
+    },
+    #[error("全局输出水位按 {cores} 核均分之后颠倒：{source}")]
+    GlobalOutputTooSmall {
+        cores: usize,
+        source: InvertedWatermarks,
+    },
 }
 
 impl ServerConfig {
-    /// io_uring 尺寸在建环时校验。
+    /// 按核划分的额度只对校验通过的配置有意义：核数至少为 1，每个核至少一个连接名额，均分的输出水位
+    /// 不颠倒。io_uring 尺寸在建环时校验。
     pub fn validate(&self) -> Result<(), ConfigError> {
         at_least_one("max_connections", self.max_connections)?;
-        self.limits.validate()
+        at_least_one("cores", self.cores)?;
+        if self.max_connections < self.cores {
+            return Err(ConfigError::FewerConnectionsThanCores {
+                max_connections: self.max_connections,
+                cores: self.cores,
+            });
+        }
+        self.limits.validate()?;
+        self.split_global_output().map(drop)
+    }
+
+    /// 第 `core` 号核的连接名额。
+    pub(crate) fn connection_permits(&self, core: usize) -> usize {
+        self.max_connections / self.cores + usize::from(core < self.max_connections % self.cores)
+    }
+
+    /// 每个核的输出水位：全局输出水位按核数均分。校验之后不会失败。
+    pub(crate) fn core_output(&self) -> Watermarks {
+        self.split_global_output()
+            .expect("校验时已确认均分之后不颠倒")
+    }
+
+    fn split_global_output(&self) -> Result<Watermarks, ConfigError> {
+        self.global_output
+            .divided(self.cores)
+            .map_err(|source| ConfigError::GlobalOutputTooSmall {
+                cores: self.cores,
+                source,
+            })
     }
 }
 
@@ -110,17 +117,11 @@ fn at_least_one(name: &'static str, value: usize) -> Result<(), ConfigError> {
 impl Default for Limits {
     fn default() -> Self {
         const PER_CONNECTION_OUTPUT: Watermarks = valid(Watermarks::new(256 * 1024, 64 * 1024));
-        const GLOBAL_OUTPUT: Watermarks =
-            valid(Watermarks::new(256 * 1024 * 1024, 224 * 1024 * 1024));
         Self {
             per_connection_output: PER_CONNECTION_OUTPUT,
             per_connection_unclaimed_buffer_threshold: 8,
             per_connection_unprocessed_input_limit: MAX_BULK_LENGTH + 1024 * 1024,
-            transaction_queue: TransactionQueueLimits {
-                commands: 16 * 1024,
-                bytes: 16 * 1024 * 1024,
-            },
-            global_output: GLOBAL_OUTPUT,
+            transaction_queue: TransactionQueueLimits::default(),
             max_frames_per_poll: 64,
         }
     }
@@ -133,24 +134,93 @@ const fn valid(watermarks: Result<Watermarks, InvertedWatermarks>) -> Watermarks
     }
 }
 
-impl Default for IoUringConfig {
+impl Default for ServerConfig {
     fn default() -> Self {
+        const GLOBAL_OUTPUT: Watermarks =
+            valid(Watermarks::new(256 * 1024 * 1024, 224 * 1024 * 1024));
         Self {
-            submission_queue_entries: 1024,
-            completion_queue_entries: 8192,
-            provided_buffer_count: 256,
-            provided_buffer_size: 16 * 1024,
+            listen_address: ([0, 0, 0, 0], 6380).into(),
+            cores: std::thread::available_parallelism().map_or(1, NonZeroUsize::get),
+            max_connections: 64 * 1024,
+            global_output: GLOBAL_OUTPUT,
+            limits: Limits::default(),
+            io_uring: IoUringConfig::default(),
         }
     }
 }
 
-impl Default for ServerConfig {
-    fn default() -> Self {
-        Self {
-            listen_address: ([0, 0, 0, 0], 6380).into(),
-            max_connections: 64 * 1024,
-            limits: Limits::default(),
-            io_uring: IoUringConfig::default(),
+#[cfg(test)]
+mod tests {
+    use super::{ConfigError, ServerConfig};
+    use crate::runtime::watermark_gate::{InvertedWatermarks, Watermarks};
+
+    fn config(cores: usize, max_connections: usize) -> ServerConfig {
+        ServerConfig {
+            cores,
+            max_connections,
+            ..ServerConfig::default()
         }
+    }
+
+    #[test]
+    fn connection_permits_are_split_with_the_remainder_on_the_lowest_cores() {
+        let config = config(4, 10);
+        let permits: Vec<_> = (0..4).map(|core| config.connection_permits(core)).collect();
+        assert_eq!(permits, [3, 3, 2, 2]);
+    }
+
+    #[test]
+    fn fewer_connections_than_cores_is_rejected() {
+        assert_eq!(
+            config(4, 3).validate(),
+            Err(ConfigError::FewerConnectionsThanCores {
+                max_connections: 3,
+                cores: 4
+            })
+        );
+        assert_eq!(config(4, 4).validate(), Ok(()), "每个核一个名额就够");
+    }
+
+    #[test]
+    fn global_output_that_inverts_when_split_is_rejected() {
+        let config = ServerConfig {
+            global_output: Watermarks::new(10, 8).unwrap(),
+            ..config(4, 64)
+        };
+        assert_eq!(
+            config.validate(),
+            Err(ConfigError::GlobalOutputTooSmall {
+                cores: 4,
+                source: InvertedWatermarks { high: 2, low: 2 }
+            })
+        );
+        assert_eq!(
+            ServerConfig { cores: 1, ..config }.validate(),
+            Ok(()),
+            "单核时不均分"
+        );
+    }
+
+    #[test]
+    fn a_zero_connection_limit_is_reported_before_the_core_check() {
+        assert_eq!(
+            config(4, 0).validate(),
+            Err(ConfigError::Zero {
+                name: "max_connections"
+            })
+        );
+        assert_eq!(
+            config(0, 1).validate(),
+            Err(ConfigError::Zero { name: "cores" })
+        );
+    }
+
+    #[test]
+    fn each_core_admits_its_share_of_the_global_output() {
+        let config = ServerConfig {
+            global_output: Watermarks::new(1000, 600).unwrap(),
+            ..config(3, 64)
+        };
+        assert_eq!(config.core_output(), Watermarks::new(333, 200).unwrap());
     }
 }

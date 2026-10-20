@@ -24,6 +24,10 @@ lint:
 build-release:
     {{_orb}} 'cd {{repo}} && CARGO_TARGET_DIR={{target_dir}} cargo build --release'
 
+# 单 shard 负载的吞吐与延迟基准
+bench:
+    {{_orb}} 'cd {{repo}} && CARGO_TARGET_DIR={{target_dir}} cargo bench --bench kv_load'
+
 # 在 VM 里启动服务（前台）
 run *ARGS:
     {{_orb}} 'cd {{repo}} && CARGO_TARGET_DIR={{target_dir}} RUST_LOG=info cargo run -- {{ARGS}}'

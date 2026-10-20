@@ -5,6 +5,7 @@ mod error;
 mod integer;
 mod request;
 mod response;
+mod unprocessed;
 
 pub use assembler::RequestAssembler;
 pub use error::ProtocolError;

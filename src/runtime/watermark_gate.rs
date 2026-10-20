@@ -5,7 +5,42 @@ use std::pin::Pin;
 use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
-use crate::config::Watermarks;
+/// 带滞回的上限：占用到达 `high` 即停止放行，降到 `low` 才恢复。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Watermarks {
+    high: usize,
+    low: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("低水位 {low} 必须低于高水位 {high}")]
+pub struct InvertedWatermarks {
+    pub high: usize,
+    pub low: usize,
+}
+
+impl Watermarks {
+    pub const fn new(high: usize, low: usize) -> Result<Self, InvertedWatermarks> {
+        if low < high {
+            Ok(Self { high, low })
+        } else {
+            Err(InvertedWatermarks { high, low })
+        }
+    }
+
+    pub fn next_open(self, was_open: bool, used: usize) -> bool {
+        if was_open {
+            used < self.high
+        } else {
+            used <= self.low
+        }
+    }
+
+    /// 均分成 `parts` 份之后每份的水位；`parts` 至少为 1。
+    pub(crate) const fn divided(self, parts: usize) -> Result<Self, InvertedWatermarks> {
+        Self::new(self.high / parts, self.low / parts)
+    }
+}
 
 /// 放行只控制开始工作的时机，已经开始的工作仍可记账并超过高水位。等待者按 FIFO
 /// 接力：重开时只唤醒队首，队首通过或放弃后再唤醒下一个，每个等待者都在前一个记账
@@ -155,8 +190,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::task::{Context, Poll, Wake, Waker};
 
-    use super::WatermarkGate;
-    use crate::config::Watermarks;
+    use super::{WatermarkGate, Watermarks};
 
     fn gate() -> WatermarkGate {
         WatermarkGate::new(Watermarks::new(100, 50).unwrap())

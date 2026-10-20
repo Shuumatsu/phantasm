@@ -16,9 +16,9 @@ type StoreHasher = foldhash::fast::RandomState;
 /// 写入方法只接受 `&[u8]` 并自行拷贝，存储绝不引用接收缓冲：否则一个小 value 就能把
 /// 整块 provided buffer 永久钉住。
 #[derive(Debug)]
-pub struct KeyValueStore {
+pub(super) struct KeyValueStore {
     entries: HashMap<Bytes, StoredValue, StoreHasher>,
-    /// 空列表即删除，等待者只会等在登记时不存在的键上，所以新建列表是唤醒等待者的
+    /// 空列表即删除，等待者只会等在加入时不存在的键上，所以新建列表是唤醒等待者的
     /// 充要时机。
     created_lists: Vec<Bytes>,
 }
@@ -31,11 +31,12 @@ impl KeyValueStore {
         }
     }
 
-    pub fn key_count(&self) -> usize {
+    #[cfg(test)]
+    pub(super) fn key_count(&self) -> usize {
         self.entries.len()
     }
 
-    pub fn get(&self, key: &[u8]) -> Result<Option<&[u8]>, WrongType> {
+    pub(super) fn get(&self, key: &[u8]) -> Result<Option<&[u8]>, WrongType> {
         match self.entries.get(key) {
             None => Ok(None),
             Some(StoredValue::ByteString(bytes)) => Ok(Some(bytes)),
@@ -43,7 +44,7 @@ impl KeyValueStore {
         }
     }
 
-    pub fn set(&mut self, key: &[u8], value: &[u8]) {
+    pub(super) fn set(&mut self, key: &[u8], value: &[u8]) {
         let value = StoredValue::ByteString(Bytes::copy_from_slice(value));
         // 不用 `entry`：它要求 owned 键，覆盖既有键时也会拷贝键。
         match self.entries.get_mut(key) {
@@ -54,11 +55,11 @@ impl KeyValueStore {
         }
     }
 
-    pub fn delete(&mut self, key: &[u8]) -> bool {
+    pub(super) fn delete(&mut self, key: &[u8]) -> bool {
         self.entries.remove(key).is_some()
     }
 
-    pub fn push_back(
+    pub(super) fn push_back(
         &mut self,
         key: &[u8],
         elements: &[impl AsRef<[u8]>],
@@ -89,7 +90,7 @@ impl KeyValueStore {
     }
 
     /// 弹空后删除该键：Redis 里不存在空列表。
-    pub fn pop_front(&mut self, key: &[u8]) -> Result<Option<Bytes>, WrongType> {
+    pub(super) fn pop_front(&mut self, key: &[u8]) -> Result<Option<Bytes>, WrongType> {
         let Some(entry) = self.entries.get_mut(key) else {
             return Ok(None);
         };
@@ -104,12 +105,8 @@ impl KeyValueStore {
         Ok(popped)
     }
 
-    pub fn list_length(&self, key: &[u8]) -> Result<usize, WrongType> {
-        match self.entries.get(key) {
-            None => Ok(0),
-            Some(StoredValue::List(list)) => Ok(list.len()),
-            Some(_) => Err(WrongType),
-        }
+    pub(super) fn has_created_lists(&self) -> bool {
+        !self.created_lists.is_empty()
     }
 
     pub(super) fn take_created_lists(&mut self) -> Vec<Bytes> {

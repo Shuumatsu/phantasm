@@ -1,17 +1,21 @@
 use std::convert::Infallible;
 use std::io;
 use std::net::SocketAddr;
-use std::rc::Rc;
+use std::sync::{Arc, mpsc};
+use std::thread::{self, JoinHandle};
 
-use super::connection::{self, ConnectionPermits, ServerState};
+use super::per_core::{self, CoreSetup};
 use crate::config::{ConfigError, ServerConfig};
+use crate::engine::Message;
 use crate::net::TcpListener;
-use crate::runtime::{EventLoop, EventLoopError};
+use crate::runtime::EventLoopError;
+use crate::runtime::cores::{self, CoreId, Shutdown};
+use crate::runtime::mailbox::CoreMailbox;
 
 const LISTEN_BACKLOG: i32 = 1024;
 
-/// 待取连接已经占着 fd，所以打开的连接 fd 可能超过 `max_connections`。
-const UNCLAIMED_CONNECTION_THRESHOLD: usize = 64;
+/// 每条核间通道的容量；通道满时，消息进发送核的溢出队列。
+const MAILBOX_CAPACITY: usize = 256;
 
 #[derive(Debug, thiserror::Error)]
 pub enum BindError {
@@ -23,83 +27,193 @@ pub enum BindError {
 
 #[derive(Debug, thiserror::Error)]
 pub enum RunError {
-    #[error("无法建立事件循环：{0}")]
-    Setup(io::Error),
-    #[error("事件循环中止：{0}")]
-    EventLoop(#[from] EventLoopError),
-    #[error("accept 失败：{0}")]
-    Accept(io::Error),
+    #[error("无法启动核 {core} 的线程：{source}")]
+    Spawn { core: CoreId, source: io::Error },
+    #[error("核 {core} 无法建立事件循环：{source}")]
+    Setup { core: CoreId, source: io::Error },
+    #[error("核 {core} 的事件循环中止：{source}")]
+    EventLoop {
+        core: CoreId,
+        source: EventLoopError,
+    },
+    #[error("核 {core} accept 失败：{source}")]
+    Accept { core: CoreId, source: io::Error },
+    #[error("核 {core} 的线程 panic")]
+    Panicked { core: CoreId },
 }
 
+/// 每核一个监听，共用同一个端口。
 pub struct Server {
     config: ServerConfig,
-    listener: TcpListener,
+    listeners: Vec<TcpListener>,
 }
 
 impl Server {
+    /// 先绑定一个监听解析出端口，其余核的监听以同一端口绑定；单核时不共用端口。
     pub fn bind(config: ServerConfig) -> Result<Self, BindError> {
         config.validate()?;
-        let listener = TcpListener::bind(config.listen_address, LISTEN_BACKLOG)?;
-        Ok(Self { config, listener })
+        let listeners = if config.cores == 1 {
+            vec![TcpListener::bind(config.listen_address, LISTEN_BACKLOG)?]
+        } else {
+            let first = TcpListener::bind_shared(config.listen_address, LISTEN_BACKLOG)?;
+            let address = first.local_address();
+            let mut listeners = Vec::with_capacity(config.cores);
+            listeners.push(first);
+            for _ in 1..config.cores {
+                listeners.push(TcpListener::bind_shared(address, LISTEN_BACKLOG)?);
+            }
+            listeners
+        };
+        Ok(Self { config, listeners })
     }
 
     pub fn local_address(&self) -> SocketAddr {
-        self.listener.local_address()
+        self.listeners[0].local_address()
     }
 
+    /// 每核一个绑核的线程，各自拥有一个监听、事件循环、engine 与连接。任何一个核退出时，其余核
+    /// 随之停下：键落在退出核上的单元不再完成，其余核单独运行没有意义。全部核的线程退出之后，
+    /// 返回第一个退出的核的缘由；唤醒失败的核不等它的线程。panic 展开的构建（开发与测试）里，核
+    /// 的 panic 也作为缘由返回；release 构建的 panic 直接中止进程。
     pub fn run(self) -> Result<Infallible, RunError> {
-        let Self { config, listener } = self;
-        let mut event_loop = EventLoop::new(&config.io_uring).map_err(RunError::Setup)?;
-        let Err(error) = event_loop.block_on(accept_loop(listener, config))?;
-        Err(RunError::Accept(error))
-    }
-}
-
-async fn accept_loop(listener: TcpListener, config: ServerConfig) -> io::Result<Infallible> {
-    let state = Rc::new(ServerState::new(config.limits));
-    let mut connection_permits = ConnectionPermits::new(config.max_connections);
-    let mut next_client_id: u64 = 1;
-
-    tracing::info!(address = %listener.local_address(), "开始监听");
-    let mut acceptor = listener.acceptor(UNCLAIMED_CONNECTION_THRESHOLD);
-
-    loop {
-        // 先占名额再取连接：名额用尽时停止取连接，背压交给 Acceptor 的阈值与内核
-        // backlog。
-        let permit = connection_permits.acquire().await;
-
-        let stream = match acceptor.accept().await {
-            Ok(stream) => stream,
-            Err(error) if is_transient(&error) => {
-                tracing::warn!(%error, "accept 暂时失败");
-                continue;
-            }
-            Err(error) => return Err(error),
+        let Self { config, listeners } = self;
+        let cores = listeners.len();
+        let cpus = per_core::allowed_cpus();
+        let (members, shutdown) = cores::group(cores);
+        let mailboxes: Vec<Option<CoreMailbox<Message>>> = if cores == 1 {
+            vec![None]
+        } else {
+            CoreMailbox::network(cores, MAILBOX_CAPACITY)
+                .into_iter()
+                .map(Some)
+                .collect()
         };
+        let config = Arc::new(config);
+        let (exits, first_exit) = mpsc::channel();
+        let mut threads = Vec::with_capacity(cores);
+        let mut spawn_failure = None;
 
-        let client_id = next_client_id;
-        next_client_id += 1;
-
-        if let Err(error) = stream.disable_nagle() {
-            tracing::warn!(client_id, %error, "无法关闭 Nagle");
+        for ((listener, member), mailbox) in listeners.into_iter().zip(members).zip(mailboxes) {
+            let core = member.core();
+            let setup = CoreSetup {
+                cpu: (!cpus.is_empty()).then(|| cpus[core.index() % cpus.len()]),
+                member,
+                listener,
+                mailbox,
+                config: Arc::clone(&config),
+            };
+            let exits = exits.clone();
+            let spawned = thread::Builder::new()
+                // Linux 的线程名至多 15 字节，超出的部分被截掉。
+                .name(format!("phantasm-{core}"))
+                .spawn(move || {
+                    let report = ExitReport {
+                        core,
+                        exits,
+                        sent: false,
+                    };
+                    let Err(error) = per_core::run(setup);
+                    report.send(error);
+                });
+            match spawned {
+                Ok(thread) => threads.push(thread),
+                Err(source) => {
+                    spawn_failure = Some(RunError::Spawn { core, source });
+                    break;
+                }
+            }
         }
-        tracing::debug!(client_id, peer = ?stream.peer_address(), "接受连接");
-
-        connection::serve(stream, permit, client_id, &state);
+        drop(exits);
+        let first = match spawn_failure {
+            Some(failure) => failure,
+            None => first_exit.recv().expect("每个核的线程退出时都报告缘由"),
+        };
+        stop_all(&shutdown, threads);
+        Err(first)
     }
 }
 
-fn is_transient(error: &io::Error) -> bool {
-    matches!(
-        error.raw_os_error(),
-        Some(
-            libc::EMFILE
-                | libc::ENFILE
-                | libc::ENOBUFS
-                | libc::ENOMEM
-                | libc::ECONNABORTED
-                | libc::EINTR
-                | libc::EAGAIN
-        )
-    )
+/// 让其余核停下，等全部核的线程退出；`threads` 按核号排列。唤醒失败的核留在内核里等待，不等它
+/// 的线程。
+fn stop_all(shutdown: &Shutdown, threads: Vec<JoinHandle<()>>) {
+    let unwoken: Vec<CoreId> = shutdown
+        .stop()
+        .into_iter()
+        .map(|failure| {
+            tracing::error!(core = %failure.peer, error = %failure.error, "无法唤醒核，它留在后台运行");
+            failure.peer
+        })
+        .collect();
+    for (index, thread) in threads.into_iter().enumerate() {
+        if !unwoken.contains(&CoreId::new(index)) {
+            // 核的 panic 已经由它的退出报告交出。
+            let _ = thread.join();
+        }
+    }
+}
+
+/// 核的线程退出时报告缘由，恰好一次：`run` 返回的错误，或者 panic 展开时由析构报告。
+struct ExitReport {
+    core: CoreId,
+    exits: mpsc::Sender<RunError>,
+    sent: bool,
+}
+
+impl ExitReport {
+    fn send(mut self, error: RunError) {
+        self.sent = true;
+        // `run` 只取第一份报告，或者启动线程失败时一份也不取：其余的报告无人去取。
+        let _ = self.exits.send(error);
+    }
+}
+
+impl Drop for ExitReport {
+    fn drop(&mut self) {
+        if !self.sent {
+            let _ = self.exits.send(RunError::Panicked { core: self.core });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+    use std::sync::mpsc;
+    use std::thread;
+
+    use super::{ExitReport, RunError};
+    use crate::runtime::cores::CoreId;
+
+    #[test]
+    fn a_core_reports_its_exit_exactly_once() {
+        let (exits, reported) = mpsc::channel();
+        let report = ExitReport {
+            core: CoreId::new(1),
+            exits: exits.clone(),
+            sent: false,
+        };
+        report.send(RunError::Accept {
+            core: CoreId::new(1),
+            source: io::Error::other("监听关闭"),
+        });
+        let panicking = thread::spawn(move || {
+            let _report = ExitReport {
+                core: CoreId::new(2),
+                exits,
+                sent: false,
+            };
+            panic!("核的线程 panic");
+        });
+        assert!(panicking.join().is_err());
+
+        let exits: Vec<_> = reported.iter().collect();
+        assert!(
+            matches!(
+                exits.as_slice(),
+                [RunError::Accept { core: first, .. }, RunError::Panicked { core: second }]
+                    if *first == CoreId::new(1) && *second == CoreId::new(2)
+            ),
+            "正常退出只报告返回的错误，panic 的线程由析构报告：{exits:?}"
+        );
+    }
 }

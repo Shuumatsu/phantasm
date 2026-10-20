@@ -5,8 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Wake, Waker};
 
-use phantasm::config::Watermarks;
-use phantasm::runtime::watermark_gate::WatermarkGate;
+use phantasm::runtime::watermark_gate::{WatermarkGate, Watermarks};
 use proptest::prelude::*;
 
 const WAITERS: usize = 8;

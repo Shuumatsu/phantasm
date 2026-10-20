@@ -4,8 +4,8 @@ use std::io;
 use std::rc::Rc;
 use std::time::Instant;
 
-use crate::config::IoUringConfig;
-use crate::runtime::uring::{self, DriveError, Wait};
+use crate::runtime::cores::{CoreId, Member, Parking, WakeError};
+use crate::runtime::uring::{self, DriveError, IoUringConfig, Wait};
 use crate::runtime::{executor, timers};
 
 #[derive(Debug, thiserror::Error)]
@@ -14,6 +14,10 @@ pub enum EventLoopError {
     Stalled,
     #[error("io_uring_enter 失败：{0}")]
     Io(#[source] io::Error),
+    #[error(transparent)]
+    Wake(#[from] WakeError),
+    #[error("核组要求全部核停下")]
+    Stopped,
 }
 
 impl From<DriveError> for EventLoopError {
@@ -21,23 +25,83 @@ impl From<DriveError> for EventLoopError {
         match error {
             DriveError::NothingToWaitFor => Self::Stalled,
             DriveError::Io(error) => Self::Io(error),
+            DriveError::Wake { core, error } => Self::Wake(WakeError {
+                peer: CoreId::new(core),
+                error,
+            }),
         }
     }
 }
 
+/// 别的核经共享内存交来的工作：没有完成事件报告它，事件循环每轮轮询。
+pub(crate) trait Poller {
+    /// 每轮开头：把交来的工作转给等着它的任务，把本核积压的写进共享内存。
+    fn poll(&self);
+
+    /// 轮末：本轮写进共享内存、别的核要看见的，先过一道 SeqCst 栅栏，再把那些核逐个交给 `wake`。
+    fn wake_peers(&self, wake: &mut dyn FnMut(CoreId));
+
+    /// 本核即将阻塞，停泊标志已经置位：有没有工作。只读。
+    fn has_work(&self) -> bool;
+}
+
 pub struct EventLoop {
-    _reactor: uring::ReactorGuard,
+    /// 卸载时最先放下，见 [`EventLoop`] 的 `Drop`。
+    reactor: Option<uring::ReactorGuard>,
+    parking: Parking,
+    pollers: Vec<Rc<dyn Poller>>,
+}
+
+impl Drop for EventLoop {
+    /// 卸载 reactor 同步取消全部请求，登记表放下的 waker 让等着它们的任务排进运行队列；随后在线程
+    /// 局部存储还在时取消排队的任务。任务析构时唤醒的别的任务也在这里取消，不留到线程退出时
+    /// 访问已经析构的队列。
+    fn drop(&mut self) {
+        drop(self.reactor.take());
+        executor::cancel_queued_tasks();
+    }
 }
 
 impl EventLoop {
+    /// 不在任何核组里的事件循环：别的线程唤醒不了它，无事可等时以 [`EventLoopError::Stalled`]
+    /// 结束。
     pub fn new(config: &IoUringConfig) -> io::Result<Self> {
+        Self::with_parking(config, Parking::alone())
+    }
+
+    /// 作为 `member` 那个核的事件循环：发布本核的环供同组的核唤醒，进入内核等待之前停泊并复查。
+    pub fn join(config: &IoUringConfig, member: Member) -> io::Result<Self> {
+        let event_loop = Self::with_parking(config, Parking::from(member))?;
+        event_loop.parking.publish_ring()?;
+        Ok(event_loop)
+    }
+
+    fn with_parking(config: &IoUringConfig, parking: Parking) -> io::Result<Self> {
         Ok(Self {
-            _reactor: uring::install(config)?,
+            reactor: Some(uring::install(config)?),
+            parking,
+            pollers: Vec::new(),
         })
     }
 
-    /// 每轮只进入内核一次，本轮任务登记的 I/O 批量提交。本轮新唤醒的任务在同一轮内
-    /// 执行，所以读取任务唤醒写出任务后，一次请求-响应往返只需一次 enter。
+    pub fn core(&self) -> CoreId {
+        self.parking.core()
+    }
+
+    pub fn cores(&self) -> usize {
+        self.parking.cores()
+    }
+
+    pub(crate) fn add_poller(&mut self, poller: Rc<dyn Poller>) {
+        self.pollers.push(poller);
+    }
+
+    /// 每轮只进入内核一次，本轮任务登记的 I/O 与发往别的核的唤醒批量提交。本轮新唤醒的任务
+    /// 在同一轮内执行，所以读取任务唤醒写出任务后，一次请求-响应往返只需一次 enter。
+    ///
+    /// 有 poller 时，根 future 完成的那一轮也照常结束：本轮写进共享内存的数据的唤醒提交之后才
+    /// 返回，poller 积压的工作留到下一次 `block_on`。停止标志置位之后，从内核返回时以
+    /// [`EventLoopError::Stopped`] 结束。
     pub fn block_on<F>(&mut self, future: F) -> Result<F::Output, EventLoopError>
     where
         F: Future + 'static,
@@ -48,14 +112,19 @@ impl EventLoop {
         executor::spawn(async move { sink.set(Some(future.await)) }).detach();
 
         loop {
+            for poller in &self.pollers {
+                poller.poll();
+            }
             executor::requeue_yielded_tasks();
             executor::run_ready_tasks();
             if let Some(output) = output.take() {
+                if !self.pollers.is_empty() {
+                    self.enter_kernel(Wait::Never)?;
+                }
                 return Ok(output);
             }
 
             timers::wake_expired(Instant::now());
-
             let max_wait = match (
                 executor::has_tasks_for_next_round(),
                 timers::next_deadline(),
@@ -64,7 +133,31 @@ impl EventLoop {
                 (false, Some(deadline)) => Wait::Until(deadline),
                 (false, None) => Wait::Indefinitely,
             };
-            uring::drive(max_wait)?;
+            self.enter_kernel(max_wait)?;
+            if self.parking.stopping() {
+                return Err(EventLoopError::Stopped);
+            }
         }
+    }
+
+    /// 轮末进入内核，至多等 `max_wait`：先认领 poller 交出的核；要阻塞时先停泊并复查，停止标志
+    /// 已经置位或者 poller 有工作时不阻塞。
+    fn enter_kernel(&self, max_wait: Wait) -> Result<(), EventLoopError> {
+        for poller in &self.pollers {
+            poller.wake_peers(&mut |peer| self.parking.claim(peer));
+        }
+        let blocks = !matches!(max_wait, Wait::Never);
+        let max_wait = if blocks
+            && !self
+                .parking
+                .park(|| self.pollers.iter().any(|poller| poller.has_work()))
+        {
+            Wait::Never
+        } else {
+            max_wait
+        };
+        let driven = uring::drive(max_wait);
+        self.parking.unpark();
+        Ok(driven?)
     }
 }

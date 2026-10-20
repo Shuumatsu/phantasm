@@ -3,7 +3,7 @@ name = "phantasm"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.98"
-description = "单线程 io_uring 异步 KV 服务器"
+description = "每核一线程的 io_uring 异步 KV 服务器"
 
 [lib]
 name = "phantasm"
@@ -22,7 +22,7 @@ foldhash = "0.2"
 thiserror = "2.0"
 async-task = "4.7"
 tracing = "0.1"
-io-uring = "0.7"
+io-uring = "0.7.15"
 slab = "0.4"
 pin-project-lite = "0.2"
 socket2 = { version = "0.6", features = ["all"] }
@@ -31,10 +31,12 @@ clap = { version = "4.6", features = ["derive"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 anyhow = "1.0"
 
-# RefCell 借用跨越 await 只会在运行时随机 panic，这两条 lint 把它变成编译错误。
+# RefCell 借用跨越 await 只会在运行时随机 panic，这三条 lint 把它变成编译错误；内含借用的
+# 类型列在 clippy.toml。
 [lints.clippy]
 await_holding_refcell_ref = "deny"
 await_holding_lock = "deny"
+await_holding_invalid_type = "deny"
 
 [dev-dependencies]
 rstest = "0.27"
@@ -51,3 +53,7 @@ debug = 1            # 保留行号，便于 perf 火焰图
 lto = "fat"
 codegen-units = 1
 debug = 1
+
+[[bench]]
+name = "kv_load"
+harness = false

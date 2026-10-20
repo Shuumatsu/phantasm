@@ -2,24 +2,50 @@ use std::any::Any;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::io;
+use std::mem;
+use std::os::fd::{AsRawFd, BorrowedFd};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::task::Waker;
 use std::time::Instant;
 
-use io_uring::types::{SubmitArgs, Timespec};
-use io_uring::{IoUring, cqueue, opcode, squeue};
+use io_uring::types::{CancelBuilder, SubmitArgs, Timespec};
+use io_uring::{EnterFlags, IoUring, cqueue, opcode, squeue};
 
 use super::completion::Completion;
 use super::multi_shot::{Delivered, MultiShot, MultiShotEvent, MultiShotShared, ResultKind};
 use super::operation_table::{
-    CompletionTarget, Operation, OperationId, OperationState, OperationTable, UNTRACKED,
+    Completer, CompletionTarget, Operation, OperationId, OperationState, OperationTable, UNTRACKED,
+    completer,
 };
 use super::provided_buffers::{PROVIDED_BUFFER_GROUP, ProvidedBufferLease, ProvidedBufferPool};
 use super::single_shot::{SingleShot, SingleShotShared, StableResources};
-use crate::config::IoUringConfig;
+use super::wake::{self, Rings};
 
 thread_local! {
     static REACTOR: RefCell<Option<Reactor>> = const { RefCell::new(None) };
+}
+
+/// 一个 reactor 的环与 provided buffer 池的尺寸。
+#[derive(Debug, Clone)]
+pub struct IoUringConfig {
+    pub submission_queue_entries: u32,
+    /// 多发操作的 CQE 远多于 SQE，必须显著大于提交队列。
+    pub completion_queue_entries: u32,
+    /// 内核要求是 2 的幂，且不超过 32768。
+    pub provided_buffer_count: u16,
+    pub provided_buffer_size: usize,
+}
+
+impl Default for IoUringConfig {
+    fn default() -> Self {
+        Self {
+            submission_queue_entries: 1024,
+            completion_queue_entries: 8192,
+            provided_buffer_count: 256,
+            provided_buffer_size: 16 * 1024,
+        }
+    }
 }
 
 pub(crate) fn install(config: &IoUringConfig) -> io::Result<ReactorGuard> {
@@ -35,7 +61,9 @@ pub(crate) struct ReactorGuard;
 
 impl Drop for ReactorGuard {
     fn drop(&mut self) {
-        REACTOR.with_borrow_mut(|slot| *slot = None);
+        // 在借用之外析构：登记表释放的资源可能请求取消，那时 reactor 已经卸载。
+        let reactor = REACTOR.with_borrow_mut(Option::take);
+        drop(reactor);
     }
 }
 
@@ -95,6 +123,31 @@ fn cancellation(id: OperationId) -> squeue::Entry {
         .user_data(UNTRACKED)
 }
 
+/// 加入一组核：在 `rings` 里发布本核环的副本，供别的核投递唤醒；此后没有登记的操作时也可以阻塞，
+/// 等别的核唤醒。
+pub(crate) fn join(rings: Arc<Rings>, core: usize) -> io::Result<()> {
+    with_reactor(|reactor| {
+        assert!(reactor.rings.is_none(), "本核只加入一组核");
+        // SAFETY: 环在借用期间保持打开。
+        let ring =
+            unsafe { BorrowedFd::borrow_raw(reactor.ring.as_raw_fd()) }.try_clone_to_owned()?;
+        rings.publish(core, ring);
+        reactor.rings = Some(rings);
+        Ok(())
+    })
+}
+
+/// 唤醒同组的 `core` 号核，随本核下一次进入内核提交；SQ 满时按序留到之后提交。暂时失败
+/// （`ENOMEM`、`EAGAIN`）的唤醒由 reactor 重发，别的失败由 [`drive`] 报告。
+pub(crate) fn submit_wake(core: usize) {
+    let core = wake::core_number(core);
+    with_reactor(|reactor| {
+        reactor
+            .pending_submissions
+            .push_back(PendingSubmission::Wake { core });
+    });
+}
+
 pub(crate) async fn wait_for_provided_buffer_admission() {
     let pool = with_reactor(|reactor| Rc::clone(&reactor.provided_buffers));
     pool.wait_for_admission().await;
@@ -118,14 +171,18 @@ pub(crate) enum DriveError {
     NothingToWaitFor,
     #[error("io_uring_enter 失败：{0}")]
     Io(#[from] io::Error),
+    #[error("唤醒核 {core} 失败：{error}")]
+    Wake { core: usize, error: io::Error },
 }
 
+/// 收割完本次进入内核得到的全部完成事件之后，才报告其中第一个失败的唤醒。
 pub(crate) fn drive(max_wait: Wait) -> Result<(), DriveError> {
     with_reactor(|reactor| reactor.publish_and_enter(max_wait))?;
-    while let Some(effects) = with_reactor(Reactor::reap_one) {
+    let mut failed_wake = None;
+    while let Some(effects) = with_reactor(|reactor| reactor.reap_one(&mut failed_wake)) {
         effects.apply();
     }
-    Ok(())
+    failed_wake.map_or(Ok(()), Err)
 }
 
 pub fn tracked_operation_count() -> usize {
@@ -149,17 +206,23 @@ struct Reactor {
     operations: OperationTable,
     /// 按提交次序排列。取消请求只为已经发布的操作生成，所以目标总是先于它的取消进入 SQ。
     pending_submissions: VecDeque<PendingSubmission>,
-    /// 必须排在 `ring` 之后：字段按声明顺序 drop，环先关闭、内核不再写入，buffer
-    /// 内存才能释放。
+    /// 本核所在的那组核的环，唤醒按核号投进其中；加入之后，没有登记的操作时别的核的唤醒也值得等。
+    /// 排在 `ring` 之后析构：SQ 里还没提交的唤醒随环一起放下，之后才关闭它们指向的环。
+    rings: Option<Arc<Rings>>,
+    /// 内核按描述符环取用的 buffer 内存。析构时先从环上注销（见 `Drop`），之后才释放。
     provided_buffers: Rc<ProvidedBufferPool>,
 }
 
-/// 只记次序与身份，SQE 留在登记表里。发布时按完整身份核对登记表，对不上说明目标已经
-/// 结束，跳过。
+/// 按提交次序排队的一项。操作与取消只记身份，SQE 留在登记表里，发布时按完整身份核对登记表，
+/// 对不上说明目标已经结束，跳过；唤醒不进登记表，发布时按核号取目标环。
 #[derive(Clone, Copy)]
 enum PendingSubmission {
     Operation(OperationId),
     Cancellation(OperationId),
+    /// 唤醒同组的别的核。
+    Wake {
+        core: u32,
+    },
 }
 
 /// 一条 CQE 的效果，在 reactor 的借用结束之后执行。
@@ -208,7 +271,7 @@ impl Reactor {
             config.provided_buffer_count,
             config.provided_buffer_size,
         )?);
-        // SAFETY: 描述符环归 `provided_buffers` 所有，而字段顺序保证它比环活得久。
+        // SAFETY: 描述符环归 `provided_buffers` 所有，析构时先注销再释放（见 `Drop`）。
         unsafe {
             ring.submitter().register_buf_ring_with_flags(
                 provided_buffers.ring_address(),
@@ -222,6 +285,7 @@ impl Reactor {
             ring,
             operations: OperationTable::new(),
             pending_submissions: VecDeque::new(),
+            rings: None,
             provided_buffers,
         })
     }
@@ -257,7 +321,10 @@ impl Reactor {
             // 内核看不见待发布队列，留在里面的请求可能正是唯一能立即完成的那个，
             // 阻塞会把它挡在内核之外。
             Wait::Never
-        } else if self.operations.is_empty() && matches!(max_wait, Wait::Indefinitely) {
+        } else if self.operations.is_empty()
+            && self.rings.is_none()
+            && matches!(max_wait, Wait::Indefinitely)
+        {
             return Err(DriveError::NothingToWaitFor);
         } else {
             // 装进 SQ 未必已被内核取走，但阻塞依然安全：每次 enter 都以 SQ 里的全部 SQE
@@ -273,6 +340,7 @@ impl Reactor {
             ring,
             operations,
             pending_submissions,
+            rings,
             ..
         } = self;
         let mut submission = ring.submission();
@@ -297,6 +365,18 @@ impl Reactor {
                     if operations.get(target).is_some()
                         && unsafe { submission.push(&cancellation(target)) }.is_err()
                     {
+                        return;
+                    }
+                }
+                PendingSubmission::Wake { core } => {
+                    let target = rings
+                        .as_deref()
+                        .and_then(|rings| rings.get(core as usize))
+                        .expect("唤醒的是同组里已经发布了环的核");
+                    let wake =
+                        wake::entry(target.as_raw_fd(), core).flags(squeue::Flags::SKIP_SUCCESS);
+                    // SAFETY: 唤醒不引用任何用户内存；目标环的副本存在 `rings` 里，活到环析构之后。
+                    if unsafe { submission.push(&wake) }.is_err() {
                         return;
                     }
                 }
@@ -330,7 +410,8 @@ impl Reactor {
         }
     }
 
-    fn reap_one(&mut self) -> Option<CompletionEffects> {
+    /// 本核的唤醒失败不进效果：暂时的重新排队，别的记进 `failed_wake`，只留第一个。
+    fn reap_one(&mut self, failed_wake: &mut Option<DriveError>) -> Option<CompletionEffects> {
         let event = self.ring.completion().next()?;
         let completion = Completion {
             result: event.result(),
@@ -345,8 +426,18 @@ impl Reactor {
             }),
             ..CompletionEffects::default()
         };
-        let Some(id) = OperationId::from_user_data(event.user_data()) else {
-            return Some(effects);
+        let id = match completer(event.user_data()) {
+            Completer::Operation(id) => id,
+            // 别的核的唤醒只为结束本核在内核里的等待，它们写下的数据由事件循环每轮轮询。
+            Completer::Wake { core } => {
+                if completion.result < 0
+                    && let Err(error) = self.wake_failed(core, completion.result)
+                {
+                    failed_wake.get_or_insert(error);
+                }
+                return Some(effects);
+            }
+            Completer::Untracked => return Some(effects),
         };
 
         let Some(operation) = self.operations.get(id) else {
@@ -379,6 +470,74 @@ impl Reactor {
         }
         Some(effects)
     }
+
+    /// 本核唤醒 `core` 号核失败，`result` 是负的 errno：暂时失败时重新排队，下一次进入内核时重发。
+    fn wake_failed(&mut self, core: u32, result: i32) -> Result<(), DriveError> {
+        match -result {
+            libc::ENOMEM | libc::EAGAIN => {
+                self.pending_submissions
+                    .push_back(PendingSubmission::Wake { core });
+                Ok(())
+            }
+            errno => Err(DriveError::Wake {
+                core: core as usize,
+                error: io::Error::from_raw_os_error(errno),
+            }),
+        }
+    }
+
+    /// 执行环上延后的完成：`DEFER_TASKRUN` 的环只在提交者带 GETEVENTS 进入内核时执行它们，每次进入
+    /// 只执行一部分，余下的仍以 `IORING_SQ_TASKRUN` 标出。
+    fn flush_deferred_completions(&mut self) {
+        // 每次进入至少执行一项，次数以登记的操作数为界，析构不会卡在这里。
+        for _ in 0..=self.operations.len() {
+            if !self.ring.submission().taskrun() {
+                return;
+            }
+            // SAFETY: 不提交任何条目：SQ 里还没提交的条目引用着即将释放的资源。不带扩展参数。
+            let entered = unsafe {
+                self.ring.submitter().enter::<libc::sigset_t>(
+                    0,
+                    0,
+                    EnterFlags::GETEVENTS.bits(),
+                    None,
+                )
+            };
+            if let Err(error) = entered
+                && error.kind() != io::ErrorKind::Interrupted
+            {
+                return;
+            }
+        }
+    }
+}
+
+impl Drop for Reactor {
+    /// 环的 fd 可能还有别的核持有的副本，关闭本核这一份未必结束环，已经提交的请求会随环存活，
+    /// 继续引用登记表里的缓冲与 socket、描述符环与 buffer 内存。所以先同步取消全部请求，再注销
+    /// 描述符环，字段随后按声明顺序析构、释放它们。
+    fn drop(&mut self) {
+        let cancelled = self
+            .ring
+            .submitter()
+            .register_sync_cancel(None, CancelBuilder::any());
+        if let Err(error) = cancelled
+            && error.raw_os_error() != Some(libc::ENOENT)
+        {
+            // 取消不了，内核就可能仍在引用这些资源：宁可泄漏也不释放。
+            mem::forget(mem::replace(&mut self.operations, OperationTable::new()));
+            mem::forget(Rc::clone(&self.provided_buffers));
+            return;
+        }
+        // 被取消的请求在延后的完成里结束，内核这才放下它们引用的文件；不冲出来，监听与连接就
+        // 一直开着。
+        self.flush_deferred_completions();
+        // 请求都已取消，不会再有人从描述符环取 buffer，注销失败也不妨碍释放。
+        let _ = self
+            .ring
+            .submitter()
+            .unregister_buf_ring(PROVIDED_BUFFER_GROUP);
+    }
 }
 
 #[cfg(test)]
@@ -387,24 +546,25 @@ mod tests {
     use std::future::Future;
     use std::io::{self, Read, Write};
     use std::net::{Ipv4Addr, SocketAddr};
-    use std::os::fd::AsRawFd;
+    use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
     use std::pin::pin;
     use std::rc::Rc;
     use std::sync::{Arc, mpsc};
     use std::task::{Context, Poll, Wake, Waker};
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
-    use io_uring::{opcode, types};
+    use io_uring::{IoUring, opcode, types};
     use socket2::{Domain, SockAddr, Socket, Type};
 
     use super::{
-        DriveError, MultiShot, OperationId, OperationState, PROVIDED_BUFFER_GROUP,
-        PendingSubmission, ResultKind, StableResources, Wait, drive, start_multi_shot,
-        start_single_shot, tracked_operation_count, with_reactor,
+        DriveError, IoUringConfig, MultiShot, OperationId, OperationState, PROVIDED_BUFFER_GROUP,
+        PendingSubmission, ResultKind, Rings, StableResources, Wait, drive, join, start_multi_shot,
+        start_single_shot, submit_wake, tracked_operation_count, with_reactor,
     };
-    use crate::config::IoUringConfig;
     use crate::runtime::executor::yield_now;
+    use crate::runtime::uring::operation_table::wake_user_data;
+    use crate::runtime::uring::testing::not_a_ring;
     use crate::runtime::{EventLoop, EventLoopError};
 
     fn event_loop() -> EventLoop {
@@ -453,6 +613,34 @@ mod tests {
     fn start_nop() -> super::SingleShot<()> {
         // SAFETY: Nop 不引用任何内存或 fd。
         unsafe { start_single_shot(opcode::Nop::new().build(), ()) }
+    }
+
+    /// 本核以 `core` 号加入一组 `cores` 个核，返回这组核的环。
+    fn join_group(cores: usize, core: usize) -> Arc<Rings> {
+        let rings = Arc::new(Rings::new(cores));
+        join(Arc::clone(&rings), core).unwrap();
+        rings
+    }
+
+    /// 别的核的替身环：不延后完成事件，唤醒随发送方的提交直接可见。
+    fn stand_in_ring() -> (IoUring, OwnedFd) {
+        let ring = IoUring::new(8).unwrap();
+        // SAFETY: 环在借用期间保持打开。
+        let duplicate = unsafe { BorrowedFd::borrow_raw(ring.as_raw_fd()) }
+            .try_clone_to_owned()
+            .unwrap();
+        (ring, duplicate)
+    }
+
+    /// 只由随操作保留的租约持有的多发接收，返回操作的句柄与 socket 对端。
+    fn receive_multi_on_socket_pair() -> (MultiShot, Socket) {
+        let (local, peer) = socket_pair();
+        let local = Rc::new(local);
+        let entry = opcode::RecvMulti::new(file_descriptor(&local), PROVIDED_BUFFER_GROUP).build();
+        // SAFETY: 数据只落进 provided buffer 池；fd 由随操作保留的租约保持打开；非负结果是字节数。
+        let operation =
+            unsafe { start_multi_shot(entry, ResultKind::ByteCount, usize::MAX, local) };
+        (operation, peer)
     }
 
     thread_local! {
@@ -543,7 +731,7 @@ mod tests {
 
         let _event_loop = EventLoop::new(&config).unwrap();
         let _accepts: Vec<_> = silent.iter().map(accept_multi).collect();
-        drive(Wait::Indefinitely).expect("drive 失败");
+        drive(Wait::Indefinitely).unwrap();
         let _ = returned.send(());
 
         assert!(
@@ -877,5 +1065,102 @@ mod tests {
             .unwrap();
 
         assert_eq!(tracked_operation_count(), 0);
+    }
+
+    #[test]
+    fn a_peer_wake_bypasses_the_operation_table() {
+        let _event_loop = event_loop();
+        let _rings = join_group(4, 3);
+        submit_wake(3);
+
+        drive(Wait::Indefinitely).expect("唤醒结束了内核里的等待");
+        assert_eq!(tracked_operation_count(), 0, "唤醒不进操作表");
+    }
+
+    #[test]
+    fn a_failed_wake_is_reported_with_its_target() {
+        let _event_loop = event_loop();
+        let rings = join_group(6, 0);
+        rings.publish(5, not_a_ring());
+        submit_wake(5);
+
+        let error = drive(Wait::Never).expect_err("唤醒失败");
+        assert!(
+            matches!(
+                &error,
+                DriveError::Wake { core: 5, error } if error.raw_os_error() == Some(libc::EBADFD)
+            ),
+            "失败的唤醒带着被唤醒的核号与错误码报告：{error}"
+        );
+        assert_eq!(tracked_operation_count(), 0);
+    }
+
+    #[test]
+    fn a_wake_that_failed_for_lack_of_memory_is_resubmitted() {
+        let (mut peer_ring, duplicate) = stand_in_ring();
+        let _event_loop = event_loop();
+        let rings = join_group(2, 0);
+        rings.publish(1, duplicate);
+
+        // 内核报告唤醒 1 号核缺内存失败。
+        with_reactor(|reactor| reactor.wake_failed(1, -libc::ENOMEM)).unwrap();
+        drive(Wait::Never).unwrap();
+        assert_eq!(peer_ring.completion().count(), 1, "暂时失败的唤醒重发");
+        drive(Wait::Never).unwrap();
+        assert_eq!(peer_ring.completion().count(), 0, "重发成功之后不再重发");
+    }
+
+    #[test]
+    fn a_joined_ring_may_wait_without_operations() {
+        let _event_loop = event_loop();
+        assert!(
+            matches!(drive(Wait::Indefinitely), Err(DriveError::NothingToWaitFor)),
+            "加入一组核之前，没有登记的操作就无事可等"
+        );
+
+        let rings = join_group(1, 0);
+        let shared = rings.get(0).unwrap().try_clone_to_owned().unwrap();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            let mut ring = IoUring::new(4).unwrap();
+            let entry =
+                opcode::MsgRingData::new(types::Fd(shared.as_raw_fd()), 0, wake_user_data(0), None)
+                    .build();
+            // SAFETY: 唤醒不引用用户内存；目标 fd 在提交期间保持打开。
+            unsafe { ring.submission().push(&entry) }.unwrap();
+            ring.submit_and_wait(1).unwrap();
+        });
+
+        let started = Instant::now();
+        drive(Wait::Indefinitely).expect("加入之后，别的核的唤醒也值得等，且不是本核的唤醒失败");
+        assert!(
+            started.elapsed() >= Duration::from_millis(40),
+            "等到了别的线程的唤醒才返回"
+        );
+    }
+
+    #[test]
+    fn a_dropped_reactor_ends_its_operations_even_if_its_ring_is_shared() {
+        let event_loop = event_loop();
+        let rings = join_group(1, 0);
+        // 多于内核每次进入执行的延后完成，析构要反复冲出。
+        let (receives, peers): (Vec<_>, Vec<_>) =
+            (0..64).map(|_| receive_multi_on_socket_pair()).unzip();
+        drive(Wait::Never).unwrap();
+        assert_eq!(tracked_operation_count(), 64, "接收都已提交给内核");
+
+        drop(event_loop);
+        drop(receives);
+        for peer in &peers {
+            peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            assert_eq!(
+                (&*peer)
+                    .read(&mut [0; 1])
+                    .expect("本端关闭之后对端读到 EOF"),
+                0,
+                "环仍有别的副本，析构的 reactor 也要结束内核里的请求，socket 才能关闭"
+            );
+        }
+        drop(rings);
     }
 }

@@ -1,92 +1,118 @@
-//! 一个 shard 拥有的数据及其上的操作：键值存储与 `BLPOP` 的等待登记。
+//! 本核的 engine：单元以准入作用域执行，阻塞弹出以句柄等待。
 //!
-//! 每个操作同步完成：不等待，不调用 engine 之外的代码，产生的事件以值返回。等待、期限、
-//! 对端离开的检测，以及把事件送到等待方，属于上层；所以这里没有 waker 与定时器，不读取
-//! 时钟，不引用运行时。
+//! 作用域先给出访问集，再按调用顺序记下操作，访问集之外的操作被拒绝。离开时取得 engine 的
+//! 一次借用，本核单元的操作都在这次借用之内执行：取结果时逐个执行，尚未取结果的在结果析构时
+//! 执行，随后单元新建的列表交给等待者，借用放回。离开之前析构作用域即放弃准入，记下的操作
+//! 一个也不执行。
 //!
-//! 只认识键、值与其上的操作，不认识命令名与 RESP。
+//! 内部分为协调与 shard 两部分：shard 拥有键值存储与等待者；协调持有在途表，没有当场完成的
+//! 单元各占一个条目，结局经由条目交给句柄并以 waker 通知。门面的每个方法都在一次借用之内
+//! 完成状态转移；本核单元的这次借用随 [`Outcomes`] 交给调用方，所以 [`Departed`] 与
+//! [`Outcomes`] 都不能跨越 await 持有。轮询换下的与句柄取走结局或析构时取下的 waker 在借用
+//! 之外析构，完成的句柄在借用之外唤醒。
+//!
+//! 协调按操作的键路由：键都在本核的单元同步完成；其余单元离开时每个远端 shard 的操作合成一条
+//! `Admit`，本核的片当场执行，各片结果随 `Granted` 回来后按调用顺序交给句柄。键在远端的阻塞
+//! 弹出在所属的 shard 上加入等待者；撤销经 `Revoke` 往返，交接的元素随 `Delivery` 送回本核。
+//! 句柄取走结局或析构之后条目转为无主，预期的消息到齐后回收。
+//!
+//! 期限与对端离开的检测属于上层，这里不读取时钟。只认识键、值与其上的操作，不认识命令名与
+//! RESP。
 
-mod store;
-mod value;
-mod waiters;
+mod access;
+mod coordination;
+mod handle;
+mod operation;
+mod outcomes;
+mod recorded;
+mod scope;
+mod shard;
+#[cfg(test)]
+pub(crate) mod testing;
 
-use bytes::Bytes;
+use std::cell::RefCell;
+use std::rc::Rc;
 
-pub use store::{KeyValueStore, WrongType};
-use waiters::ListWaiters;
-pub use waiters::{Delivery, WaitId};
+use smallvec::smallvec;
 
-/// 接收者 `T` 对 engine 不透明，只在登记结束时交还：随交付，或作为撤销的结果。
-#[derive(Debug)]
-pub struct Engine<T> {
-    store: KeyValueStore,
-    waiters: ListWaiters<T>,
+pub use access::{Access, AccessError};
+use coordination::{Effects, PopStart, State};
+pub use coordination::{Message, shard_of};
+pub use handle::Handle;
+use operation::Outcome;
+pub use operation::{Elements, Operations};
+pub use outcomes::Outcomes;
+pub use scope::{Departed, Scope};
+pub use shard::WrongType;
+
+use crate::runtime::cores::CoreId;
+use crate::runtime::mailbox::Mailbox;
+
+/// 本核的 engine 门面。
+pub struct Engine {
+    state: RefCell<State>,
 }
 
-pub enum PopOrWait<T> {
-    /// 弹出的元素，或 key 不是列表；接收者没有登记，交还调用方。
-    Immediate(Result<Bytes, WrongType>, T),
-    Waiting(WaitId),
-}
-
-/// 按交接先后排列。
-#[must_use = "每个交付的接收者都要得到回复"]
-#[derive(Debug)]
-pub struct Deliveries<T>(Vec<Delivery<T>>);
-
-impl<T> IntoIterator for Deliveries<T> {
-    type Item = Delivery<T>;
-    type IntoIter = std::vec::IntoIter<Delivery<T>>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.0.into_iter()
-    }
-}
-
-impl<T> Engine<T> {
+impl Engine {
+    /// 单核部署：路由恒为本核。
     pub fn new() -> Self {
         Self {
-            store: KeyValueStore::new(),
-            waiters: ListWaiters::new(),
+            state: RefCell::new(State::new()),
         }
     }
 
-    /// 原子单元是单条命令或整个事务。
-    ///
-    /// 新建列表要等整个单元结束才交给等待者：单元先追加、再弹出同一列表时，自己的
-    /// 弹出必须先拿到元素。
-    pub fn atomically<R>(
-        &mut self,
-        run: impl FnOnce(&mut KeyValueStore) -> R,
-    ) -> (R, Deliveries<T>) {
-        let result = run(&mut self.store);
-
-        let created = self.store.take_created_lists();
-        let mut deliveries = Vec::new();
-        // 同一单元里"建、删、再建"会记两次；交接幂等，无需去重。
-        for key in &created {
-            self.waiters.hand_off(key, &mut self.store, &mut deliveries);
-        }
-        self.store.recycle_created_lists(created);
-        (result, Deliveries(deliveries))
-    }
-
-    /// 判空与登记在同一步，此后新建的列表一定交接给它。弹出不会新建列表，所以没有交付。
-    pub fn pop_front_or_wait(&mut self, key: &[u8], receiver: T) -> PopOrWait<T> {
-        match self.store.pop_front(key) {
-            Ok(None) => PopOrWait::Waiting(self.waiters.register(key, receiver)),
-            Ok(Some(element)) => PopOrWait::Immediate(Ok(element), receiver),
-            Err(error) => PopOrWait::Immediate(Err(error), receiver),
+    /// 多核部署中的一个核：键按 [`shard_of`] 路由，远端 shard 的操作经邮箱往返；核号与核数
+    /// 取自邮箱。
+    pub fn with_mailbox(mailbox: Rc<dyn Mailbox<Message>>) -> Self {
+        Self {
+            state: RefCell::new(State::with_mailbox(mailbox)),
         }
     }
 
-    /// 等待者已由交接结束时返回 `None`。接收者由调用方在 engine 的借用之外析构。
-    pub fn revoke(&mut self, id: WaitId) -> Option<T> {
-        self.waiters.revoke(id)
+    /// 立即返回准入作用域。
+    #[inline(always)]
+    pub fn admit<'k>(&self, access: Access<'k>) -> Scope<'_, 'k> {
+        Scope::new(self, access)
+    }
+
+    /// 按单 shard 单元执行：弹出，或者在同一步加入等待者，随即离开；此后新建的列表一定交接
+    /// 给它。
+    // 不内联进请求的处理：阻塞弹出连同键在远端时的 `Admit` 不在热路径上，内联进去会打乱 GET、
+    // SET 那一支的寄存器分配与栈帧布局。
+    #[inline(never)]
+    pub fn pop_front_or_wait(&self, key: &[u8]) -> Departed<'_, 'static> {
+        let start = self.state.borrow_mut().pop_front_or_wait(key);
+        match start {
+            PopStart::Popped(popped) => {
+                let outcome = Outcome::PopFront(popped.map(Some));
+                Departed::Complete(Outcomes::owned(smallvec![outcome]))
+            }
+            PopStart::Pending(address) => Departed::Pending(Handle::new(self, address)),
+        }
+    }
+
+    /// 处理别的核经邮箱发来的一条消息；每个发送核的消息按它发出的次序逐条交来。完成的句柄在
+    /// 借用之外唤醒。
+    pub fn receive(&self, from: CoreId, message: Message) {
+        self.transition(|state| ((), state.receive(from, message)));
+    }
+
+    /// 在一次借用之内完成状态转移，放回借用之后再施加它交回的效果。
+    fn transition<R>(&self, step: impl FnOnce(&mut State) -> (R, Effects)) -> R {
+        let mut state = self.state.borrow_mut();
+        let (result, effects) = step(&mut state);
+        effects.apply_after_releasing(state);
+        result
+    }
+
+    /// 在途表为空，shard 上没有等待者。
+    #[cfg(test)]
+    pub(crate) fn is_quiescent(&self) -> bool {
+        self.state.borrow().is_quiescent()
     }
 }
 
-impl<T> Default for Engine<T> {
+impl Default for Engine {
     fn default() -> Self {
         Self::new()
     }
@@ -94,216 +120,231 @@ impl<T> Default for Engine<T> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{HashMap, VecDeque};
+    use std::rc::Rc;
+    use std::sync::Arc;
+    use std::task::Waker;
 
-    use bytes::Bytes;
-    use proptest::prelude::*;
-
-    use super::{Delivery, Engine, PopOrWait, WaitId, WrongType};
-
-    fn wait(engine: &mut Engine<u32>, key: &[u8], receiver: u32) -> WaitId {
-        match engine.pop_front_or_wait(key, receiver) {
-            PopOrWait::Waiting(id) => id,
-            PopOrWait::Immediate(..) => panic!("列表应当为空"),
-        }
-    }
-
-    fn push(engine: &mut Engine<u32>, key: &[u8], elements: &[&[u8]]) -> Vec<Delivery<u32>> {
-        let (_, deliveries) = engine.atomically(|store| store.push_back(key, elements).unwrap());
-        deliveries.into_iter().collect()
-    }
-
-    fn delivery(receiver: u32, key: &'static [u8], element: &'static [u8]) -> Delivery<u32> {
-        Delivery {
-            receiver,
-            key: Bytes::from_static(key),
-            element: Bytes::from_static(element),
-        }
-    }
+    use super::testing::{
+        Reentry, complete, flagged, get, poll, pop, popped, push, reentering, wait,
+    };
+    use super::{Access, Departed, Elements, Engine, Operations, WrongType};
 
     #[test]
     fn a_hand_off_follows_registration_order_and_leaves_the_rest_waiting() {
-        let mut engine = Engine::new();
-        for receiver in 1..=3 {
-            wait(&mut engine, b"list", receiver);
-        }
+        let engine = Engine::new();
+        let mut waiters: Vec<_> = (0..3).map(|_| wait(&engine, b"list")).collect();
+        let flags: Vec<_> = waiters.iter_mut().map(flagged).collect();
 
-        assert_eq!(
-            push(&mut engine, b"list", &[b"a", b"b"]),
-            [delivery(1, b"list", b"a"), delivery(2, b"list", b"b")]
-        );
-        assert_eq!(
-            push(&mut engine, b"list", &[b"c", b"d"]),
-            [delivery(3, b"list", b"c")]
-        );
-        assert!(matches!(
-            engine.pop_front_or_wait(b"list", 4),
-            PopOrWait::Immediate(Ok(element), 4) if element == "d"
-        ));
+        push(&engine, b"list", &[b"a", b"b"]);
+        assert!(flags[0].is_set() && flags[1].is_set());
+        assert!(!flags[2].is_set(), "元素只够前两个等待者");
+        assert_eq!(popped(&mut waiters[0]).as_deref(), Some(&b"a"[..]));
+        assert_eq!(popped(&mut waiters[1]).as_deref(), Some(&b"b"[..]));
+        assert!(poll(&mut waiters[2], &Waker::from(Arc::clone(&flags[2]))).is_pending());
+
+        push(&engine, b"list", &[b"c", b"d"]);
+        assert!(flags[2].is_set());
+        assert_eq!(popped(&mut waiters[2]).as_deref(), Some(&b"c"[..]));
+        assert_eq!(pop(&engine, b"list").unwrap().as_deref(), Some(&b"d"[..]));
+        drop(waiters);
+        assert!(engine.is_quiescent());
     }
 
     #[test]
     fn a_unit_pops_its_own_push_before_waiters_do() {
-        let mut engine = Engine::new();
-        let id = wait(&mut engine, b"list", 1);
+        let engine = Engine::new();
+        let mut waiter = wait(&engine, b"list");
+        let flag = flagged(&mut waiter);
 
-        let (popped, deliveries) = engine.atomically(|store| {
-            store.push_back(b"list", &[b"a"]).unwrap();
-            store.pop_front(b"list").unwrap()
-        });
-        assert_eq!(popped.as_deref(), Some(&b"a"[..]));
-        assert_eq!(deliveries.into_iter().count(), 0);
-        assert_eq!(
-            engine.revoke(id),
-            Some(1),
+        let mut access = Access::default();
+        access.write(b"list");
+        access.write(b"list");
+        let mut scope = engine.admit(access);
+        scope
+            .push_back(b"list", Elements::Borrowed(&[b"a"]))
+            .unwrap();
+        scope.pop_front(b"list").unwrap();
+        let mut outcomes = complete(scope.depart());
+        assert_eq!(outcomes.pushed(), Ok(1));
+        assert_eq!(outcomes.popped().unwrap().as_deref(), Some(&b"a"[..]));
+        drop(outcomes);
+
+        assert!(!flag.is_set());
+        assert!(
+            poll(&mut waiter, Waker::noop()).is_pending(),
             "元素已被单元自己取走，等待者仍在等"
         );
     }
 
     #[test]
     fn a_list_recreated_within_one_unit_still_reaches_the_waiter() {
-        let mut engine = Engine::new();
-        wait(&mut engine, b"list", 1);
+        let engine = Engine::new();
+        let mut waiter = wait(&engine, b"list");
 
-        let ((), deliveries) = engine.atomically(|store| {
-            store.push_back(b"list", &[b"a"]).unwrap();
-            store.pop_front(b"list").unwrap();
-            store.push_back(b"list", &[b"b"]).unwrap();
-        });
-        assert_eq!(
-            deliveries.into_iter().collect::<Vec<_>>(),
-            [delivery(1, b"list", b"b")]
-        );
+        let mut access = Access::default();
+        access.write(b"list");
+        let mut scope = engine.admit(access);
+        scope
+            .push_back(b"list", Elements::Borrowed(&[b"a"]))
+            .unwrap();
+        scope.pop_front(b"list").unwrap();
+        scope
+            .push_back(b"list", Elements::Borrowed(&[b"b"]))
+            .unwrap();
+        let mut outcomes = complete(scope.depart());
+        assert_eq!(outcomes.pushed(), Ok(1));
+        assert_eq!(outcomes.popped().unwrap().as_deref(), Some(&b"a"[..]));
+        assert_eq!(outcomes.pushed(), Ok(1));
+        drop(outcomes);
+
+        assert_eq!(popped(&mut waiter).as_deref(), Some(&b"b"[..]));
+        assert!(engine.is_quiescent());
     }
 
     #[test]
     fn a_waiter_keeps_waiting_when_the_key_is_no_longer_a_list() {
-        let mut engine = Engine::new();
-        let id = wait(&mut engine, b"key", 1);
+        let engine = Engine::new();
+        let mut waiter = wait(&engine, b"key");
 
-        let ((), deliveries) = engine.atomically(|store| {
-            store.push_back(b"key", &[b"a"]).unwrap();
-            store.set(b"key", b"string");
-        });
-        assert_eq!(deliveries.into_iter().count(), 0);
-        assert!(matches!(
-            engine.pop_front_or_wait(b"key", 2),
-            PopOrWait::Immediate(Err(WrongType), 2)
-        ));
-        assert_eq!(engine.revoke(id), Some(1));
+        let mut access = Access::default();
+        access.write(b"key");
+        let mut scope = engine.admit(access);
+        scope
+            .push_back(b"key", Elements::Borrowed(&[b"a"]))
+            .unwrap();
+        scope.set(b"key", b"string").unwrap();
+        drop(scope.depart());
+
+        assert!(poll(&mut waiter, Waker::noop()).is_pending());
+        let Departed::Complete(mut outcomes) = engine.pop_front_or_wait(b"key") else {
+            panic!("键不是列表时不加入等待者")
+        };
+        assert_eq!(outcomes.popped(), Err(WrongType));
     }
 
     #[test]
-    fn a_waiter_ends_exactly_once() {
-        let mut engine = Engine::new();
-        let handed_off = wait(&mut engine, b"list", 1);
-        push(&mut engine, b"list", &[b"a"]);
-        assert_eq!(engine.revoke(handed_off), None, "交接已经结束了它");
+    fn a_revocation_after_the_hand_off_still_yields_the_element() {
+        let engine = Engine::new();
+        let mut waiter = wait(&engine, b"list");
+        push(&engine, b"list", &[b"a"]);
 
-        let revoked = wait(&mut engine, b"list", 2);
-        assert_eq!(engine.revoke(revoked), Some(2));
-        assert_eq!(engine.revoke(revoked), None);
+        waiter.revoke();
+        assert_eq!(popped(&mut waiter).as_deref(), Some(&b"a"[..]));
+        assert!(engine.is_quiescent());
+    }
 
-        let reusing_the_slot = wait(&mut engine, b"list", 3);
-        assert_eq!(engine.revoke(revoked), None, "槽位复用之后旧的身份不再匹配");
+    #[test]
+    fn a_revoked_wait_completes_empty() {
+        let engine = Engine::new();
+        let mut waiter = wait(&engine, b"list");
+        let flag = flagged(&mut waiter);
+
+        waiter.revoke();
+        assert!(!flag.is_set(), "撤销本身不唤醒，结果由之后的轮询取得");
+        assert_eq!(popped(&mut waiter), None);
+        assert!(engine.is_quiescent());
+
+        push(&engine, b"list", &[b"a"]);
         assert_eq!(
-            push(&mut engine, b"list", &[b"b"]),
-            [delivery(3, b"list", b"b")]
+            pop(&engine, b"list").unwrap().as_deref(),
+            Some(&b"a"[..]),
+            "撤销之后的元素留在列表里"
         );
-        assert_eq!(engine.revoke(reusing_the_slot), None);
     }
 
-    #[derive(Debug, Clone)]
-    enum Step {
-        Wait { key: usize },
-        Revoke { nth: usize },
-        Push { key: usize, count: usize },
+    #[test]
+    fn a_dropped_handle_leaves_the_queue() {
+        let engine = Engine::new();
+        let abandoned = wait(&engine, b"list");
+        let mut waiter = wait(&engine, b"list");
+        drop(abandoned);
+
+        push(&engine, b"list", &[b"a"]);
+        assert_eq!(popped(&mut waiter).as_deref(), Some(&b"a"[..]));
+        assert!(engine.is_quiescent());
+
+        let handed_off = wait(&engine, b"list");
+        push(&engine, b"list", &[b"b"]);
+        drop(handed_off);
+        assert!(engine.is_quiescent(), "交接之后析构句柄，元素随之丢弃");
+        assert_eq!(pop(&engine, b"list"), Ok(None));
     }
 
-    const KEYS: [&[u8]; 3] = [b"a", b"b", b"c"];
+    #[test]
+    fn a_scope_dropped_before_departing_executes_nothing() {
+        let engine = Engine::new();
+        let mut waiter = wait(&engine, b"list");
 
-    fn step() -> impl Strategy<Value = Step> {
-        prop_oneof![
-            3 => (0..KEYS.len()).prop_map(|key| Step::Wait { key }),
-            2 => any::<usize>().prop_map(|nth| Step::Revoke { nth }),
-            2 => (0..KEYS.len(), 1..4usize).prop_map(|(key, count)| Step::Push { key, count }),
-        ]
+        let mut access = Access::default();
+        access.write(b"key");
+        access.write(b"list");
+        let mut scope = engine.admit(access);
+        scope.set(b"key", b"value").unwrap();
+        scope
+            .push_back(b"list", Elements::Borrowed(&[b"a"]))
+            .unwrap();
+        drop(scope);
+
+        assert_eq!(get(&engine, b"key"), None);
+        assert!(poll(&mut waiter, Waker::noop()).is_pending());
     }
 
-    /// 每个 key 上要么只有元素、要么只有等待者：有元素时 `BLPOP` 不登记。
-    #[derive(Default)]
-    struct Model {
-        lists: HashMap<usize, VecDeque<Bytes>>,
-        queues: HashMap<usize, VecDeque<u32>>,
+    #[test]
+    fn outcomes_left_unread_still_execute_and_hand_off() {
+        let engine = Engine::new();
+        let mut waiter = wait(&engine, b"list");
+
+        let mut access = Access::default();
+        access.write(b"key");
+        access.write(b"list");
+        let mut scope = engine.admit(access);
+        scope.set(b"key", b"value").unwrap();
+        scope
+            .push_back(b"list", Elements::Borrowed(&[b"a"]))
+            .unwrap();
+        drop(scope.depart());
+
+        assert_eq!(get(&engine, b"key").as_deref(), Some(&b"value"[..]));
+        assert_eq!(popped(&mut waiter).as_deref(), Some(&b"a"[..]));
     }
 
-    proptest! {
-        #[test]
-        fn waiters_end_exactly_once_in_registration_order(
-            steps in prop::collection::vec(step(), 1..256),
-        ) {
-            let mut engine = Engine::new();
-            let mut model = Model::default();
-            let mut issued: Vec<(WaitId, usize, u32)> = Vec::new();
-            let mut next_element = 0u32;
+    #[test]
+    fn a_hand_off_wakes_the_waiter_after_releasing_the_engine() {
+        let engine = Rc::new(Engine::new());
+        let reentry = Reentry::engine(&engine);
+        let mut waiter = wait(&engine, b"list");
 
-            for step in steps {
-                match step {
-                    Step::Wait { key } => {
-                        let receiver = issued.len() as u32;
-                        let outcome = engine.pop_front_or_wait(KEYS[key], receiver);
-                        match model.lists.entry(key).or_default().pop_front() {
-                            Some(expected) => prop_assert!(matches!(
-                                outcome,
-                                PopOrWait::Immediate(Ok(element), returned)
-                                    if element == expected && returned == receiver
-                            )),
-                            None => match outcome {
-                                PopOrWait::Waiting(id) => {
-                                    model.queues.entry(key).or_default().push_back(receiver);
-                                    issued.push((id, key, receiver));
-                                }
-                                PopOrWait::Immediate(..) => prop_assert!(false, "空列表上应当登记"),
-                            },
-                        }
-                    }
-                    Step::Revoke { nth } => {
-                        if issued.is_empty() {
-                            continue;
-                        }
-                        let (id, key, receiver) = issued[nth % issued.len()];
-                        let queue = model.queues.entry(key).or_default();
-                        let expected = queue
-                            .iter()
-                            .position(|&waiting| waiting == receiver)
-                            .and_then(|position| queue.remove(position));
-                        prop_assert_eq!(engine.revoke(id), expected);
-                    }
-                    Step::Push { key, count } => {
-                        let elements: Vec<Bytes> = (0..count)
-                            .map(|_| {
-                                next_element += 1;
-                                Bytes::from(next_element.to_string())
-                            })
-                            .collect();
-                        let (_, deliveries) = engine
-                            .atomically(|store| store.push_back(KEYS[key], &elements).unwrap());
+        assert!(poll(&mut waiter, &reentering()).is_pending());
+        assert!(poll(&mut waiter, &reentering()).is_pending());
+        assert_eq!(reentry.count(), 1, "换下的 waker 在借用之外析构");
 
-                        let list = model.lists.entry(key).or_default();
-                        let queue = model.queues.entry(key).or_default();
-                        list.extend(elements);
-                        let mut expected = Vec::new();
-                        while !queue.is_empty() && !list.is_empty() {
-                            expected.push(Delivery {
-                                receiver: queue.pop_front().unwrap(),
-                                key: Bytes::from_static(KEYS[key]),
-                                element: list.pop_front().unwrap(),
-                            });
-                        }
-                        prop_assert_eq!(deliveries.into_iter().collect::<Vec<_>>(), expected);
-                    }
-                }
-            }
-        }
+        push(&engine, b"list", &[b"a"]);
+        assert_eq!(reentry.count(), 3, "交接完成的 waker 在借用之外唤醒并析构");
+        assert_eq!(popped(&mut waiter).as_deref(), Some(&b"a"[..]));
+    }
+
+    #[test]
+    fn a_revoked_wait_releases_its_waker_after_releasing_the_engine() {
+        let engine = Rc::new(Engine::new());
+        let reentry = Reentry::engine(&engine);
+        let mut waiter = wait(&engine, b"list");
+        assert!(poll(&mut waiter, &reentering()).is_pending());
+
+        waiter.revoke();
+        assert_eq!(reentry.count(), 0, "撤销本身不碰 waker");
+        assert_eq!(popped(&mut waiter), None);
+        assert_eq!(reentry.count(), 1, "取走结局时登记的 waker 在借用之外析构");
+    }
+
+    #[test]
+    fn a_dropped_handle_releases_its_waker_after_releasing_the_engine() {
+        let engine = Rc::new(Engine::new());
+        let reentry = Reentry::engine(&engine);
+        let mut waiter = wait(&engine, b"list");
+        assert!(poll(&mut waiter, &reentering()).is_pending());
+
+        drop(waiter);
+        assert_eq!(reentry.count(), 1, "句柄析构时登记的 waker 在借用之外析构");
+        assert!(engine.is_quiescent());
     }
 }

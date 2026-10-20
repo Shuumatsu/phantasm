@@ -6,24 +6,22 @@ use std::task::{Context, Poll, Waker};
 
 use bytes::{Bytes, BytesMut};
 
-use crate::config::Watermarks;
+use crate::redis::ReplySink;
 use crate::redis::wire::ResponseEncoder;
-use crate::redis::{Client, ReplySink};
-use crate::runtime::watermark_gate::WatermarkGate;
+use crate::runtime::watermark_gate::{WatermarkGate, Watermarks};
 
 /// 读取任务与写出任务之间的响应缓冲，也是两者之间唯一的收尾通道。
 ///
-/// 占用包括已交给写出任务、尚未确认写出的字节。每个字节编码时计入本连接与全局占用，
+/// 占用包括已交给写出任务、尚未确认写出的字节。每个字节编码时计入本连接与本核的占用，
 /// 确认写出或中止时归还，恰好一次。
 ///
 /// 优雅关闭（[`finish_reading`](Self::finish_reading)）时写出任务冲干剩余字节后退出；
 /// 中止（[`abort`](Self::abort)）时清空响应缓冲，两个任务从各自的等待中醒来退出。
-///
-/// 阻塞命令的回复经由 [`BlockedReply`] 写进这里，同时结束读取任务的暂停。
 pub struct Outbox {
     state: RefCell<State>,
     watermarks: Watermarks,
-    global: Rc<WatermarkGate>,
+    /// 本核全部连接共用的输出闸门。
+    core: Rc<WatermarkGate>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,8 +42,6 @@ struct State {
     /// 写出任务在等数据或在发送期间等中止。
     writer: Option<Waker>,
     reader: Option<Waker>,
-    /// 最近一个 [`BlockedReply`] 已经写入回复。
-    blocked_answered: bool,
 }
 
 impl State {
@@ -78,7 +74,7 @@ enum Phase {
 }
 
 impl Outbox {
-    pub fn new(watermarks: Watermarks, global: Rc<WatermarkGate>) -> Self {
+    pub fn new(watermarks: Watermarks, core: Rc<WatermarkGate>) -> Self {
         Self {
             state: RefCell::new(State {
                 pending: BytesMut::new(),
@@ -87,22 +83,21 @@ impl Outbox {
                 phase: Phase::Reading,
                 writer: None,
                 reader: None,
-                blocked_answered: false,
             }),
             watermarks,
-            global,
+            core,
         }
     }
 
     pub fn has_room(&self) -> bool {
         let state = self.state.borrow();
-        state.phase != Phase::Aborted && state.open && self.global.is_open()
+        state.phase != Phase::Aborted && state.open && self.core.is_open()
     }
 
     /// 必须在执行下一个命令之前调用：已经执行的命令必须产出响应。
     pub async fn wait_for_room(&self) -> Result<(), Aborted> {
         self.unless_aborted(Side::Reader, async {
-            // 只有读取任务会增加本连接占用，所以等全局闸门期间本连接闸门不会关闭。
+            // 只有读取任务会增加本连接占用，所以等本核闸门期间本连接闸门不会关闭。
             poll_fn(|context| {
                 let mut state = self.state.borrow_mut();
                 if state.open {
@@ -113,18 +108,9 @@ impl Outbox {
                 }
             })
             .await;
-            self.global.wait_for_admission().await;
+            self.core.wait_for_admission().await;
         })
         .await
-    }
-
-    pub fn poll_blocked_answered(&self, context: &mut Context<'_>) -> Poll<()> {
-        let mut state = self.state.borrow_mut();
-        if state.blocked_answered {
-            return Poll::Ready(());
-        }
-        state.reader = Some(context.waker().clone());
-        Poll::Pending
     }
 
     /// 两个任务可能无限期停留的等待都必须经过这里，否则一方判定连接失效后，另一方会一直
@@ -171,7 +157,7 @@ impl Outbox {
                 None
             }
         };
-        self.global.release(bytes);
+        self.core.release(bytes);
         if let Some(reader) = reader {
             reader.wake();
         }
@@ -203,7 +189,7 @@ impl Outbox {
             state.open = self.watermarks.next_open(state.open, state.buffered());
             (buffered, [state.writer.take(), state.reader.take()])
         };
-        self.global.release(buffered);
+        self.core.release(buffered);
         for waker in wakers.into_iter().flatten() {
             waker.wake();
         }
@@ -211,6 +197,8 @@ impl Outbox {
 }
 
 impl ReplySink for Outbox {
+    // 内联进编码回复的调用方，编码时取用的单元结果不必经内存交给另一个函数。
+    #[inline(always)]
     fn reply<R>(&self, encode: impl FnOnce(&mut ResponseEncoder<'_>) -> R) -> R {
         let (result, written, writer) = {
             let mut state = self.state.borrow_mut();
@@ -228,47 +216,9 @@ impl ReplySink for Outbox {
             )
         };
 
-        self.global.charge(written);
+        self.core.charge(written);
         if let Some(writer) = writer {
             writer.wake();
-        }
-        result
-    }
-}
-
-impl ReplySink for Rc<Outbox> {
-    fn reply<R>(&self, encode: impl FnOnce(&mut ResponseEncoder<'_>) -> R) -> R {
-        Outbox::reply(self, encode)
-    }
-}
-
-impl Client for Rc<Outbox> {
-    type Receiver = BlockedReply;
-
-    /// 一条连接同时至多有一条阻塞的命令，新的回复端从未回复开始。
-    fn receiver(&self) -> BlockedReply {
-        self.state.borrow_mut().blocked_answered = false;
-        BlockedReply {
-            outbox: Rc::clone(self),
-        }
-    }
-}
-
-/// 阻塞命令的回复端，作为接收者登记在 engine 中：交接的元素或超时的 null 由它写入。
-pub struct BlockedReply {
-    outbox: Rc<Outbox>,
-}
-
-impl ReplySink for BlockedReply {
-    fn reply<R>(&self, encode: impl FnOnce(&mut ResponseEncoder<'_>) -> R) -> R {
-        let result = self.outbox.reply(encode);
-        let reader = {
-            let mut state = self.outbox.state.borrow_mut();
-            state.blocked_answered = true;
-            state.reader.take()
-        };
-        if let Some(reader) = reader {
-            reader.wake();
         }
         result
     }
@@ -313,19 +263,19 @@ mod tests {
     use super::{Aborted, Outbox, ReplySink, Side, WatermarkGate, Watermarks};
     use crate::runtime::executor::{run_ready_tasks, spawn};
 
-    fn outbox(connection_limit: usize, global_limit: usize) -> Rc<Outbox> {
+    fn outbox(connection_limit: usize, core_limit: usize) -> Rc<Outbox> {
         outbox_sharing(
             connection_limit,
             &Rc::new(WatermarkGate::new(
-                Watermarks::new(global_limit, global_limit / 2).unwrap(),
+                Watermarks::new(core_limit, core_limit / 2).unwrap(),
             )),
         )
     }
 
-    fn outbox_sharing(connection_limit: usize, global: &Rc<WatermarkGate>) -> Rc<Outbox> {
+    fn outbox_sharing(connection_limit: usize, core: &Rc<WatermarkGate>) -> Rc<Outbox> {
         Rc::new(Outbox::new(
             Watermarks::new(connection_limit, connection_limit / 2).unwrap(),
-            Rc::clone(global),
+            Rc::clone(core),
         ))
     }
 
@@ -426,8 +376,8 @@ mod tests {
 
     #[test]
     fn aborting_releases_every_buffered_byte() {
-        let global = Rc::new(WatermarkGate::new(Watermarks::new(4096, 2048).unwrap()));
-        let outbox = outbox_sharing(1024, &global);
+        let core = Rc::new(WatermarkGate::new(Watermarks::new(4096, 2048).unwrap()));
+        let outbox = outbox_sharing(1024, &core);
         outbox.reply(|encoder| encoder.bulk_string(b"in flight"));
         let in_flight = spawn_one_take(&outbox);
         outbox.reply(|encoder| encoder.bulk_string(b"pending"));
@@ -435,18 +385,18 @@ mod tests {
         outbox.abort();
         assert_eq!(outbox.state.borrow().buffered(), 0);
         assert_eq!(
-            global.used(),
+            core.used(),
             0,
-            "中止时不归还缓冲字节的额度，全局额度就随每个失效连接永久缩水"
+            "中止时不归还缓冲字节的额度，本核额度就随每个失效连接永久缩水"
         );
 
         // 在飞的那次 send 晚于中止完成，不能再归还一次。
         outbox.confirm_sent(in_flight.borrow()[0].as_ref().unwrap().len());
-        assert_eq!(global.used(), 0);
+        assert_eq!(core.used(), 0);
 
         outbox.reply(|encoder| encoder.simple_string("OK"));
         assert_eq!(pending_len(&outbox), 0, "中止之后的响应无处可去");
-        assert_eq!(global.used(), 0);
+        assert_eq!(core.used(), 0);
     }
 
     #[test]

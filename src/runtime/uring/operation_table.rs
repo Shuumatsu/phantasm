@@ -7,8 +7,41 @@ use slab::Slab;
 use super::multi_shot::MultiShotShared;
 use super::single_shot::SingleShotShared;
 
-/// 取消请求的 `user_data`。它解码出的槽位是 `u32::MAX`，不会与任何 [`OperationId`] 相撞。
+/// 取消请求的 `user_data`。它解码出的槽位是 `u32::MAX`，与 [`WAKE_SLOT`] 一样不会与任何
+/// [`OperationId`] 相撞。
 pub(super) const UNTRACKED: u64 = u64::MAX;
+
+/// 核间唤醒占用的槽位，另一半是被唤醒的核号：目标核收到的唤醒与发送核自己的唤醒失败都带它，
+/// 不会与任何 [`OperationId`] 相撞。
+const WAKE_SLOT: u32 = u32::MAX - 1;
+
+/// 唤醒 `core` 号核的 `user_data`。
+pub(super) fn wake_user_data(core: u32) -> u64 {
+    u64::from(core) << 32 | u64::from(WAKE_SLOT)
+}
+
+/// 完成事件的归属，由它的 `user_data` 解出。
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Completer {
+    Operation(OperationId),
+    /// 核间唤醒：别的核唤醒本核，或者本核唤醒 `core` 号核失败。
+    Wake {
+        core: u32,
+    },
+    Untracked,
+}
+
+pub(super) fn completer(user_data: u64) -> Completer {
+    if user_data == UNTRACKED {
+        Completer::Untracked
+    } else if user_data as u32 == WAKE_SLOT {
+        Completer::Wake {
+            core: (user_data >> 32) as u32,
+        }
+    } else {
+        Completer::Operation(OperationId(user_data))
+    }
+}
 
 /// 槽位会复用：取消未发布的操作只注销登记，它在待发布队列里的项留到发布时才出队，
 /// 其间槽位可能已交给新操作。按完整身份核对才能认出失效项，不让新操作越过排在前面的
@@ -19,14 +52,10 @@ pub(crate) struct OperationId(u64);
 impl OperationId {
     fn new(slot: usize, generation: u32) -> Self {
         debug_assert!(
-            slot < u32::MAX as usize,
+            slot < WAKE_SLOT as usize,
             "登记的操作数超出了 user_data 的编码范围"
         );
         Self(u64::from(generation) << 32 | slot as u64)
-    }
-
-    pub(super) fn from_user_data(user_data: u64) -> Option<Self> {
-        (user_data != UNTRACKED).then_some(Self(user_data))
     }
 
     pub(super) fn user_data(self) -> u64 {
@@ -117,5 +146,26 @@ impl OperationTable {
     #[cfg(test)]
     pub(super) fn next_id(&self) -> OperationId {
         OperationId::new(self.slots.vacant_key(), self.next_generation)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Completer, OperationId, UNTRACKED, WAKE_SLOT, completer, wake_user_data};
+
+    #[test]
+    fn wake_user_data_never_decodes_as_an_operation() {
+        for core in [0, 1, 10, u32::MAX] {
+            assert_eq!(completer(wake_user_data(core)), Completer::Wake { core });
+        }
+        assert_eq!(completer(UNTRACKED), Completer::Untracked);
+        for (slot, generation) in [(0, 0), (7, u32::MAX), (WAKE_SLOT as usize - 1, 3)] {
+            let id = OperationId::new(slot, generation);
+            assert_eq!(
+                completer(id.user_data()),
+                Completer::Operation(id),
+                "槽位 {slot}、代数 {generation} 的操作仍归操作表"
+            );
+        }
     }
 }

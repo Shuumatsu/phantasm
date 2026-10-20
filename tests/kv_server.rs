@@ -5,7 +5,8 @@ use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use phantasm::config::{ConfigError, IoUringConfig, Limits, ServerConfig};
+use phantasm::config::{ConfigError, Limits, ServerConfig};
+use phantasm::runtime::uring::IoUringConfig;
 use phantasm::server::{BindError, Server};
 
 /// 各测试共享这一个服务实例且并行执行，用例之间必须使用互不相同的键名。
@@ -384,6 +385,7 @@ fn protocol_errors_are_reported_then_the_connection_closes() {
 #[test]
 fn connections_beyond_the_limit_wait_instead_of_being_dropped() {
     let address = start_server(ServerConfig {
+        cores: 1,
         max_connections: 2,
         ..ServerConfig::default()
     });
@@ -406,6 +408,7 @@ fn connections_beyond_the_limit_wait_instead_of_being_dropped() {
 #[test]
 fn a_blocked_client_that_disconnects_frees_its_connection_slot() {
     let address = start_server(ServerConfig {
+        cores: 1,
         max_connections: 1,
         ..ServerConfig::default()
     });
@@ -423,6 +426,7 @@ fn a_blocked_client_that_disconnects_frees_its_connection_slot() {
 #[test]
 fn a_client_that_vanishes_under_output_backpressure_frees_its_connection_slot() {
     let address = start_server(ServerConfig {
+        cores: 1,
         max_connections: 1,
         ..ServerConfig::default()
     });

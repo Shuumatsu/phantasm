@@ -1,4 +1,4 @@
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::convert::Infallible;
 use std::future::{Future, poll_fn};
 use std::io;
@@ -7,33 +7,35 @@ use std::pin::{Pin, pin};
 use std::rc::Rc;
 use std::task::{Poll, Waker};
 
-use super::outbox::{Aborted, BlockedReply, Outbox, Side};
+use super::outbox::{Aborted, Outbox, Side};
 use crate::config::Limits;
 use crate::engine::Engine;
 use crate::net::{Receiver, TcpStream};
 use crate::redis::wire::{ProtocolError, RequestAssembler, RequestFrame};
-use crate::redis::{BlockedCommand, Handled, Session, handle_request, write_error};
+use crate::redis::{Handled, Pending, ReplyDropped, Session, handle_request, write_error};
 use crate::runtime::executor::{spawn, yield_now};
 use crate::runtime::timers::sleep_until;
 use crate::runtime::uring::ProvidedBufferLease;
-use crate::runtime::watermark_gate::WatermarkGate;
-
-type SharedEngine = RefCell<Engine<BlockedReply>>;
+use crate::runtime::watermark_gate::{WatermarkGate, Watermarks};
 
 pub struct ServerState {
-    engine: SharedEngine,
+    engine: Engine,
     limits: Limits,
-    global_output: Rc<WatermarkGate>,
+    /// 本核全部连接合计的输出占用，按均分到本核的份额放行。
+    core_output: Rc<WatermarkGate>,
 }
 
 impl ServerState {
-    pub fn new(limits: Limits) -> Self {
-        let global_output = Rc::new(WatermarkGate::new(limits.global_output));
+    pub fn new(limits: Limits, core_output: Watermarks, engine: Engine) -> Self {
         Self {
-            engine: RefCell::new(Engine::new()),
+            engine,
             limits,
-            global_output,
+            core_output: Rc::new(WatermarkGate::new(core_output)),
         }
+    }
+
+    pub fn engine(&self) -> &Engine {
+        &self.engine
     }
 }
 
@@ -47,10 +49,10 @@ struct PermitState {
 }
 
 impl ConnectionPermits {
-    pub fn new(max_connections: usize) -> Self {
+    pub fn new(permits: usize) -> Self {
         Self {
             shared: Rc::new(PermitState {
-                free: Cell::new(max_connections),
+                free: Cell::new(permits),
                 waker: Cell::new(None),
             }),
         }
@@ -98,18 +100,18 @@ impl Drop for ConnectionPermit {
 struct Connection {
     client_id: u64,
     stream: TcpStream,
-    outbox: Rc<Outbox>,
+    outbox: Outbox,
     _permit: ConnectionPermit,
 }
 
-/// 写出必须独立于读取：读取任务会在输出空间、`BLPOP`、接收上等待任意久，已产出的响应
+/// 写出必须独立于读取：读取任务会在输出空间、挂起的单元、接收上等待任意久，已产出的响应
 /// 不能被这些等待拖住，否则客户端等响应、服务端等请求，形成死锁。
 pub fn serve(stream: TcpStream, permit: ConnectionPermit, client_id: u64, state: &Rc<ServerState>) {
     let output = state.limits.per_connection_output;
     let connection = Rc::new(Connection {
         client_id,
         stream,
-        outbox: Rc::new(Outbox::new(output, Rc::clone(&state.global_output))),
+        outbox: Outbox::new(output, Rc::clone(&state.core_output)),
         _permit: permit,
     });
 
@@ -120,11 +122,11 @@ pub fn serve(stream: TcpStream, permit: ConnectionPermit, client_id: u64, state:
 enum Pause<'engine> {
     Yield,
     NoRoom,
-    Blocked(BlockedCommand<'engine, BlockedReply>),
+    Pending(Pending<'engine>),
 }
 
-enum BlockedWake {
-    Answered,
+enum PendingWake {
+    Completed(Result<(), ReplyDropped>),
     Expired,
     Received(io::Result<Option<ProvidedBufferLease>>),
 }
@@ -172,9 +174,11 @@ struct Reader<'connection> {
     receiver: Receiver<'connection>,
     assembler: RequestAssembler,
     session: Session,
-    engine: &'connection SharedEngine,
-    outbox: &'connection Rc<Outbox>,
+    engine: &'connection Engine,
+    outbox: &'connection Outbox,
     frames_per_poll: usize,
+    /// 对端已关闭写方向：此后不再接收。
+    peer_closed: bool,
 }
 
 impl<'connection> Reader<'connection> {
@@ -189,6 +193,7 @@ impl<'connection> Reader<'connection> {
             engine: &state.engine,
             outbox: &connection.outbox,
             frames_per_poll: limits.max_frames_per_poll,
+            peer_closed: false,
         }
     }
 
@@ -207,7 +212,7 @@ impl<'connection> Reader<'connection> {
                 match pause {
                     Pause::Yield => yield_now().await,
                     Pause::NoRoom => {}
-                    Pause::Blocked(blocked) => self.wait_for_reply(blocked).await?,
+                    Pause::Pending(pending) => self.wait_for_reply(pending).await?,
                 }
                 self.outbox.wait_for_room().await?;
                 flow = self.process_frames(&[])?;
@@ -216,6 +221,9 @@ impl<'connection> Reader<'connection> {
     }
 
     async fn receive(&mut self) -> Result<ProvidedBufferLease, ReadEnd> {
+        if self.peer_closed {
+            return Err(ReadEnd::PeerClosed);
+        }
         received(
             self.outbox
                 .unless_aborted(Side::Reader, self.receiver.receive())
@@ -235,46 +243,64 @@ impl<'connection> Reader<'connection> {
             frames_per_poll,
             ..
         } = self;
-        let engine: &'connection SharedEngine = engine;
+        let engine: &'connection Engine = engine;
         let mut frames_left = *frames_per_poll;
         assembler.feed(input, |frame| {
             handle_frame(frame, session, engine, outbox, &mut frames_left)
         })
     }
 
-    /// 回复写入、定时器到期、对端离开，三者以任何次序就绪，结局都由登记方最先的摘除决定。
+    /// 单元完成、期限到达、接收结束以任何次序就绪。期限只撤销等待，回复仍等句柄完成时写入。
     ///
-    /// 等待期间继续接收并暂存字节：不接收就看不到对端关闭，离开的客户端会一直占着登记与
-    /// 名额。
-    async fn wait_for_reply(
-        &mut self,
-        blocked: BlockedCommand<'connection, BlockedReply>,
-    ) -> Result<(), ReadEnd> {
-        let mut timer = blocked.deadline().map(sleep_until);
+    /// 只有加入了等待者的阻塞弹出在等待期间继续接收并暂存字节：它在等别的连接，可能一直等下去，
+    /// 不接收就看不到对端关闭，离开的客户端会一直占着等待者与名额。其余单元的结果总会到齐，等待
+    /// 期间停止接收，背压传到客户端。远端的阻塞弹出在加入等待者时唤醒读取任务，所以每次轮询都
+    /// 重新判断。
+    ///
+    /// 对端关闭写方向之后单元不再等别的连接，阻塞弹出随之撤销等待，结局见 [`Pending`]：回复丢弃
+    /// 时已收到的请求也不再处理；其余结局与键在本核时一样，回复照常写出，已收到的请求照常处理。
+    async fn wait_for_reply(&mut self, mut pending: Pending<'connection>) -> Result<(), ReadEnd> {
+        if self.peer_closed {
+            pending.revoke_for_peer_close();
+        }
+        let mut timer = pending.deadline().map(sleep_until);
         loop {
             let wake = {
                 let outbox = self.outbox;
+                let peer_closed = self.peer_closed;
                 let mut receiving = pin!(self.receiver.receive());
                 let waiting = poll_fn(|context| {
-                    if outbox.poll_blocked_answered(context).is_ready() {
-                        return Poll::Ready(BlockedWake::Answered);
+                    if let Poll::Ready(completed) = pending.poll_reply(context, outbox) {
+                        return Poll::Ready(PendingWake::Completed(completed));
                     }
                     if let Some(timer) = &mut timer
                         && Pin::new(timer).poll(context).is_ready()
                     {
-                        return Poll::Ready(BlockedWake::Expired);
+                        return Poll::Ready(PendingWake::Expired);
                     }
-                    receiving.as_mut().poll(context).map(BlockedWake::Received)
+                    if !peer_closed && pending.waits_for_other_connections() {
+                        receiving.as_mut().poll(context).map(PendingWake::Received)
+                    } else {
+                        Poll::Pending
+                    }
                 });
                 outbox.unless_aborted(Side::Reader, waiting).await?
             };
             match wake {
-                BlockedWake::Answered => return Ok(()),
-                BlockedWake::Expired => {
-                    blocked.time_out();
-                    return Ok(());
+                PendingWake::Completed(Ok(())) => return Ok(()),
+                PendingWake::Completed(Err(ReplyDropped)) => return Err(ReadEnd::PeerClosed),
+                PendingWake::Expired => {
+                    timer = None;
+                    pending.revoke();
                 }
-                BlockedWake::Received(result) => self.assembler.stash(&received(result)?)?,
+                PendingWake::Received(result) => match received(result) {
+                    Ok(buffer) => self.assembler.stash(&buffer)?,
+                    Err(ReadEnd::PeerClosed) => {
+                        self.peer_closed = true;
+                        pending.revoke_for_peer_close();
+                    }
+                    Err(end) => return Err(end),
+                },
             }
         }
     }
@@ -293,12 +319,12 @@ fn received(
 fn handle_frame<'engine>(
     frame: RequestFrame<'_>,
     session: &mut Session,
-    engine: &'engine SharedEngine,
-    outbox: &Rc<Outbox>,
+    engine: &'engine Engine,
+    outbox: &Outbox,
     frames_left: &mut usize,
 ) -> ControlFlow<Pause<'engine>> {
-    if let Handled::Blocked(blocked) = handle_request(&frame, session, engine, outbox) {
-        return ControlFlow::Break(Pause::Blocked(blocked));
+    if let Handled::Pending(pending) = handle_request(&frame, session, engine, outbox) {
+        return ControlFlow::Break(Pause::Pending(pending));
     }
     if !outbox.has_room() {
         return ControlFlow::Break(Pause::NoRoom);
@@ -345,9 +371,10 @@ async fn write_responses(stream: &TcpStream, outbox: &Outbox) -> io::Result<()> 
 #[cfg(test)]
 mod tests {
     use std::future::Future;
-    use std::io::Read;
-    use std::net::SocketAddr;
+    use std::io::{Read, Write};
+    use std::net::{Shutdown, SocketAddr};
     use std::ops::ControlFlow;
+    use std::pin::pin;
     use std::rc::Rc;
     use std::sync::mpsc;
     use std::task::{Context, Poll, Waker};
@@ -357,32 +384,58 @@ mod tests {
     use socket2::{Domain, Socket, Type};
 
     use super::{
-        Connection, ConnectionPermit, ConnectionPermits, Outbox, Pause, Session, SharedEngine,
-        handle_frame, write_responses,
+        Connection, ConnectionPermit, ConnectionPermits, Engine, Outbox, Pause, ServerState,
+        Session, handle_frame, serve, write_responses,
     };
-    use crate::config::{IoUringConfig, Limits, Watermarks};
+    use crate::config::{Limits, ServerConfig};
+    use crate::engine::testing::{MessageKind, deliver, engine_on, key_on, push};
     use crate::net::TcpListener;
     use crate::redis::ReplySink;
     use crate::redis::wire::RequestAssembler;
     use crate::runtime::EventLoop;
     use crate::runtime::executor::{spawn, yield_now};
+    use crate::runtime::mailbox::InProcessNetwork;
     use crate::runtime::timers::sleep_until;
-    use crate::runtime::uring::tracked_operation_count;
-    use crate::runtime::watermark_gate::WatermarkGate;
+    use crate::runtime::uring::{IoUringConfig, tracked_operation_count};
+    use crate::runtime::watermark_gate::{WatermarkGate, Watermarks};
 
-    fn outbox(connection_limit: usize) -> Rc<Outbox> {
-        Rc::new(Outbox::new(
+    const BLOCKING_POP: &[u8] = b"*3\r\n$5\r\nBLPOP\r\n$4\r\nlist\r\n$1\r\n0\r\n";
+
+    fn outbox(connection_limit: usize) -> Outbox {
+        Outbox::new(
             Watermarks::new(connection_limit, connection_limit / 2).unwrap(),
             Rc::new(WatermarkGate::new(
                 Watermarks::new(1 << 24, 1 << 23).unwrap(),
             )),
+        )
+    }
+
+    /// 默认配置下单核服务的状态。
+    fn serving_state(engine: Engine) -> Rc<ServerState> {
+        let config = ServerConfig {
+            cores: 1,
+            ..ServerConfig::default()
+        };
+        Rc::new(ServerState::new(
+            config.limits.clone(),
+            config.core_output(),
+            engine,
         ))
     }
 
+    /// 已经写进 `outbox`、还没交给写出任务的回复。
+    fn unsent(outbox: &Outbox) -> Vec<u8> {
+        match pin!(outbox.next_to_send()).poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(Some(chunk)) => chunk.to_vec(),
+            Poll::Ready(None) => panic!("outbox 不该已经收尾"),
+            Poll::Pending => Vec::new(),
+        }
+    }
+
     fn process<'engine>(
-        engine: &'engine SharedEngine,
+        engine: &'engine Engine,
         pipeline: &[u8],
-        outbox: &Rc<Outbox>,
+        outbox: &Outbox,
         frames_per_poll: usize,
     ) -> (usize, ControlFlow<Pause<'engine>>) {
         let limits = Limits::default();
@@ -401,7 +454,7 @@ mod tests {
     #[test]
     fn the_frame_budget_yields_after_a_fixed_number_of_frames() {
         let pipeline = b"*2\r\n$3\r\nGET\r\n$6\r\nabsent\r\n".repeat(10);
-        let engine = SharedEngine::default();
+        let engine = Engine::new();
         let (handled, flow) = process(&engine, &pipeline, &outbox(1 << 20), 4);
         assert_eq!(handled, 4);
         assert!(matches!(flow, ControlFlow::Break(Pause::Yield)));
@@ -411,10 +464,21 @@ mod tests {
     fn a_full_outbox_stops_before_the_next_frame() {
         // 每条 `+PONG\r\n` 7 字节，第二条就越过 8 字节的额度。
         let pipeline = b"*1\r\n$4\r\nPING\r\n".repeat(10);
-        let engine = SharedEngine::default();
+        let engine = Engine::new();
         let (handled, flow) = process(&engine, &pipeline, &outbox(8), 64);
         assert_eq!(handled, 2);
         assert!(matches!(flow, ControlFlow::Break(Pause::NoRoom)));
+    }
+
+    #[test]
+    fn a_pending_unit_pauses_frame_processing() {
+        let pipeline = [BLOCKING_POP, b"*1\r\n$4\r\nPING\r\n"].concat();
+        let engine = Engine::new();
+        let outbox = outbox(1 << 20);
+        let (handled, flow) = process(&engine, &pipeline, &outbox, 64);
+        assert_eq!(handled, 1, "挂起的单元之后的帧要等它写入回复");
+        assert!(matches!(flow, ControlFlow::Break(Pause::Pending(_))));
+        assert!(unsent(&outbox).is_empty(), "挂起时不写回复");
     }
 
     fn acquire_now(permits: &mut ConnectionPermits) -> ConnectionPermit {
@@ -435,6 +499,15 @@ mod tests {
             yield_now().await;
         }
         panic!("等待的条件始终没有成立");
+    }
+
+    /// 等别的线程：每毫秒查一次，至多五秒。
+    async fn eventually(condition: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !condition() {
+            assert!(Instant::now() < deadline, "等待的条件始终没有成立");
+            sleep_until(Instant::now() + Duration::from_millis(1)).await;
+        }
     }
 
     fn spawn_stalled_client(address: SocketAddr) -> (mpsc::Sender<()>, thread::JoinHandle<usize>) {
@@ -467,22 +540,22 @@ mod tests {
             .block_on(async move {
                 let stream = listener.acceptor(1).accept().await.unwrap();
                 spin_until(|| tracked_operation_count() == 0).await;
-                let global = Rc::new(WatermarkGate::new(
+                let core_output = Rc::new(WatermarkGate::new(
                     Watermarks::new(1 << 30, 1 << 29).unwrap(),
                 ));
                 let connection = Rc::new(Connection {
                     client_id: 1,
                     stream,
-                    outbox: Rc::new(Outbox::new(
+                    outbox: Outbox::new(
                         Watermarks::new(1 << 30, 1 << 29).unwrap(),
-                        Rc::clone(&global),
-                    )),
+                        Rc::clone(&core_output),
+                    ),
                     _permit: acquire_now(&mut ConnectionPermits::new(1)),
                 });
                 connection
                     .outbox
                     .reply(|encoder| encoder.bulk_string(&vec![b'x'; 16 << 20]));
-                let response_length = global.used();
+                let response_length = core_output.used();
 
                 let writer = spawn({
                     let connection = Rc::clone(&connection);
@@ -498,7 +571,7 @@ mod tests {
 
                 drop(connection);
                 spin_until(|| tracked_operation_count() == 0).await;
-                assert_eq!(global.used(), 0);
+                assert_eq!(core_output.used(), 0);
                 start_reading.send(()).unwrap();
                 response_length
             })
@@ -507,6 +580,127 @@ mod tests {
         assert!(
             client.join().unwrap() < response_length,
             "中止之后剩余的响应不再写出"
+        );
+    }
+
+    #[test]
+    fn a_half_close_revokes_a_blocking_pop_and_drops_its_reply() {
+        let listener = TcpListener::bind("127.0.0.1:0".parse().unwrap(), 16).unwrap();
+        let address = listener.local_address();
+        let client = thread::spawn(move || {
+            let mut connection = std::net::TcpStream::connect(address).unwrap();
+            connection
+                .write_all(&[BLOCKING_POP, b"*1\r\n$4\r\nPING\r\n"].concat())
+                .unwrap();
+            connection.shutdown(Shutdown::Write).unwrap();
+            connection
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut received = Vec::new();
+            connection
+                .read_to_end(&mut received)
+                .expect("服务端应当关闭连接而不是让客户端超时");
+            received
+        });
+
+        let mut event_loop = EventLoop::new(&IoUringConfig::default()).unwrap();
+        let after_departure = event_loop
+            .block_on(async move {
+                let state = serving_state(Engine::new());
+                let mut permits = ConnectionPermits::new(1);
+                let permit = permits.acquire().await;
+                let stream = listener.acceptor(1).accept().await.unwrap();
+                serve(stream, permit, 1, &state);
+                // 读取与写出任务都退出、连接析构之后，名额才归还。
+                drop(permits.acquire().await);
+                spin_until(|| tracked_operation_count() == 0).await;
+
+                let pipeline = [
+                    &b"*3\r\n$5\r\nRPUSH\r\n$4\r\nlist\r\n$1\r\nx\r\n"[..],
+                    b"*2\r\n$4\r\nLPOP\r\n$4\r\nlist\r\n",
+                ]
+                .concat();
+                let outbox = outbox(1 << 20);
+                let (handled, flow) = process(&state.engine, &pipeline, &outbox, 64);
+                assert_eq!(handled, 2);
+                assert!(flow.is_continue());
+                unsent(&outbox)
+            })
+            .unwrap();
+
+        assert!(
+            client.join().unwrap().is_empty(),
+            "对端关闭写方向撤销了阻塞弹出，它的回复丢弃，此后的请求也不再处理"
+        );
+        assert_eq!(
+            after_departure, b":1\r\n$1\r\nx\r\n",
+            "撤销的等待者已经离开队列，元素留在列表里"
+        );
+    }
+
+    #[test]
+    fn a_remote_blocking_pop_that_pops_at_grant_replies_to_a_half_closed_peer() {
+        let network = InProcessNetwork::new(2);
+        let shard = engine_on(&network, 1);
+        let list = key_on(2, 1, "list");
+        push(&shard, list.as_bytes(), &[b"x"]);
+
+        let listener = TcpListener::bind("127.0.0.1:0".parse().unwrap(), 16).unwrap();
+        let address = listener.local_address();
+        let pipeline = [
+            format!(
+                "*3\r\n$5\r\nBLPOP\r\n${}\r\n{list}\r\n$1\r\n0\r\n",
+                list.len()
+            )
+            .into_bytes(),
+            b"*1\r\n$4\r\nPING\r\n".to_vec(),
+        ]
+        .concat();
+        let (closed, half_closed) = mpsc::channel();
+        let client = thread::spawn(move || {
+            let mut connection = std::net::TcpStream::connect(address).unwrap();
+            connection.write_all(&pipeline).unwrap();
+            connection.shutdown(Shutdown::Write).unwrap();
+            closed.send(()).unwrap();
+            connection
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut received = Vec::new();
+            connection
+                .read_to_end(&mut received)
+                .expect("服务端应当关闭连接而不是让客户端超时");
+            received
+        });
+
+        let mut event_loop = EventLoop::new(&IoUringConfig::default()).unwrap();
+        event_loop
+            .block_on(async move {
+                let state = serving_state(engine_on(&network, 0));
+                let mut permits = ConnectionPermits::new(1);
+                let permit = permits.acquire().await;
+                let stream = listener.acceptor(1).accept().await.unwrap();
+                serve(stream, permit, 1, &state);
+                eventually(|| half_closed.try_recv().is_ok()).await;
+                // 接收结束之后读取任务先于本任务被调度：它已经看到对端关闭，Granted 才到。
+                spin_until(|| !network.is_empty() && tracked_operation_count() == 0).await;
+
+                assert_eq!(
+                    deliver(&network, 0, 1, &shard).map(|observed| observed.kind),
+                    Some(MessageKind::AdmitBlockingPop)
+                );
+                assert_eq!(
+                    deliver(&network, 1, 0, &state.engine).map(|observed| observed.kind),
+                    Some(MessageKind::Granted)
+                );
+                drop(permits.acquire().await);
+                assert!(network.is_empty() && state.engine.is_quiescent());
+            })
+            .unwrap();
+
+        assert_eq!(
+            String::from_utf8_lossy(&client.join().unwrap()),
+            format!("*2\r\n${}\r\n{list}\r\n$1\r\nx\r\n+PONG\r\n", list.len()),
+            "授予时弹出的元素照常回复，之后的请求照常处理，与键在本核时一样"
         );
     }
 }

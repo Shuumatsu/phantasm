@@ -9,8 +9,7 @@ use std::sync::atomic::{AtomicU16, Ordering};
 
 use io_uring::types::BufRingEntry;
 
-use crate::config::Watermarks;
-use crate::runtime::watermark_gate::WatermarkGate;
+use crate::runtime::watermark_gate::{WatermarkGate, Watermarks};
 
 pub const PROVIDED_BUFFER_GROUP: u16 = 0;
 

@@ -2,9 +2,10 @@ use std::net::SocketAddr;
 
 use anyhow::Result;
 use clap::Parser;
-use phantasm::config::{IoUringConfig, ServerConfig};
+use phantasm::config::ServerConfig;
+use phantasm::runtime::uring::IoUringConfig;
 
-/// 单线程 io_uring 异步 KV 服务器。
+/// 每核一线程的 io_uring 异步 KV 服务器。
 #[derive(Debug, Parser)]
 #[command(version, about)]
 struct CommandLine {
@@ -12,11 +13,18 @@ struct CommandLine {
     #[arg(long, default_value_t = ServerConfig::default().listen_address)]
     listen: SocketAddr,
 
-    /// 同时允许的最大连接数。
+    /// 核数：每核一个绑核的线程，各有一个监听、一个环和一个 shard。
+    ///
+    /// 各核依次绑在允许运行的 CPU 上，从编号最小的起。同一台机器运行多个实例，或者核数少于 CPU
+    /// 数时，先用 taskset 或 cpuset 划定实例的 CPU。
+    #[arg(long, default_value_t = ServerConfig::default().cores)]
+    cores: usize,
+
+    /// 全部核合计同时允许的最大连接数，均分到各核。
     #[arg(long, default_value_t = ServerConfig::default().max_connections)]
     max_connections: usize,
 
-    /// provided buffer 池里的 buffer 个数（2 的幂，不超过 32768）。
+    /// 每个核的 provided buffer 池里的 buffer 个数（2 的幂，不超过 32768）。
     #[arg(long, default_value_t = IoUringConfig::default().provided_buffer_count)]
     buffer_count: u16,
 
@@ -30,6 +38,7 @@ impl CommandLine {
         let defaults = IoUringConfig::default();
         ServerConfig {
             listen_address: self.listen,
+            cores: self.cores,
             max_connections: self.max_connections,
             io_uring: IoUringConfig {
                 provided_buffer_count: self.buffer_count,

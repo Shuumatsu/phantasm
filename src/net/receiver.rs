@@ -84,10 +84,11 @@ mod tests {
     use socket2::{Domain, Socket, Type};
 
     use super::{ProvidedBufferLease, Receiver, TcpStream};
-    use crate::config::IoUringConfig;
     use crate::runtime::EventLoop;
     use crate::runtime::executor::yield_now;
-    use crate::runtime::uring::{leased_provided_buffer_count, tracked_operation_count};
+    use crate::runtime::uring::{
+        IoUringConfig, leased_provided_buffer_count, tracked_operation_count,
+    };
 
     fn pair() -> (Socket, TcpStream) {
         let (peer, socket) = Socket::pair(Domain::UNIX, Type::STREAM, None).unwrap();

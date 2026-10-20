@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::future::Future;
+use std::mem;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
@@ -18,7 +19,23 @@ thread_local! {
 }
 
 fn schedule(runnable: Runnable) {
-    RUN_QUEUE.with_borrow_mut(|queue| queue.push_back(runnable));
+    // 线程局部存储析构期间排进来的任务随闭包析构而取消。
+    let _ = RUN_QUEUE.try_with(move |queue| queue.borrow_mut().push_back(runnable));
+}
+
+/// 取消本线程排队的全部任务：反复取空让出队列与运行队列，在借用之外析构，析构中再排进来的任务
+/// 下一轮取走。放下 waker 可能让任务最后一次排进运行队列；放下 `Runnable` 即取消任务，析构它的
+/// future。事件循环卸载时调用，此后线程退出时不再从队列里析构任务。
+pub(crate) fn cancel_queued_tasks() {
+    loop {
+        let yielded = YIELDED.with_borrow_mut(mem::take);
+        let queued = RUN_QUEUE.with_borrow_mut(mem::take);
+        if yielded.is_empty() && queued.is_empty() {
+            return;
+        }
+        drop(yielded);
+        drop(queued);
+    }
 }
 
 /// 返回的 [`Task`] drop 时取消任务，fire-and-forget 需要 [`Task::detach`]。

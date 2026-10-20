@@ -5,22 +5,21 @@ use slab::Slab;
 
 use super::store::KeyValueStore;
 
-/// 槽位复用之后旧的身份不再匹配：代数随每次登记递增。
+/// 槽位复用之后旧的身份不再匹配：代数随每次加入递增。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct WaitId {
+pub(in crate::engine) struct WaitId {
     slot: usize,
     generation: u64,
 }
 
-/// 交接把元素从列表直接交给等待者，回复随之确定。
+/// 交接把元素从列表直接交给等待者。
 #[derive(Debug, PartialEq, Eq)]
-pub struct Delivery<T> {
-    pub receiver: T,
-    pub key: Bytes,
-    pub element: Bytes,
+pub(in crate::engine) struct Delivery<T> {
+    pub(in crate::engine) receiver: T,
+    pub(in crate::engine) element: Bytes,
 }
 
-/// 每个 key 的等待队列是穿过槽位的双向链表，按登记先后排列：Redis 要求最早阻塞的客户端
+/// 每个 key 的等待队列是穿过槽位的双向链表，按加入先后排列：Redis 要求最早阻塞的客户端
 /// 最先拿到元素。撤销因此在常数时间内摘除任意位置的等待者，其余等待者的顺序不变。
 #[derive(Debug)]
 pub(super) struct ListWaiters<T> {
@@ -58,13 +57,12 @@ impl<T> ListWaiters<T> {
         }
     }
 
-    /// 调用方必须刚确认列表为空且其间没有别的操作：否则中间新建的列表交接时它尚未登记。
-    pub(super) fn register(&mut self, key: &[u8], receiver: T) -> WaitId {
+    /// 调用方必须刚确认列表为空且其间没有别的操作：否则中间新建的列表交接时它尚未加入。
+    pub(super) fn register(&mut self, key: Bytes, receiver: T) -> WaitId {
         let slot = self.waiters.vacant_key();
         let generation = self.next_generation;
         self.next_generation += 1;
 
-        let key = Bytes::copy_from_slice(key);
         let previous = match self.queues.get_mut(&key) {
             Some(queue) => {
                 let tail = std::mem::replace(&mut queue.tail, slot);
@@ -122,7 +120,6 @@ impl<T> ListWaiters<T> {
             head = waiter.next;
             deliveries.push(Delivery {
                 receiver: waiter.receiver,
-                key: waiter.key,
                 element,
             });
         }
@@ -177,14 +174,16 @@ impl<T> ListWaiters<T> {
 
 #[cfg(test)]
 mod tests {
+    use bytes::Bytes;
+
     use super::ListWaiters;
 
     #[test]
     fn revoked_waiters_leave_no_index_entries() {
         let mut waiters = ListWaiters::new();
         for index in 0..64 {
-            let key = format!("key-{index}");
-            let id = waiters.register(key.as_bytes(), index);
+            let key = Bytes::from(format!("key-{index}"));
+            let id = waiters.register(key, index);
             assert_eq!(waiters.revoke(id), Some(index));
         }
         assert_eq!(waiters.tracked_key_count(), 0);
@@ -196,7 +195,7 @@ mod tests {
         for in_registration_order in [true, false] {
             let mut waiters = ListWaiters::new();
             let mut ids: Vec<_> = (0..count)
-                .map(|index| waiters.register(b"list", index))
+                .map(|index| waiters.register(Bytes::from_static(b"list"), index))
                 .collect();
             if !in_registration_order {
                 ids.reverse();
