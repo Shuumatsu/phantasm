@@ -6,8 +6,12 @@ rust-version.workspace = true
 description = "每核一线程的 io_uring runtime：事件循环、核组、核间邮箱与 TCP socket"
 
 [dependencies]
+phantasm-cores.workspace = true
+phantasm-slots.workspace = true
 thiserror.workspace = true
 async-task.workspace = true
+io-uring.workspace = true
+libc.workspace = true
 
 [lints]
 workspace = true
