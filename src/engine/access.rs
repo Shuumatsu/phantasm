@@ -4,8 +4,8 @@ use std::ptr;
 use super::operation::{Elements, Operation, Operations};
 use super::recorded::Recorded;
 
-/// 单元在准入时给出的访问集：每个键连同访问模式，同一个键可以出现多次。操作事先已知时经由
-/// [`Operations`] 按操作声明，访问模式由操作得出，与作用域检查时相同；否则由调用方直接声明
+/// 单元创建时给出的访问集：每个键连同访问模式，同一个键可以出现多次。操作事先已知时经由
+/// [`Operations`] 按操作声明，访问模式由操作得出，与单元检查时相同；否则由调用方直接声明
 /// 读或写。
 #[derive(Debug, Default)]
 pub struct Access<'k> {
@@ -20,20 +20,20 @@ pub(super) enum Mode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum AccessError {
-    #[error("key is not in the access set of the scope")]
+    #[error("key is not in the access set of the unit")]
     Undeclared,
     #[error("key is declared for reading only")]
     ReadOnly,
 }
 
 impl<'k> Access<'k> {
-    /// 共享访问：作用域上只能读这个键。
+    /// 共享访问：单元只能读这个键。
     #[inline(always)]
     pub fn read(&mut self, key: &'k [u8]) {
         self.declared.push((key, Mode::Shared));
     }
 
-    /// 独占访问：作用域上可以读写这个键。
+    /// 独占访问：单元可以读写这个键。
     #[inline(always)]
     pub fn write(&mut self, key: &'k [u8]) {
         self.declared.push((key, Mode::Exclusive));
@@ -121,89 +121,85 @@ fn permit_by_content<'k>(
 
 #[cfg(test)]
 mod tests {
-    use crate::engine::{Access, AccessError, Departed, Elements, Engine, Operations};
+    use crate::engine::{Access, AccessError, Elements, Engine, Operations, Submitted, Unit};
 
     #[test]
     fn an_operation_on_an_undeclared_key_is_rejected() {
-        let engine = Engine::new();
         let mut access = Access::default();
         access.write(b"declared");
-        let mut scope = engine.admit(access);
+        let mut unit = Unit::new(access);
 
-        assert_eq!(scope.get(b"other"), Err(AccessError::Undeclared));
-        assert_eq!(scope.set(b"other", b"v"), Err(AccessError::Undeclared));
-        assert_eq!(scope.delete(b"other"), Err(AccessError::Undeclared));
+        assert_eq!(unit.get(b"other"), Err(AccessError::Undeclared));
+        assert_eq!(unit.set(b"other", b"v"), Err(AccessError::Undeclared));
+        assert_eq!(unit.delete(b"other"), Err(AccessError::Undeclared));
         assert_eq!(
-            scope.push_back(b"other", Elements::Borrowed(&[b"a"])),
+            unit.push_back(b"other", Elements::Borrowed(&[b"a"])),
             Err(AccessError::Undeclared)
         );
-        assert_eq!(scope.pop_front(b"other"), Err(AccessError::Undeclared));
-        assert_eq!(scope.get(b"declared"), Ok(()));
+        assert_eq!(unit.pop_front(b"other"), Err(AccessError::Undeclared));
+        assert_eq!(unit.get(b"declared"), Ok(()));
     }
 
     #[test]
     fn a_write_to_a_key_declared_for_reading_is_rejected() {
-        let engine = Engine::new();
         let mut access = Access::default();
         access.read(b"key");
-        let mut scope = engine.admit(access);
+        let mut unit = Unit::new(access);
 
-        assert_eq!(scope.set(b"key", b"v"), Err(AccessError::ReadOnly));
-        assert_eq!(scope.delete(b"key"), Err(AccessError::ReadOnly));
+        assert_eq!(unit.set(b"key", b"v"), Err(AccessError::ReadOnly));
+        assert_eq!(unit.delete(b"key"), Err(AccessError::ReadOnly));
         assert_eq!(
-            scope.push_back(b"key", Elements::Borrowed(&[b"a"])),
+            unit.push_back(b"key", Elements::Borrowed(&[b"a"])),
             Err(AccessError::ReadOnly)
         );
-        assert_eq!(scope.pop_front(b"key"), Err(AccessError::ReadOnly));
-        assert_eq!(scope.get(b"key"), Ok(()), "共享访问可以读");
+        assert_eq!(unit.pop_front(b"key"), Err(AccessError::ReadOnly));
+        assert_eq!(unit.get(b"key"), Ok(()), "共享访问可以读");
     }
 
     #[test]
     fn an_access_set_declared_by_operations_grants_their_modes() {
-        let engine = Engine::new();
         let mut access = Access::default();
         access.get(b"read");
         access.set(b"set", b"v");
         access.delete(b"deleted");
         access.push_back(b"pushed", Elements::Borrowed(&[b"a"]));
         access.pop_front(b"popped");
-        let mut scope = engine.admit(access);
+        let mut unit = Unit::new(access);
 
-        assert_eq!(scope.get(b"read"), Ok(()));
-        assert_eq!(scope.set(b"set", b"v"), Ok(()));
-        assert_eq!(scope.delete(b"deleted"), Ok(()));
+        assert_eq!(unit.get(b"read"), Ok(()));
+        assert_eq!(unit.set(b"set", b"v"), Ok(()));
+        assert_eq!(unit.delete(b"deleted"), Ok(()));
         assert_eq!(
-            scope.push_back(b"pushed", Elements::Borrowed(&[b"a"])),
+            unit.push_back(b"pushed", Elements::Borrowed(&[b"a"])),
             Ok(())
         );
-        assert_eq!(scope.pop_front(b"popped"), Ok(()));
+        assert_eq!(unit.pop_front(b"popped"), Ok(()));
         assert_eq!(
-            scope.set(b"read", b"v"),
+            unit.set(b"read", b"v"),
             Err(AccessError::ReadOnly),
             "读操作只声明共享访问"
         );
-        assert_eq!(scope.get(b"popped"), Ok(()), "写操作声明独占访问，也可以读");
+        assert_eq!(unit.get(b"popped"), Ok(()), "写操作声明独占访问，也可以读");
     }
 
     #[test]
     fn operations_issued_out_of_declaration_order_are_still_checked() {
-        let engine = Engine::new();
         let mut access = Access::default();
         access.read(b"read");
         access.write(b"written");
         access.read(b"both");
         access.write(b"both");
-        let mut scope = engine.admit(access);
+        let mut unit = Unit::new(access);
 
-        assert_eq!(scope.set(b"written", b"v"), Ok(()));
-        assert_eq!(scope.get(b"read"), Ok(()));
-        assert_eq!(scope.set(b"read", b"v"), Err(AccessError::ReadOnly));
+        assert_eq!(unit.set(b"written", b"v"), Ok(()));
+        assert_eq!(unit.get(b"read"), Ok(()));
+        assert_eq!(unit.set(b"read", b"v"), Err(AccessError::ReadOnly));
         assert_eq!(
-            scope.delete(b"both"),
+            unit.delete(b"both"),
             Ok(()),
             "同一个键声明了多次时取最强的模式"
         );
-        assert_eq!(scope.get(b"written"), Ok(()), "独占访问也可以读");
+        assert_eq!(unit.get(b"written"), Ok(()), "独占访问也可以读");
     }
 
     #[test]
@@ -211,10 +207,10 @@ mod tests {
         let engine = Engine::new();
         let mut access = Access::default();
         access.write(b"declared");
-        let mut scope = engine.admit(access);
-        assert_eq!(scope.set(b"declared", b"1"), Ok(()));
-        assert_eq!(scope.set(b"undeclared", b"2"), Err(AccessError::Undeclared));
-        let Departed::Complete(mut outcomes) = scope.depart() else {
+        let mut unit = Unit::new(access);
+        assert_eq!(unit.set(b"declared", b"1"), Ok(()));
+        assert_eq!(unit.set(b"undeclared", b"2"), Err(AccessError::Undeclared));
+        let Submitted::Ready(mut outcomes) = engine.submit(unit) else {
             panic!("本核的单元当场完成")
         };
         outcomes.stored();
@@ -223,10 +219,10 @@ mod tests {
         let mut access = Access::default();
         access.read(b"declared");
         access.read(b"undeclared");
-        let mut scope = engine.admit(access);
-        scope.get(b"declared").unwrap();
-        scope.get(b"undeclared").unwrap();
-        let Departed::Complete(mut outcomes) = scope.depart() else {
+        let mut unit = Unit::new(access);
+        unit.get(b"declared").unwrap();
+        unit.get(b"undeclared").unwrap();
+        let Submitted::Ready(mut outcomes) = engine.submit(unit) else {
             panic!("本核的单元当场完成")
         };
         assert_eq!(outcomes.got(), Ok(Some(&b"1"[..])));

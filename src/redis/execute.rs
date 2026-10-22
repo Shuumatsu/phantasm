@@ -8,7 +8,7 @@ use super::unit::{
     UnitReply, count_operations, issue, write_blocking_pop, write_hello, write_pong,
 };
 use super::wire::RequestFrame;
-use crate::engine::{Access, Departed, Engine, Operations};
+use crate::engine::{Access, Engine, Operations, Submitted, Unit};
 
 #[must_use = "挂起的单元要等它写入回复，否则回复丢失"]
 pub enum Handled<'engine> {
@@ -69,11 +69,11 @@ fn execute<'engine>(
         }
 
         Command::PopFrontBlocking { key, timeout } => match engine.pop_front_or_wait(key) {
-            Departed::Complete(mut outcomes) => {
+            Submitted::Ready(mut outcomes) => {
                 client.reply(|encoder| write_blocking_pop(encoder, key, outcomes.popped()));
                 Handled::Replied
             }
-            Departed::Pending(handle) => {
+            Submitted::Pending(handle) => {
                 let deadline = timeout.deadline_from(Instant::now());
                 Handled::Pending(Pending::blocking_pop(handle, key, deadline))
             }
@@ -82,9 +82,14 @@ fn execute<'engine>(
         keyed => {
             let mut access = Access::default();
             let Ok(_) = issue(&keyed, &mut access);
-            let mut scope = engine.admit(access);
-            let shape = issue(&keyed, &mut scope).expect(ISSUED_AS_DECLARED);
-            reply_or_pend(scope.depart(), UnitReply::Command(shape), client_id, client)
+            let mut unit = Unit::new(access);
+            let shape = issue(&keyed, &mut unit).expect(ISSUED_AS_DECLARED);
+            reply_or_pend(
+                engine.submit(unit),
+                UnitReply::Command(shape),
+                client_id,
+                client,
+            )
         }
     }
 }
@@ -106,47 +111,47 @@ fn control_transaction<'engine>(
     Handled::Replied
 }
 
-/// 队列里的全部命令在同一个作用域里按排队次序执行。
+/// 队列里的全部命令在同一个单元里按排队次序执行。
 fn commit<'engine>(
     queued: &[Command<Owned>],
     client_id: u64,
     engine: &'engine Engine,
     sink: &impl ReplySink,
 ) -> Handled<'engine> {
-    // 访问集按整个事务的操作数备一次空间，逐条声明时不再扩容；作用域随后按访问集备好。
+    // 访问集按整个事务的操作数备一次空间，逐条声明时不再扩容；单元随后按访问集备好。
     let mut access = Access::default();
     access.reserve(count_operations(queued));
     for command in queued {
         let Ok(_) = issue(command, &mut access);
     }
-    let mut scope = engine.admit(access);
+    let mut unit = Unit::new(access);
     let shapes = queued
         .iter()
-        .map(|command| issue(command, &mut scope).expect(ISSUED_AS_DECLARED))
+        .map(|command| issue(command, &mut unit).expect(ISSUED_AS_DECLARED))
         .collect();
     reply_or_pend(
-        scope.depart(),
+        engine.submit(unit),
         UnitReply::Transaction(shapes),
         client_id,
         sink,
     )
 }
 
-/// 作用域单元当场完成时立即写回复，否则连同回复形状交给调用方等待。
-// 内联进调用方，离开的结果就地取用，不必整体搬进另一个栈帧。
+/// 单元当场完成时立即写回复，否则连同回复形状交给调用方等待。
+// 内联进调用方，提交的结果就地取用，不必整体搬进另一个栈帧。
 #[inline(always)]
 fn reply_or_pend<'engine>(
-    departed: Departed<'engine, '_>,
+    submitted: Submitted<'engine, '_>,
     reply: UnitReply<&[u8]>,
     client_id: u64,
     sink: &impl ReplySink,
 ) -> Handled<'engine> {
-    match departed {
-        Departed::Complete(mut outcomes) => {
+    match submitted {
+        Submitted::Ready(mut outcomes) => {
             sink.reply(|encoder| reply.write(&mut outcomes, client_id, encoder));
             Handled::Replied
         }
-        Departed::Pending(handle) => {
+        Submitted::Pending(handle) => {
             Handled::Pending(Pending::results(handle, reply.copied(), client_id))
         }
     }
@@ -485,13 +490,13 @@ mod tests {
     }
 
     #[test]
-    fn a_departed_waiter_leaves_the_queue() {
+    fn a_disconnected_waiter_leaves_the_queue() {
         let engine = Engine::new();
-        let mut departed = Peer::new(&engine);
+        let mut disconnected = Peer::new(&engine);
         let mut waiter = Peer::new(&engine);
         let mut pusher = Peer::new(&engine);
 
-        let forever = departed.pend("BLPOP list 0");
+        let forever = disconnected.pend("BLPOP list 0");
         assert_eq!(forever.deadline(), None);
         drop(forever);
         let mut blocked = waiter.pend("BLPOP list 0");
@@ -585,7 +590,7 @@ mod tests {
         assert_eq!(
             Peer::new(cores.engine(1)).run(&format!("RPUSH {list} a")),
             b":1\r\n",
-            "撤销的等待者已经离开队列"
+            "撤销的等待者已经出队"
         );
         assert!(cores.are_quiescent());
     }
@@ -638,7 +643,7 @@ mod tests {
             assert_eq!(
                 pusher.run(&format!("LPOP {list}")),
                 b"$1\r\na\r\n",
-                "撤销的等待者已经离开队列，元素留在列表里"
+                "撤销的等待者已经出队，元素留在列表里"
             );
             assert!(cores.are_quiescent());
         }

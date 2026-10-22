@@ -1,7 +1,7 @@
 //! 确定性模拟：同一线程上的 N 个核各有一个 engine，连接把流水线请求经 `handle_request` 送进
 //! 所在核的 engine，消息按生成的次序逐条投递，每条通道保持 FIFO。连接像读取任务一样在单元挂起
 //! 时与自己撤销之后立即轮询一次，此后只在被唤醒之后轮询；轮询本身也是生成的一步，期限、对端
-//! 关闭与离开因此可以落在已经完成、还没轮询的单元上。期望的回复来自独立的模型：每个 shard 按
+//! 关闭与断开因此可以落在已经完成、还没轮询的单元上。期望的回复来自独立的模型：每个 shard 按
 //! engine 实际执行的次序串行重放各片，交接与撤销也在它们生效的那一步重放；回复的字节由模型
 //! 自己编码。
 
@@ -59,9 +59,9 @@ enum Step {
     TimeOut { expiring: Index },
     /// 对端关闭写方向，仍然接收回复。
     HalfClose { connection: Index },
-    /// 一条有挂起单元的连接离开，同一个核上随即换一条新连接。
+    /// 一条有挂起单元的连接断开，同一个核上随即换一条新连接。
     Disconnect { pending: Index },
-    /// 一条被唤醒、还没轮询的连接离开：单元已经完成，结果没有取走。
+    /// 一条被唤醒、还没轮询的连接断开：单元已经完成，结果没有取走。
     DisconnectWoken { woken: Index },
 }
 
@@ -70,7 +70,7 @@ enum Step {
 enum Drain {
     /// 先投递到网络为空，再轮询：完成的单元在轮询之前还会收到迟到的消息。
     DeliverBeforePolling,
-    /// 按生成的次序投递、轮询与离开。
+    /// 按生成的次序投递、轮询与断开。
     Scheduled(Vec<Step>),
 }
 
@@ -101,7 +101,7 @@ fn unit() -> impl Strategy<Value = Unit> {
 }
 
 fn step() -> impl Strategy<Value = Step> {
-    // 轮询远少于投递，离开多半选被唤醒、还没轮询的连接：迟到的消息与离开常常落在已经完成、还没
+    // 轮询远少于投递，断开多半选被唤醒、还没轮询的连接：迟到的消息与断开常常落在已经完成、还没
     // 取走结果的单元上。
     prop_oneof![
         12 => (any::<Index>(), unit()).prop_map(|(connection, unit)| Step::Request { connection, unit }),
@@ -214,7 +214,7 @@ impl Planned {
         }
     }
 
-    /// 命令在作用域上的操作，按调用顺序；单独的 `BLPOP` 是它唯一的弹出。
+    /// 命令在单元上的操作，按调用顺序；单独的 `BLPOP` 是它唯一的弹出。
     fn operations(&self) -> Vec<Operation> {
         match self {
             Self::Get(key) => vec![Operation::Get(key.clone())],
@@ -421,7 +421,7 @@ struct UnitModel {
     peer_closed_first: bool,
 }
 
-/// 离开时按路由记下的远端片，等着对应通道上的 `Admit`。
+/// 提交时按路由记下的远端片，等着对应通道上的 `Admit`。
 enum ExpectedAdmit {
     Piece {
         unit: UnitId,
@@ -455,7 +455,7 @@ impl Model {
         shard_of(key, self.cores).index()
     }
 
-    /// 单元在 `home` 号核上离开：本核的片当场执行，远端的片记作对应通道上预期的 `Admit`。
+    /// 单元在 `home` 号核上提交：本核的片当场执行，远端的片记作对应通道上预期的 `Admit`。
     fn issue(&mut self, home: usize, commands: &[Planned], transaction: bool) -> UnitId {
         let unit = self.units.len();
         let operations: Vec<Operation> = commands.iter().flat_map(Planned::operations).collect();
@@ -568,7 +568,7 @@ impl Model {
                     .admits
                     .get_mut(&(from, to))
                     .and_then(VecDeque::pop_front)
-                    .expect("每条 Admit 对应离开时按路由记下的一片");
+                    .expect("每条 Admit 对应提交时按路由记下的一片");
                 match (observed.kind, admit) {
                     (MessageKind::Admit, ExpectedAdmit::Piece { unit, operations }) => {
                         self.learn(observed.unit, unit);
@@ -578,7 +578,7 @@ impl Model {
                         self.learn(observed.unit, unit);
                         self.pop_or_wait(to, unit);
                     }
-                    _ => panic!("Admit 的种类与离开时记下的片不符"),
+                    _ => panic!("Admit 的种类与提交时记下的片不符"),
                 }
             }
             MessageKind::Revoke => {
@@ -771,7 +771,7 @@ struct Connection<'e> {
 
 /// 一条连接的会话、输入与回复。连接结束时收到的回复连同期望的回复留到最后检查，其余随之丢弃。
 struct Live<'e> {
-    /// 挂起的单元完成时置位。每条连接各有一个：离开的连接收到的唤醒落不到新连接上。
+    /// 挂起的单元完成时置位。每条连接各有一个：断开的连接收到的唤醒落不到新连接上。
     flag: Arc<Flag>,
     waker: Waker,
     session: Session,
@@ -1203,7 +1203,7 @@ impl<'e> Simulation<'e> {
             .revoke_for_peer_close();
     }
 
-    /// 连接离开：挂起的阻塞弹出随之撤销，会话与暂存的输入随之丢弃。
+    /// 连接断开：挂起的阻塞弹出随之撤销，会话与暂存的输入随之丢弃。
     fn disconnect(&mut self, index: usize) {
         if let Some(unit) = self.pending_blocking_pop(index) {
             self.model.revoke_from(self.connections[index].core, unit);

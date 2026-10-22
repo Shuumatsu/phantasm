@@ -253,7 +253,7 @@ impl<'connection> Reader<'connection> {
     /// 单元完成、期限到达、接收结束以任何次序就绪。期限只撤销等待，回复仍等句柄完成时写入。
     ///
     /// 只有加入了等待者的阻塞弹出在等待期间继续接收并暂存字节：它在等别的连接，可能一直等下去，
-    /// 不接收就看不到对端关闭，离开的客户端会一直占着等待者与名额。其余单元的结果总会到齐，等待
+    /// 不接收就看不到对端关闭，断开的客户端会一直占着等待者与名额。其余单元的结果总会到齐，等待
     /// 期间停止接收，背压传到客户端。远端的阻塞弹出在加入等待者时唤醒读取任务，所以每次轮询都
     /// 重新判断。
     ///
@@ -604,7 +604,7 @@ mod tests {
         });
 
         let mut event_loop = EventLoop::new(&IoUringConfig::default()).unwrap();
-        let after_departure = event_loop
+        let after_disconnect = event_loop
             .block_on(async move {
                 let state = serving_state(Engine::new());
                 let mut permits = ConnectionPermits::new(1);
@@ -633,8 +633,8 @@ mod tests {
             "对端关闭写方向撤销了阻塞弹出，它的回复丢弃，此后的请求也不再处理"
         );
         assert_eq!(
-            after_departure, b":1\r\n$1\r\nx\r\n",
-            "撤销的等待者已经离开队列，元素留在列表里"
+            after_disconnect, b":1\r\n$1\r\nx\r\n",
+            "撤销的等待者已经出队，元素留在列表里"
         );
     }
 

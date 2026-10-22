@@ -4,8 +4,8 @@ use smallvec::SmallVec;
 use super::access::Mode;
 use super::shard::WrongType;
 
-/// 单元的操作，每个只带一个键：准入之前记进访问集，`get` 共享访问，其余独占访问；准入之后
-/// 按调用顺序记到作用域上。
+/// 单元的操作，每个只带一个键：创建单元之前记进访问集，`get` 共享访问，其余独占访问；创建之后
+/// 按调用顺序记到单元上。
 pub trait Operations<'k> {
     type Error;
 
@@ -15,7 +15,7 @@ pub trait Operations<'k> {
     fn push_back(&mut self, key: &'k [u8], elements: Elements<'k>) -> Result<(), Self::Error>;
     fn pop_front(&mut self, key: &'k [u8]) -> Result<(), Self::Error>;
 
-    /// 接下来还有 `additional` 个操作：要记下它们时一次备好空间。缺省不备：作用域在准入时已按
+    /// 接下来还有 `additional` 个操作：要记下它们时一次备好空间。缺省不备：单元在创建时已按
     /// 访问集备好。
     fn reserve(&mut self, _additional: usize) {}
 }
@@ -27,7 +27,7 @@ pub enum Elements<'k> {
     Owned(&'k [Bytes]),
 }
 
-/// 作用域上记下的一个操作，只带一个键。
+/// 单元上记下的一个操作，只带一个键。
 #[derive(Debug, Clone, Copy)]
 pub(in crate::engine) enum Operation<'k> {
     Get {

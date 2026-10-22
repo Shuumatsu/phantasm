@@ -5,7 +5,7 @@ use crate::engine::operation::{Operation, OwnedOutcomes};
 use crate::engine::recorded::Recorded;
 use crate::runtime::cores::CoreId;
 
-/// 有操作落在别的 shard 上的单元按 shard 分成的片：离开时按它取出各片的操作，各片的结果到齐
+/// 有操作落在别的 shard 上的单元按 shard 分成的片：提交时按它取出各片的操作，各片的结果到齐
 /// 之后按它排回调用顺序。
 pub(super) struct Pieces {
     /// 各片的 shard，按首次出现的次序；下标就是片号。

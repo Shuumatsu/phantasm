@@ -36,7 +36,7 @@ impl<'e> Handle<'e> {
     }
 
     /// 撤销阻塞弹出的等待。撤销先生效时结果为空；授予时的弹出或交接先于撤销时，结果是弹出的
-    /// 元素，授予时键不是列表则是类型错误。结果由之后的轮询取得，撤销本身不唤醒。作用域单元
+    /// 元素，授予时键不是列表则是类型错误。结果由之后的轮询取得，撤销本身不唤醒。其余单元
     /// 没有等待可撤销。完成之后调用无效果。
     pub fn revoke(&mut self) {
         if !self.completed {
@@ -64,7 +64,7 @@ impl Drop for Handle<'_> {
     fn drop(&mut self) {
         if !self.completed {
             let address = self.address;
-            self.engine.transition(|state| ((), state.release(address)));
+            self.engine.transition(|state| ((), state.abandon(address)));
         }
     }
 }

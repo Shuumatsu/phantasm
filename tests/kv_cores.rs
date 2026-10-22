@@ -380,11 +380,11 @@ fn timeouts_racing_pushes_reply_exactly_once_and_conserve_elements() {
 
 #[test]
 fn a_disconnected_waiter_on_another_core_leaves_the_queue() {
-    let list = key_on(1, "departed");
-    let mut departed = Client::connect_on(0);
-    departed.send(&["BLPOP", &list, "0"]);
-    departed.expect_silence();
-    drop(departed);
+    let list = key_on(1, "disconnected");
+    let mut disconnected = Client::connect_on(0);
+    disconnected.send(&["BLPOP", &list, "0"]);
+    disconnected.expect_silence();
+    drop(disconnected);
 
     let mut waiting = Client::connect_on(2);
     waiting.send(&["BLPOP", &list, "0"]);

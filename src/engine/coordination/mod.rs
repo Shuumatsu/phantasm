@@ -131,7 +131,7 @@ impl State {
 
     /// 单元有操作落在别的 shard 上：每个远端 shard 的操作合成一条 `Admit`，按 shard 首次出现的
     /// 次序连续发出；本核的片当场执行并交接。各片的结果随 `Granted` 回到返回的条目。
-    pub(in crate::engine) fn depart_across(
+    pub(in crate::engine) fn submit_across(
         &mut self,
         operations: Recorded<Operation<'_>>,
         first: FirstRemote,
@@ -231,7 +231,7 @@ impl State {
         let polled = match &mut entry.state {
             EntryState::Complete(outcomes) => {
                 let outcomes = mem::take(outcomes);
-                self.let_go(address, &mut effects);
+                self.disown(address, &mut effects);
                 Poll::Ready(outcomes)
             }
             _ => {
@@ -292,17 +292,17 @@ impl State {
         }
     }
 
-    /// 句柄在完成之前析构：阻塞弹出随之撤销，其余单元的结果丢弃。
-    pub(in crate::engine) fn release(&mut self, address: EntryAddress) -> Effects {
+    /// 句柄在完成之前析构，放弃结果：阻塞弹出随之撤销，其余单元的结果丢弃。
+    pub(in crate::engine) fn abandon(&mut self, address: EntryAddress) -> Effects {
         self.revoke(address);
         let mut effects = Effects::default();
-        self.let_go(address, &mut effects);
+        self.disown(address, &mut effects);
         effects
     }
 
     /// 句柄不再等结局：取走了结局，或者在完成之前析构。它留下的 waker 取下，没取走的结果丢弃；
     /// 条目转为无主，预期的消息到齐后回收。
-    fn let_go(&mut self, address: EntryAddress, effects: &mut Effects) {
+    fn disown(&mut self, address: EntryAddress, effects: &mut Effects) {
         let entry = self.in_flight.get_mut(address).expect(HELD_BY_ITS_HANDLE);
         entry.held = false;
         effects.released.extend(entry.waker.take());
@@ -550,7 +550,7 @@ mod tests {
         Cores, MessageKind, Reentry, complete, flagged, get, pending, poll, pop, popped, push,
         reentering, wait,
     };
-    use crate::engine::{Access, Elements, Operations};
+    use crate::engine::{Access, Elements, Operations, Unit};
 
     /// 两个核：单元由 0 号核协调，键落在 1 号 shard 上。
     fn remote_list(cores: &Cores) -> String {
@@ -572,12 +572,11 @@ mod tests {
         let mut access = Access::default();
         access.write(key.as_bytes());
         access.write(list.as_bytes());
-        let mut scope = engine.admit(access);
-        scope.set(key.as_bytes(), b"value").unwrap();
-        scope
-            .push_back(list.as_bytes(), Elements::Borrowed(&[b"a"]))
+        let mut unit = Unit::new(access);
+        unit.set(key.as_bytes(), b"value").unwrap();
+        unit.push_back(list.as_bytes(), Elements::Borrowed(&[b"a"]))
             .unwrap();
-        let mut outcomes = complete(scope.depart());
+        let mut outcomes = complete(engine.submit(unit));
         outcomes.stored();
         assert_eq!(outcomes.pushed(), Ok(1));
         drop(outcomes);
@@ -595,9 +594,9 @@ mod tests {
         let key = cores.key_on(1, "key");
         let mut access = Access::default();
         access.write(key.as_bytes());
-        let mut scope = cores.engine(0).admit(access);
-        scope.set(key.as_bytes(), b"value").unwrap();
-        let mut handle = pending(scope.depart());
+        let mut unit = Unit::new(access);
+        unit.set(key.as_bytes(), b"value").unwrap();
+        let mut handle = pending(cores.engine(0).submit(unit));
         let flag = flagged(&mut handle);
 
         assert_eq!(kinds(&cores, 0, 1), [MessageKind::Admit]);
@@ -630,15 +629,15 @@ mod tests {
         for key in &keys {
             access.write(key.as_bytes());
         }
-        let mut scope = cores.engine(0).admit(access);
+        let mut unit = Unit::new(access);
         for key in &keys {
-            scope.set(key.as_bytes(), key.as_bytes()).unwrap();
+            unit.set(key.as_bytes(), key.as_bytes()).unwrap();
         }
-        let mut handle = pending(scope.depart());
+        let mut handle = pending(cores.engine(0).submit(unit));
         assert_eq!(
             get(cores.engine(0), keys[3].as_bytes()).as_deref(),
             Some(keys[3].as_bytes()),
-            "本核的片在离开时当场执行"
+            "本核的片在提交时当场执行"
         );
 
         let one = cores.deliver(0, 1).expect("发往 1 号 shard 的 Admit");
@@ -676,9 +675,9 @@ mod tests {
         for (shard, key) in keys.iter().enumerate() {
             let mut access = Access::default();
             access.write(key.as_bytes());
-            let mut scope = cores.engine(shard).admit(access);
-            scope.set(key.as_bytes(), key.as_bytes()).unwrap();
-            complete(scope.depart()).stored();
+            let mut unit = Unit::new(access);
+            unit.set(key.as_bytes(), key.as_bytes()).unwrap();
+            complete(cores.engine(shard).submit(unit)).stored();
         }
 
         let [zero, one, two] = [0, 1, 2].map(|shard| keys[shard].as_bytes());
@@ -686,14 +685,14 @@ mod tests {
         for key in [two, zero, one] {
             access.write(key);
         }
-        let mut scope = cores.engine(0).admit(access);
-        scope.get(two).unwrap();
-        scope.get(zero).unwrap();
-        scope.get(one).unwrap();
-        scope.delete(one).unwrap();
-        scope.get(two).unwrap();
-        scope.get(one).unwrap();
-        let mut handle = pending(scope.depart());
+        let mut unit = Unit::new(access);
+        unit.get(two).unwrap();
+        unit.get(zero).unwrap();
+        unit.get(one).unwrap();
+        unit.delete(one).unwrap();
+        unit.get(two).unwrap();
+        unit.get(one).unwrap();
+        let mut handle = pending(cores.engine(0).submit(unit));
         let flag = flagged(&mut handle);
 
         assert_eq!(kinds(&cores, 0, 2), [MessageKind::Admit]);
@@ -783,11 +782,10 @@ mod tests {
         cores.deliver_all();
         let mut access = Access::default();
         access.write(list.as_bytes());
-        let mut scope = cores.engine(0).admit(access);
-        scope
-            .push_back(list.as_bytes(), Elements::Borrowed(&[b"c"]))
+        let mut unit = Unit::new(access);
+        unit.push_back(list.as_bytes(), Elements::Borrowed(&[b"c"]))
             .unwrap();
-        let mut pusher = pending(scope.depart());
+        let mut pusher = pending(cores.engine(0).submit(unit));
         assert_eq!(kinds(&cores, 0, 1), [MessageKind::Admit]);
         assert_eq!(
             kinds(&cores, 1, 0),
@@ -985,10 +983,10 @@ mod tests {
         let mut access = Access::default();
         access.write(one.as_bytes());
         access.write(two.as_bytes());
-        let mut scope = cores.engine(0).admit(access);
-        scope.set(one.as_bytes(), b"1").unwrap();
-        scope.set(two.as_bytes(), b"2").unwrap();
-        drop(pending(scope.depart()));
+        let mut unit = Unit::new(access);
+        unit.set(one.as_bytes(), b"1").unwrap();
+        unit.set(two.as_bytes(), b"2").unwrap();
+        drop(pending(cores.engine(0).submit(unit)));
 
         assert_eq!(kinds(&cores, 0, 1), [MessageKind::Admit]);
         assert_eq!(kinds(&cores, 1, 0), [MessageKind::Granted]);
@@ -1002,7 +1000,7 @@ mod tests {
                 get(cores.engine(2), two.as_bytes())
             ],
             [Some(b"1".to_vec()), Some(b"2".to_vec())],
-            "离开之后单元执行到底，与句柄还在不在无关"
+            "提交之后单元执行到底，与句柄还在不在无关"
         );
     }
 
@@ -1013,9 +1011,9 @@ mod tests {
         let key = cores.key_on(1, "key");
         let mut access = Access::default();
         access.read(key.as_bytes());
-        let mut scope = cores.engine(0).admit(access);
-        scope.get(key.as_bytes()).unwrap();
-        let mut handle = pending(scope.depart());
+        let mut unit = Unit::new(access);
+        unit.get(key.as_bytes()).unwrap();
+        let mut handle = pending(cores.engine(0).submit(unit));
         assert!(poll(&mut handle, &reentering()).is_pending());
 
         assert_eq!(kinds(&cores, 0, 1), [MessageKind::Admit]);
@@ -1072,12 +1070,11 @@ mod tests {
         let mut access = Access::default();
         access.write(list.as_bytes());
         access.write(remote.as_bytes());
-        let mut scope = cores.engine(0).admit(access);
-        scope
-            .push_back(list.as_bytes(), Elements::Borrowed(&[b"a"]))
+        let mut unit = Unit::new(access);
+        unit.push_back(list.as_bytes(), Elements::Borrowed(&[b"a"]))
             .unwrap();
-        scope.set(remote.as_bytes(), b"value").unwrap();
-        let mut pusher = pending(scope.depart());
+        unit.set(remote.as_bytes(), b"value").unwrap();
+        let mut pusher = pending(cores.engine(0).submit(unit));
         assert_eq!(
             reentry.count(),
             2,
@@ -1105,11 +1102,10 @@ mod tests {
 
         let mut access = Access::default();
         access.write(list.as_bytes());
-        let mut scope = cores.engine(0).admit(access);
-        scope
-            .push_back(list.as_bytes(), Elements::Borrowed(&[b"a"]))
+        let mut unit = Unit::new(access);
+        unit.push_back(list.as_bytes(), Elements::Borrowed(&[b"a"]))
             .unwrap();
-        let mut pusher = pending(scope.depart());
+        let mut pusher = pending(cores.engine(0).submit(unit));
         assert_eq!(kinds(&cores, 0, 1), [MessageKind::Admit]);
         assert_eq!(
             reentry.count(),

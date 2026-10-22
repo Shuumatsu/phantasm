@@ -16,7 +16,8 @@ pub(crate) use super::coordination::{MessageKind, Observed, UnitTag};
 use super::operation::Operation;
 use super::recorded::Recorded;
 use super::{
-    Access, Departed, Elements, Engine, Handle, Message, Operations, Outcomes, WrongType, shard_of,
+    Access, Elements, Engine, Handle, Message, Operations, Outcomes, Submitted, Unit, WrongType,
+    shard_of,
 };
 use crate::runtime::cores::CoreId;
 use crate::runtime::mailbox::InProcessNetwork;
@@ -97,7 +98,7 @@ pub(crate) fn key_on(cores: usize, shard: usize, name: &str) -> String {
         .expect("编号足够多时每个 shard 都有键")
 }
 
-/// 依次读取 `keys` 的单元在作用域上记下的操作。
+/// 依次读取 `keys` 的单元记下的操作。
 pub(in crate::engine) fn gets(keys: &[String]) -> Recorded<Operation<'_>> {
     let mut operations = Recorded::default();
     for key in keys {
@@ -224,18 +225,18 @@ pub(crate) fn popped(handle: &mut Handle<'_>) -> Option<Bytes> {
 }
 
 #[track_caller]
-pub(crate) fn complete<'e, 'k>(departed: Departed<'e, 'k>) -> Outcomes<'e, 'k> {
-    match departed {
-        Departed::Complete(outcomes) => outcomes,
-        Departed::Pending(_) => panic!("键都在本核的单元当场完成"),
+pub(crate) fn complete<'e, 'k>(submitted: Submitted<'e, 'k>) -> Outcomes<'e, 'k> {
+    match submitted {
+        Submitted::Ready(outcomes) => outcomes,
+        Submitted::Pending(_) => panic!("键都在本核的单元当场完成"),
     }
 }
 
 #[track_caller]
-pub(crate) fn pending<'e>(departed: Departed<'e, '_>) -> Handle<'e> {
-    match departed {
-        Departed::Pending(handle) => handle,
-        Departed::Complete(_) => panic!("单元应当挂起"),
+pub(crate) fn pending<'e>(submitted: Submitted<'e, '_>) -> Handle<'e> {
+    match submitted {
+        Submitted::Pending(handle) => handle,
+        Submitted::Ready(_) => panic!("单元应当挂起"),
     }
 }
 
@@ -243,8 +244,8 @@ pub(crate) fn pending<'e>(departed: Departed<'e, '_>) -> Handle<'e> {
 #[track_caller]
 pub(crate) fn wait<'e>(engine: &'e Engine, key: &[u8]) -> Handle<'e> {
     match engine.pop_front_or_wait(key) {
-        Departed::Pending(handle) => handle,
-        Departed::Complete(_) => panic!("列表应当为空"),
+        Submitted::Pending(handle) => handle,
+        Submitted::Ready(_) => panic!("列表应当为空"),
     }
 }
 
@@ -254,25 +255,28 @@ pub(crate) fn wait<'e>(engine: &'e Engine, key: &[u8]) -> Handle<'e> {
 pub(crate) fn push(engine: &Engine, key: &[u8], elements: &[&[u8]]) {
     let mut access = Access::default();
     access.write(key);
-    let mut scope = engine.admit(access);
-    scope.push_back(key, Elements::Borrowed(elements)).unwrap();
-    complete(scope.depart()).pushed().unwrap();
+    let mut unit = Unit::new(access);
+    unit.push_back(key, Elements::Borrowed(elements)).unwrap();
+    complete(engine.submit(unit)).pushed().unwrap();
 }
 
 #[track_caller]
 pub(crate) fn pop(engine: &Engine, key: &[u8]) -> Result<Option<Bytes>, WrongType> {
     let mut access = Access::default();
     access.write(key);
-    let mut scope = engine.admit(access);
-    scope.pop_front(key).unwrap();
-    complete(scope.depart()).popped()
+    let mut unit = Unit::new(access);
+    unit.pop_front(key).unwrap();
+    complete(engine.submit(unit)).popped()
 }
 
 #[track_caller]
 pub(crate) fn get(engine: &Engine, key: &[u8]) -> Option<Vec<u8>> {
     let mut access = Access::default();
     access.read(key);
-    let mut scope = engine.admit(access);
-    scope.get(key).unwrap();
-    complete(scope.depart()).got().unwrap().map(<[u8]>::to_vec)
+    let mut unit = Unit::new(access);
+    unit.get(key).unwrap();
+    complete(engine.submit(unit))
+        .got()
+        .unwrap()
+        .map(<[u8]>::to_vec)
 }

@@ -77,7 +77,7 @@ impl Gathering {
         Self { pieces, results }
     }
 
-    /// 一片的结果：本核的片在离开时执行，远端的片随 `Granted` 回来。
+    /// 一片的结果：本核的片在提交时执行，远端的片随 `Granted` 回来。
     pub(super) fn fill(&mut self, shard: CoreId, outcomes: OwnedOutcomes) {
         let piece = self
             .pieces
