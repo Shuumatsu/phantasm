@@ -1,12 +1,9 @@
 use bytes::Bytes;
 use smallvec::SmallVec;
 
-use super::access::Mode;
-use super::shard::WrongType;
-
-/// 单元的操作，每个只带一个键：创建单元之前记进访问集，`get` 共享访问，其余独占访问；创建之后
-/// 按调用顺序记到单元上。
-pub trait Operations<'k> {
+/// 操作接收方：单元的操作，每个只带一个键。创建单元之前记进访问集，`get` 读，其余写；创建
+/// 之后按调用顺序记到单元上。
+pub trait OperationSink<'k> {
     type Error;
 
     fn get(&mut self, key: &'k [u8]) -> Result<(), Self::Error>;
@@ -19,9 +16,20 @@ pub trait Operations<'k> {
 /// 追加到列表的元素，按调用方的存放方式借来：字节切片或 `Bytes`；至少一个，由调用方保证。
 #[derive(Debug, Clone, Copy)]
 pub enum Elements<'k> {
-    Borrowed(&'k [&'k [u8]]),
-    Owned(&'k [Bytes]),
+    Slices(&'k [&'k [u8]]),
+    Bytes(&'k [Bytes]),
 }
+
+/// 访问模式。写蕴含读：按 `Ord` 比较时写大于读。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(in crate::engine) enum AccessMode {
+    Read,
+    Write,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("key holds a value of another type")]
+pub struct WrongType;
 
 /// 单元上记下的一个操作，只带一个键。
 #[derive(Debug, Clone, Copy)]
@@ -56,14 +64,62 @@ impl<'k> Operation<'k> {
         }
     }
 
-    /// `Get` 共享访问，其余操作都写，独占访问。
-    pub(in crate::engine) fn mode(&self) -> Mode {
+    /// `Get` 读，其余操作写。
+    pub(in crate::engine) fn mode(&self) -> AccessMode {
         match self {
-            Self::Get { .. } => Mode::Shared,
+            Self::Get { .. } => AccessMode::Read,
             Self::Set { .. }
             | Self::Delete { .. }
             | Self::PushBack { .. }
-            | Self::PopFront { .. } => Mode::Exclusive,
+            | Self::PopFront { .. } => AccessMode::Write,
+        }
+    }
+}
+
+/// 发往别的核的操作：键、值与元素在发出之前拷贝，不与本核的缓冲共享引用计数。
+pub(in crate::engine) enum OwnedOperation {
+    Get { key: Bytes },
+    Set { key: Bytes, value: Bytes },
+    Delete { key: Bytes },
+    PushBack { key: Bytes, elements: Box<[Bytes]> },
+    PopFront { key: Bytes },
+}
+
+impl OwnedOperation {
+    pub(in crate::engine) fn copied(operation: Operation<'_>) -> Self {
+        let copy = Bytes::copy_from_slice;
+        match operation {
+            Operation::Get { key } => Self::Get { key: copy(key) },
+            Operation::Set { key, value } => Self::Set {
+                key: copy(key),
+                value: copy(value),
+            },
+            Operation::Delete { key } => Self::Delete { key: copy(key) },
+            Operation::PushBack { key, elements } => Self::PushBack {
+                key: copy(key),
+                elements: match elements {
+                    Elements::Slices(elements) => {
+                        elements.iter().map(|element| copy(element)).collect()
+                    }
+                    Elements::Bytes(elements) => {
+                        elements.iter().map(|element| copy(element)).collect()
+                    }
+                },
+            },
+            Operation::PopFront { key } => Self::PopFront { key: copy(key) },
+        }
+    }
+
+    pub(in crate::engine) fn as_operation(&self) -> Operation<'_> {
+        match self {
+            Self::Get { key } => Operation::Get { key },
+            Self::Set { key, value } => Operation::Set { key, value },
+            Self::Delete { key } => Operation::Delete { key },
+            Self::PushBack { key, elements } => Operation::PushBack {
+                key,
+                elements: Elements::Bytes(elements),
+            },
+            Self::PopFront { key } => Operation::PopFront { key },
         }
     }
 }
@@ -79,7 +135,7 @@ pub(in crate::engine) enum Outcome<V> {
     PopFront(Result<Option<Bytes>, WrongType>),
 }
 
-/// 拥有的结果，按调用顺序：一片的，或者整个单元的。多数单元只有一个操作。
+/// 拥有的结果，按调用顺序：一个部分的，或者整个单元的。多数单元只有一个操作。
 pub(in crate::engine) type OwnedOutcomes = SmallVec<[Outcome<Bytes>; 1]>;
 
 impl Outcome<&[u8]> {

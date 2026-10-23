@@ -7,7 +7,7 @@ use bytes::Bytes;
 
 use super::command::{Command, Storage};
 use super::wire::{ResponseEncoder, SUPPORTED_PROTOCOL_VERSION};
-use crate::engine::{Access, Elements, Operations, Outcomes, WrongType};
+use crate::engine::{AccessSet, Elements, OperationSink, Outcomes, WrongType};
 
 /// `RPUSH` 的元素按请求帧或事务队列的存放方式交给 engine，不拷贝。
 pub(super) trait ElementList {
@@ -16,13 +16,13 @@ pub(super) trait ElementList {
 
 impl ElementList for &[&[u8]] {
     fn elements(&self) -> Elements<'_> {
-        Elements::Borrowed(self)
+        Elements::Slices(self)
     }
 }
 
 impl ElementList for Box<[Bytes]> {
     fn elements(&self) -> Elements<'_> {
-        Elements::Owned(self)
+        Elements::Bytes(self)
     }
 }
 
@@ -112,7 +112,7 @@ pub(super) fn issue<'c, S, O>(
 where
     S: Storage,
     S::List: ElementList,
-    O: Operations<'c>,
+    O: OperationSink<'c>,
 {
     Ok(match command {
         Command::Get { key } => {
@@ -167,12 +167,12 @@ where
 
 /// 按命令发出的操作总数一次备好空间，再依次声明访问集；单元随后按访问集备好。
 #[inline(always)]
-pub(super) fn declare<'c, S>(commands: &'c [Command<S>]) -> Access<'c>
+pub(super) fn declare<'c, S>(commands: &'c [Command<S>]) -> AccessSet<'c>
 where
     S: Storage,
     S::List: ElementList,
 {
-    let mut access = Access::default();
+    let mut access = AccessSet::default();
     access.reserve(count_operations(commands));
     for command in commands {
         let Ok(_) = issue(command, &mut access);
@@ -204,7 +204,7 @@ impl Counted {
     }
 }
 
-impl<'c> Operations<'c> for Counted {
+impl<'c> OperationSink<'c> for Counted {
     type Error = Infallible;
 
     fn get(&mut self, _: &'c [u8]) -> Result<(), Infallible> {
@@ -320,7 +320,7 @@ pub(super) fn write_hello(encoder: &mut ResponseEncoder<'_>, client_id: u64) {
     encoder.array_header(0);
 }
 
-/// `BLPOP` 的回复：弹出的元素随键回复；没有元素时为 null，即事务里列表为空，或者等待已撤销。
+/// `BLPOP` 的回复：弹出的元素随键回复；没有元素时为 null，即事务里列表为空，或者等待已取消。
 pub(super) fn write_blocking_pop(
     encoder: &mut ResponseEncoder<'_>,
     key: &[u8],

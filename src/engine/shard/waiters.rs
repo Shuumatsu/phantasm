@@ -5,37 +5,37 @@ use slab::Slab;
 
 use super::store::KeyValueStore;
 
-/// 槽位复用之后旧的身份不再匹配：代数随每次加入递增。
+/// 槽位复用之后旧的身份不再匹配：代数随每次入队递增。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::engine) struct WaitId {
+pub(in crate::engine) struct WaiterId {
     slot: usize,
     generation: u64,
 }
 
 /// 交接把元素从列表直接交给等待者。
 #[derive(Debug, PartialEq, Eq)]
-pub(in crate::engine) struct Delivery<T> {
-    pub(in crate::engine) receiver: T,
+pub(in crate::engine) struct Handoff<T> {
+    pub(in crate::engine) waiter: T,
     pub(in crate::engine) element: Bytes,
 }
 
-/// 每个 key 的等待队列是穿过槽位的双向链表，按加入先后排列：Redis 要求最早阻塞的客户端
-/// 最先拿到元素。撤销因此在常数时间内摘除任意位置的等待者，其余等待者的顺序不变。
+/// 每个 key 的等待队列是穿过槽位的双向链表，按入队先后排列：Redis 要求最早阻塞的客户端
+/// 最先拿到元素。取消因此在常数时间内摘除任意位置的等待者，其余等待者的顺序不变。
 #[derive(Debug)]
 pub(super) struct ListWaiters<T> {
-    waiters: Slab<Waiter<T>>,
+    waiters: Slab<Enqueued<T>>,
     queues: HashMap<Bytes, Queue>,
     next_generation: u64,
-    /// 撤销改写的链接数：每次撤销恰好改写两条，与队列长度无关。
+    /// 取消改写的链接数：每次取消恰好改写两条，与队列长度无关。
     #[cfg(test)]
     relinked: usize,
 }
 
 #[derive(Debug)]
-struct Waiter<T> {
+struct Enqueued<T> {
     generation: u64,
     key: Bytes,
-    receiver: T,
+    waiter: T,
     previous: Option<usize>,
     next: Option<usize>,
 }
@@ -57,8 +57,8 @@ impl<T> ListWaiters<T> {
         }
     }
 
-    /// 调用方必须刚确认列表为空且其间没有别的操作：否则中间新建的列表交接时它尚未加入。
-    pub(super) fn register(&mut self, key: Bytes, receiver: T) -> WaitId {
+    /// 调用方必须刚确认列表为空且其间没有别的操作：否则中间新建的列表交接时它尚未入队。
+    pub(super) fn enqueue(&mut self, key: Bytes, waiter: T) -> WaiterId {
         let slot = self.waiters.vacant_key();
         let generation = self.next_generation;
         self.next_generation += 1;
@@ -80,24 +80,24 @@ impl<T> ListWaiters<T> {
                 None
             }
         };
-        self.waiters.insert(Waiter {
+        self.waiters.insert(Enqueued {
             generation,
             key,
-            receiver,
+            waiter,
             previous,
             next: None,
         });
-        WaitId { slot, generation }
+        WaiterId { slot, generation }
     }
 
     /// 等待者已由交接结束时返回 `None`。
-    pub(super) fn revoke(&mut self, id: WaitId) -> Option<T> {
+    pub(super) fn cancel(&mut self, id: WaiterId) -> Option<T> {
         if self.waiters.get(id.slot)?.generation != id.generation {
             return None;
         }
-        let waiter = self.waiters.remove(id.slot);
-        self.unlink(&waiter);
-        Some(waiter.receiver)
+        let enqueued = self.waiters.remove(id.slot);
+        self.unlink(&enqueued);
+        Some(enqueued.waiter)
     }
 
     /// 从队首起每弹出一个元素就摘除一个等待者。key 已不是列表时其余等待者继续等待，与
@@ -106,7 +106,7 @@ impl<T> ListWaiters<T> {
         &mut self,
         key: &[u8],
         store: &mut KeyValueStore,
-        deliveries: &mut Vec<Delivery<T>>,
+        handoffs: &mut Vec<Handoff<T>>,
     ) {
         let Some(queue) = self.queues.get_mut(key) else {
             return;
@@ -116,10 +116,10 @@ impl<T> ListWaiters<T> {
             let Ok(Some(element)) = store.pop_front(key) else {
                 break;
             };
-            let waiter = self.waiters.remove(slot);
-            head = waiter.next;
-            deliveries.push(Delivery {
-                receiver: waiter.receiver,
+            let enqueued = self.waiters.remove(slot);
+            head = enqueued.next;
+            handoffs.push(Handoff {
+                waiter: enqueued.waiter,
                 element,
             });
         }
@@ -134,19 +134,19 @@ impl<T> ListWaiters<T> {
         }
     }
 
-    fn unlink(&mut self, waiter: &Waiter<T>) {
-        if let Some(previous) = waiter.previous {
-            self.waiters[previous].next = waiter.next;
+    fn unlink(&mut self, enqueued: &Enqueued<T>) {
+        if let Some(previous) = enqueued.previous {
+            self.waiters[previous].next = enqueued.next;
         }
-        if let Some(next) = waiter.next {
-            self.waiters[next].previous = waiter.previous;
+        if let Some(next) = enqueued.next {
+            self.waiters[next].previous = enqueued.previous;
         }
-        match (waiter.previous, waiter.next) {
+        match (enqueued.previous, enqueued.next) {
             (None, None) => {
-                self.queues.remove(&waiter.key);
+                self.queues.remove(&enqueued.key);
             }
-            (None, Some(next)) => self.queue(&waiter.key).head = next,
-            (Some(previous), None) => self.queue(&waiter.key).tail = previous,
+            (None, Some(next)) => self.queue(&enqueued.key).head = next,
+            (Some(previous), None) => self.queue(&enqueued.key).tail = previous,
             (Some(_), Some(_)) => {}
         }
         #[cfg(test)]
@@ -179,12 +179,12 @@ mod tests {
     use super::ListWaiters;
 
     #[test]
-    fn revoked_waiters_leave_no_index_entries() {
+    fn cancelled_waiters_leave_no_index_entries() {
         let mut waiters = ListWaiters::new();
         for index in 0..64 {
             let key = Bytes::from(format!("key-{index}"));
-            let id = waiters.register(key, index);
-            assert_eq!(waiters.revoke(id), Some(index));
+            let id = waiters.enqueue(key, index);
+            assert_eq!(waiters.cancel(id), Some(index));
         }
         assert_eq!(waiters.tracked_key_count(), 0);
     }
@@ -192,16 +192,16 @@ mod tests {
     #[test]
     fn waiters_leaving_one_key_together_take_linear_work() {
         let count = 1 << 16;
-        for in_registration_order in [true, false] {
+        for in_enqueue_order in [true, false] {
             let mut waiters = ListWaiters::new();
             let mut ids: Vec<_> = (0..count)
-                .map(|index| waiters.register(Bytes::from_static(b"list"), index))
+                .map(|index| waiters.enqueue(Bytes::from_static(b"list"), index))
                 .collect();
-            if !in_registration_order {
+            if !in_enqueue_order {
                 ids.reverse();
             }
             for id in ids {
-                assert!(waiters.revoke(id).is_some());
+                assert!(waiters.cancel(id).is_some());
             }
             assert_eq!(waiters.tracked_key_count(), 0);
             assert!(waiters.relinked() <= 2 * count);

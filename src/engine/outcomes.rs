@@ -2,20 +2,19 @@ use std::cell::RefMut;
 
 use bytes::Bytes;
 
-use super::coordination::State;
-use super::operation::{Operation, Outcome, OwnedOutcomes};
-use super::recorded::{self, Recorded};
-use super::shard::WrongType;
+use super::operation::{Operation, Outcome, OwnedOutcomes, WrongType};
+use super::site::Site;
+use super::two_field_vec::{self, TwoFieldVec};
 
 /// 单元各操作的结果，按调用顺序逐个取出；取法与操作不对应是调用方的缺陷，直接 panic。
 ///
 /// 本核的单元在取结果的同时执行，`got` 读到的值直接借自存储，所以析构之前 engine 一直借着。
-/// 析构时单元离开：执行尚未取结果的操作，再把单元新建的列表交给等待者。提交之后单元执行到底，
+/// 析构时单元收尾：执行尚未取结果的操作，再把单元新建的列表交给等待者。提交之后单元执行到底，
 /// 与有没有取结果无关。
 pub struct Outcomes<'e, 'k>(Source<'e, 'k>);
 
 enum Source<'e, 'k> {
-    Local(LocalUnit<'e, 'k>),
+    Executing(Execution<'e, 'k>),
     /// 已定的结果，按调用顺序排好。
     Owned {
         outcomes: <OwnedOutcomes as IntoIterator>::IntoIter,
@@ -24,17 +23,20 @@ enum Source<'e, 'k> {
     },
 }
 
-struct LocalUnit<'e, 'k> {
+struct Execution<'e, 'k> {
     /// 析构时先放回借用，再唤醒交接完成的句柄。
-    state: Option<RefMut<'e, State>>,
-    operations: recorded::IntoIter<Operation<'k>>,
+    site: Option<RefMut<'e, Site>>,
+    operations: two_field_vec::IntoIter<Operation<'k>>,
 }
 
 impl<'e, 'k> Outcomes<'e, 'k> {
     #[inline]
-    pub(super) fn local(state: RefMut<'e, State>, operations: Recorded<Operation<'k>>) -> Self {
-        Self(Source::Local(LocalUnit {
-            state: Some(state),
+    pub(super) fn executing(
+        site: RefMut<'e, Site>,
+        operations: TwoFieldVec<Operation<'k>>,
+    ) -> Self {
+        Self(Source::Executing(Execution {
+            site: Some(site),
             operations: operations.into_iter(),
         }))
     }
@@ -90,7 +92,7 @@ impl<'e, 'k> Outcomes<'e, 'k> {
     #[inline(always)]
     fn next(&mut self) -> Outcome<&[u8]> {
         match &mut self.0 {
-            Source::Local(unit) => unit.execute(),
+            Source::Executing(execution) => execution.execute(),
             Source::Owned { outcomes, lent } => {
                 match outcomes.next().unwrap_or_else(|| mismatched()) {
                     Outcome::Get(Ok(value)) => {
@@ -108,35 +110,35 @@ impl<'e, 'k> Outcomes<'e, 'k> {
     }
 }
 
-impl LocalUnit<'_, '_> {
+impl Execution<'_, '_> {
     /// 按调用顺序执行下一个操作。
     #[inline(always)]
     fn execute(&mut self) -> Outcome<&[u8]> {
         let operation = self.operations.next().unwrap_or_else(|| mismatched());
-        self.state
+        self.site
             .as_mut()
             .expect("借用一直持有到析构")
             .execute(operation)
     }
 }
 
-impl Drop for LocalUnit<'_, '_> {
+impl Drop for Execution<'_, '_> {
     #[inline]
     fn drop(&mut self) {
-        let Some(state) = self.state.take() else {
+        let Some(site) = self.site.take() else {
             return;
         };
-        // 结果都取了、单元也没有新建列表时，离开只是放回借用。
-        if !self.operations.is_empty() || state.has_created_lists() {
-            depart(state, &mut self.operations);
+        // 结果都取了、单元也没有新建列表时，收尾只是放回借用。
+        if !self.operations.is_empty() || site.has_created_lists() {
+            finish(site, &mut self.operations);
         }
     }
 }
 
 /// 执行没取结果的操作，交接单元新建的列表，放回借用之后再唤醒。
 #[cold]
-fn depart(mut state: RefMut<'_, State>, unread: &mut recorded::IntoIter<Operation<'_>>) {
-    state.depart(unread).apply_after_releasing(state);
+fn finish(mut site: RefMut<'_, Site>, unread: &mut two_field_vec::IntoIter<Operation<'_>>) {
+    site.finish_local(unread).apply_after_releasing(site);
 }
 
 #[cold]

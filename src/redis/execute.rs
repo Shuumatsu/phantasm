@@ -227,7 +227,7 @@ mod tests {
             self.output.take()
         }
 
-        /// 句柄应当已经完成，对端关闭引起的撤销先生效：回复丢弃，什么也不写。
+        /// 句柄应当已经完成，对端关闭引起的取消先生效：回复丢弃，什么也不写。
         #[track_caller]
         fn dropped(&mut self, pending: &mut Pending<'engine>) {
             assert_eq!(
@@ -467,12 +467,12 @@ mod tests {
 
         let mut timed_out = waiter.pend("BLPOP list 1");
         assert!(timed_out.deadline().is_some());
-        timed_out.revoke();
+        timed_out.expire();
         assert_eq!(waiter.finish(&mut timed_out), b"_\r\n");
 
         let mut handed_off = waiter.pend("BLPOP list 1");
         pusher.run("RPUSH list a");
-        handed_off.revoke();
+        handed_off.expire();
         assert_eq!(
             waiter.finish(&mut handed_off),
             b"*2\r\n$4\r\nlist\r\n$1\r\na\r\n",
@@ -505,7 +505,7 @@ mod tests {
     }
 
     #[test]
-    fn a_cross_shard_mget_replies_once_both_grants_arrive() {
+    fn a_cross_shard_mget_replies_once_both_executed_reports_arrive() {
         let cores = Cores::new(3);
         let (one, two) = (cores.key_on(1, "one"), cores.key_on(2, "two"));
         assert_eq!(
@@ -564,7 +564,7 @@ mod tests {
     }
 
     #[test]
-    fn a_remote_blpop_replies_null_after_its_revocation() {
+    fn a_remote_blpop_replies_null_after_it_expires() {
         let cores = Cores::new(2);
         let list = cores.key_on(1, "list");
         let mut waiter = Peer::new(cores.engine(0));
@@ -572,16 +572,16 @@ mod tests {
         assert!(blocked.deadline().is_some());
         cores.deliver_all();
 
-        blocked.revoke();
+        blocked.expire();
         let flag = Arc::new(Flag::default());
         waiter.poll_pending(&mut blocked, &flag);
         cores.deliver_all();
-        assert!(flag.is_set(), "撤销经远端 shard 确认之后单元完成");
+        assert!(flag.is_set(), "取消经远端 shard 确认之后单元完成");
         assert_eq!(waiter.finish(&mut blocked), b"_\r\n");
         assert_eq!(
             Peer::new(cores.engine(1)).run(&format!("RPUSH {list} a")),
             b":1\r\n",
-            "撤销的等待者已经出队"
+            "取消的等待者已经出队"
         );
         assert!(cores.are_quiescent());
     }
@@ -597,7 +597,7 @@ mod tests {
     }
 
     #[test]
-    fn a_remote_blpop_revoked_by_a_peer_close_replies_the_element_popped_at_grant() {
+    fn a_remote_blpop_cancelled_by_a_peer_close_replies_the_element_popped_on_its_shard() {
         let cores = Cores::new(2);
         let list = cores.key_on(1, "list");
         assert_eq!(
@@ -607,18 +607,18 @@ mod tests {
         let mut client = Peer::new(cores.engine(0));
         let mut blocked = client.pend(&format!("BLPOP {list} 0"));
 
-        blocked.revoke_for_peer_close();
+        blocked.cancel_for_peer_close();
         cores.deliver_all();
         assert_eq!(
             client.finish(&mut blocked),
             popped_reply(&list, "a"),
-            "授予时弹出的元素照常回复，与键在本核时一样"
+            "shard 上当场弹出的元素照常回复，与键在本核时一样"
         );
         assert!(cores.are_quiescent());
     }
 
     #[test]
-    fn a_blpop_revoked_by_a_peer_close_drops_its_reply_once_the_revocation_takes_effect() {
+    fn a_blpop_cancelled_by_a_peer_close_drops_its_reply_once_the_cancellation_takes_effect() {
         let cores = Cores::new(2);
         for shard in [0, 1] {
             let list = cores.key_on(shard, "list");
@@ -626,7 +626,7 @@ mod tests {
             let mut blocked = client.pend(&format!("BLPOP {list} 0"));
             cores.deliver_all();
 
-            blocked.revoke_for_peer_close();
+            blocked.cancel_for_peer_close();
             cores.deliver_all();
             client.dropped(&mut blocked);
             let mut pusher = Peer::new(cores.engine(shard));
@@ -634,14 +634,14 @@ mod tests {
             assert_eq!(
                 pusher.run(&format!("LPOP {list}")),
                 b"$1\r\na\r\n",
-                "撤销的等待者已经出队，元素留在列表里"
+                "取消的等待者已经出队，元素留在列表里"
             );
             assert!(cores.are_quiescent());
         }
     }
 
     #[test]
-    fn the_first_revocation_decides_the_reply_once_it_takes_effect() {
+    fn the_first_cancellation_decides_the_reply_once_it_takes_effect() {
         let cores = Cores::new(2);
         for shard in [0, 1] {
             let list = cores.key_on(shard, "list");
@@ -649,37 +649,37 @@ mod tests {
 
             let mut expired = client.pend(&format!("BLPOP {list} 1"));
             cores.deliver_all();
-            expired.revoke();
-            expired.revoke_for_peer_close();
+            expired.expire();
+            expired.cancel_for_peer_close();
             cores.deliver_all();
             assert_eq!(
                 client.finish(&mut expired),
                 b"_\r\n",
-                "期限先撤销了等待，回复 null，与键在本核时一样"
+                "期限先取消了等待，回复 null，与键在本核时一样"
             );
 
             let mut closed = client.pend(&format!("BLPOP {list} 1"));
             cores.deliver_all();
-            closed.revoke_for_peer_close();
-            closed.revoke();
+            closed.cancel_for_peer_close();
+            closed.expire();
             cores.deliver_all();
             client.dropped(&mut closed);
             assert!(
                 cores.are_quiescent(),
-                "此后的期限不再撤销，没有残留的消息与条目"
+                "此后的期限不再取消，没有残留的消息与待定单元"
             );
         }
     }
 
     #[test]
-    fn a_remote_blpop_revoked_by_a_peer_close_replies_an_element_handed_off_first() {
+    fn a_remote_blpop_cancelled_by_a_peer_close_replies_an_element_handed_off_first() {
         let cores = Cores::new(2);
         let list = cores.key_on(1, "list");
         let mut client = Peer::new(cores.engine(0));
         let mut blocked = client.pend(&format!("BLPOP {list} 0"));
         cores.deliver_all();
 
-        blocked.revoke_for_peer_close();
+        blocked.cancel_for_peer_close();
         assert_eq!(
             Peer::new(cores.engine(1)).run(&format!("RPUSH {list} a")),
             b":1\r\n"
@@ -688,30 +688,30 @@ mod tests {
         assert_eq!(
             client.finish(&mut blocked),
             popped_reply(&list, "a"),
-            "交接先于撤销生效，元素照常回复，不随对端关闭丢失"
+            "交接先于取消生效，元素照常回复，不随对端关闭丢失"
         );
         assert!(cores.are_quiescent());
     }
 
     #[test]
-    fn a_remote_blpop_revoked_by_its_deadline_replies_an_element_handed_off_first() {
+    fn a_remote_blpop_cancelled_by_its_deadline_replies_an_element_handed_off_first() {
         let cores = Cores::new(2);
         let list = cores.key_on(1, "list");
         let mut client = Peer::new(cores.engine(0));
         let mut blocked = client.pend(&format!("BLPOP {list} 1"));
         cores.deliver_all();
 
-        blocked.revoke();
+        blocked.expire();
         assert_eq!(
             Peer::new(cores.engine(1)).run(&format!("RPUSH {list} a")),
             b":1\r\n"
         );
-        blocked.revoke_for_peer_close();
+        blocked.cancel_for_peer_close();
         cores.deliver_all();
         assert_eq!(
             client.finish(&mut blocked),
             popped_reply(&list, "a"),
-            "交接先于期限的撤销生效，回复元素，此后的对端关闭不改写结局"
+            "交接先于期限的取消生效，回复元素，此后的对端关闭不改写结果"
         );
         assert!(cores.are_quiescent());
     }

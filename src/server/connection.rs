@@ -250,18 +250,18 @@ impl<'connection> Reader<'connection> {
         })
     }
 
-    /// 单元完成、期限到达、接收结束以任何次序就绪。期限只撤销等待，回复仍等句柄完成时写入。
+    /// 单元完成、期限到达、接收结束以任何次序就绪。期限只取消等待，回复仍等句柄完成时写入。
     ///
     /// 只有加入了等待者的阻塞弹出在等待期间继续接收并暂存字节：它在等别的连接，可能一直等下去，
     /// 不接收就看不到对端关闭，断开的客户端会一直占着等待者与名额。其余单元的结果总会到齐，等待
     /// 期间停止接收，背压传到客户端。远端的阻塞弹出在加入等待者时唤醒读取任务，所以每次轮询都
     /// 重新判断。
     ///
-    /// 对端关闭写方向之后单元不再等别的连接，阻塞弹出随之撤销等待，结局见 [`Pending`]：回复丢弃
-    /// 时已收到的请求也不再处理；其余结局与键在本核时一样，回复照常写出，已收到的请求照常处理。
+    /// 对端关闭写方向之后单元不再等别的连接，阻塞弹出随之取消等待，结果见 [`Pending`]：回复丢弃
+    /// 时已收到的请求也不再处理；其余结果与键在本核时一样，回复照常写出，已收到的请求照常处理。
     async fn wait_for_reply(&mut self, mut pending: Pending<'connection>) -> Result<(), ReadEnd> {
         if self.peer_closed {
-            pending.revoke_for_peer_close();
+            pending.cancel_for_peer_close();
         }
         let mut timer = pending.deadline().map(sleep_until);
         loop {
@@ -291,13 +291,13 @@ impl<'connection> Reader<'connection> {
                 PendingWake::Completed(Err(ReplyDropped)) => return Err(ReadEnd::PeerClosed),
                 PendingWake::Expired => {
                     timer = None;
-                    pending.revoke();
+                    pending.expire();
                 }
                 PendingWake::Received(result) => match received(result) {
                     Ok(buffer) => self.assembler.stash(&buffer)?,
                     Err(ReadEnd::PeerClosed) => {
                         self.peer_closed = true;
-                        pending.revoke_for_peer_close();
+                        pending.cancel_for_peer_close();
                     }
                     Err(end) => return Err(end),
                 },
@@ -584,7 +584,7 @@ mod tests {
     }
 
     #[test]
-    fn a_half_close_revokes_a_blocking_pop_and_drops_its_reply() {
+    fn a_half_close_cancels_a_blocking_pop_and_drops_its_reply() {
         let listener = TcpListener::bind("127.0.0.1:0".parse().unwrap(), 16).unwrap();
         let address = listener.local_address();
         let client = thread::spawn(move || {
@@ -630,16 +630,16 @@ mod tests {
 
         assert!(
             client.join().unwrap().is_empty(),
-            "对端关闭写方向撤销了阻塞弹出，它的回复丢弃，此后的请求也不再处理"
+            "对端关闭写方向取消了阻塞弹出，它的回复丢弃，此后的请求也不再处理"
         );
         assert_eq!(
             after_disconnect, b":1\r\n$1\r\nx\r\n",
-            "撤销的等待者已经出队，元素留在列表里"
+            "取消的等待者已经出队，元素留在列表里"
         );
     }
 
     #[test]
-    fn a_remote_blocking_pop_that_pops_at_grant_replies_to_a_half_closed_peer() {
+    fn a_remote_blocking_pop_that_pops_on_its_shard_replies_to_a_half_closed_peer() {
         let network = InProcessNetwork::new(2);
         let shard = engine_on(&network, 1);
         let list = key_on(2, 1, "list");
@@ -681,16 +681,16 @@ mod tests {
                 let stream = listener.acceptor(1).accept().await.unwrap();
                 serve(stream, permit, 1, &state);
                 eventually(|| half_closed.try_recv().is_ok()).await;
-                // 接收结束之后读取任务先于本任务被调度：它已经看到对端关闭，Granted 才到。
+                // 接收结束之后读取任务先于本任务被调度：它已经看到对端关闭，Pop 才到。
                 spin_until(|| !network.is_empty() && tracked_operation_count() == 0).await;
 
                 assert_eq!(
                     deliver(&network, 0, 1, &shard).map(|observed| observed.kind),
-                    Some(MessageKind::AdmitBlockingPop)
+                    Some(MessageKind::PopOrWait)
                 );
                 assert_eq!(
                     deliver(&network, 1, 0, &state.engine).map(|observed| observed.kind),
-                    Some(MessageKind::Granted)
+                    Some(MessageKind::Pop)
                 );
                 drop(permits.acquire().await);
                 assert!(network.is_empty() && state.engine.is_quiescent());
@@ -700,7 +700,7 @@ mod tests {
         assert_eq!(
             String::from_utf8_lossy(&client.join().unwrap()),
             format!("*2\r\n${}\r\n{list}\r\n$1\r\nx\r\n+PONG\r\n", list.len()),
-            "授予时弹出的元素照常回复，之后的请求照常处理，与键在本核时一样"
+            "shard 上当场弹出的元素照常回复，之后的请求照常处理，与键在本核时一样"
         );
     }
 }

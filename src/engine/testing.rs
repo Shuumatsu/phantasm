@@ -12,10 +12,10 @@ use std::thread;
 
 use bytes::Bytes;
 
-pub(crate) use super::coordination::{MessageKind, Observed, UnitTag};
+pub(crate) use super::site::{MessageKind, Observed, UnitTag};
 use super::{
-    Access, Elements, Engine, Handle, Message, Operations, Outcomes, Submitted, Unit, WrongType,
-    shard_of,
+    AccessSet, Elements, Engine, Handle, Message, OperationSink, Outcomes, Submitted, Unit,
+    WrongType, shard_of,
 };
 use crate::runtime::cores::CoreId;
 use crate::runtime::mailbox::InProcessNetwork;
@@ -62,7 +62,7 @@ impl Cores {
         key_on(self.count(), shard, name)
     }
 
-    /// 网络上没有消息，每个核都没有在途的条目与等待者。
+    /// 网络上没有消息，每个核都没有待定单元与等待者。
     pub(crate) fn are_quiescent(&self) -> bool {
         self.network.is_empty() && self.engines.iter().all(Engine::is_quiescent)
     }
@@ -185,7 +185,7 @@ fn reenter() {
     REENTRIES.set(REENTRIES.get() + 1);
 }
 
-/// 交给轮询的临时重入 waker：语句结束之后，条目里的克隆就是最后一份引用。
+/// 交给轮询的临时重入 waker：语句结束之后，待定单元里的克隆就是最后一份引用。
 pub(crate) fn reentering() -> Waker {
     Waker::from(Arc::new(ReenteringWaker))
 }
@@ -212,7 +212,7 @@ pub(crate) fn popped(handle: &mut Handle<'_>) -> Option<Bytes> {
 }
 
 #[track_caller]
-pub(crate) fn complete<'e, 'k>(submitted: Submitted<'e, 'k>) -> Outcomes<'e, 'k> {
+pub(crate) fn ready<'e, 'k>(submitted: Submitted<'e, 'k>) -> Outcomes<'e, 'k> {
     match submitted {
         Submitted::Ready(outcomes) => outcomes,
         Submitted::Pending(_) => panic!("键都在本核的单元当场完成"),
@@ -227,7 +227,7 @@ pub(crate) fn pending<'e>(submitted: Submitted<'e, '_>) -> Handle<'e> {
     }
 }
 
-/// 加入了等待者的阻塞弹出。
+/// 入队了等待者的阻塞弹出。
 #[track_caller]
 pub(crate) fn wait<'e>(engine: &'e Engine, key: &[u8]) -> Handle<'e> {
     match engine.pop_front_or_wait(key) {
@@ -240,29 +240,29 @@ pub(crate) fn wait<'e>(engine: &'e Engine, key: &[u8]) -> Handle<'e> {
 
 #[track_caller]
 pub(crate) fn push(engine: &Engine, key: &[u8], elements: &[&[u8]]) {
-    let mut access = Access::default();
+    let mut access = AccessSet::default();
     access.write(key);
     let mut unit = Unit::new(access);
-    unit.push_back(key, Elements::Borrowed(elements)).unwrap();
-    complete(engine.submit(unit)).pushed().unwrap();
+    unit.push_back(key, Elements::Slices(elements)).unwrap();
+    ready(engine.submit(unit)).pushed().unwrap();
 }
 
 #[track_caller]
 pub(crate) fn pop(engine: &Engine, key: &[u8]) -> Result<Option<Bytes>, WrongType> {
-    let mut access = Access::default();
+    let mut access = AccessSet::default();
     access.write(key);
     let mut unit = Unit::new(access);
     unit.pop_front(key).unwrap();
-    complete(engine.submit(unit)).popped()
+    ready(engine.submit(unit)).popped()
 }
 
 #[track_caller]
 pub(crate) fn get(engine: &Engine, key: &[u8]) -> Option<Vec<u8>> {
-    let mut access = Access::default();
+    let mut access = AccessSet::default();
     access.read(key);
     let mut unit = Unit::new(access);
     unit.get(key).unwrap();
-    complete(engine.submit(unit))
+    ready(engine.submit(unit))
         .got()
         .unwrap()
         .map(<[u8]>::to_vec)

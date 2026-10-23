@@ -313,23 +313,23 @@ fn timeouts_racing_pushes_reply_exactly_once_and_conserve_elements() {
             thread::spawn(move || {
                 let mut random = Random::seeded(index);
                 let mut client = Client::connect();
-                let mut delivered = Vec::new();
+                let mut popped = Vec::new();
                 while !stop.load(Ordering::Relaxed) {
                     let timeout = format!("0.{:03}", 50 + random.below(150));
                     match client.call(&["BLPOP", &list, &timeout]) {
                         Reply::Null => {}
-                        Reply::Array(mut popped) => {
-                            let Some(Reply::Bulk(element)) = popped.pop() else {
+                        Reply::Array(mut key_and_element) => {
+                            let Some(Reply::Bulk(element)) = key_and_element.pop() else {
                                 panic!("弹出的元素随键回复");
                             };
-                            delivered.push(String::from_utf8(element).unwrap());
+                            popped.push(String::from_utf8(element).unwrap());
                         }
                         other => panic!("BLPOP 的回复：{other:?}"),
                     }
                 }
                 // 每个 BLPOP 恰好一个回复：最后一个回复之后紧接着就是这条 PONG。
                 client.expect_reply_to(&["PING"], Reply::Simple("PONG".to_owned()));
-                delivered
+                popped
             })
         })
         .collect();
@@ -363,7 +363,7 @@ fn timeouts_racing_pushes_reply_exactly_once_and_conserve_elements() {
         .into_iter()
         .flat_map(|waiter| waiter.join().expect("等待线程"))
         .collect();
-    let delivered = received.len();
+    let popped_by_waiters = received.len();
 
     let mut drainer = Client::connect();
     while let Reply::Bulk(element) = drainer.call(&["LPOP", &list]) {
@@ -371,7 +371,7 @@ fn timeouts_racing_pushes_reply_exactly_once_and_conserve_elements() {
     }
     pushed.sort_unstable();
     received.sort_unstable();
-    assert!(delivered > 0, "等待者收到过交接的元素");
+    assert!(popped_by_waiters > 0, "等待者收到过交接的元素");
     assert_eq!(
         received, pushed,
         "每个元素恰好交出一次：交给等待者，或者留在列表里"
@@ -440,8 +440,8 @@ fn a_deep_pipeline_of_remote_units_is_throttled_instead_of_disconnected() {
 
 #[test]
 fn a_deep_pipeline_of_remote_pops_that_find_elements_is_throttled_instead_of_disconnected() {
-    // 列表里元素充足，每条 BLPOP 在授予时就弹出，只等一次跨核往返，不加入等待者，等待期间
-    // 同样停止接收。回复比请求大，发送放在另一个线程，免得两端都卡在写上。
+    // 列表里元素充足，每条 BLPOP 在所属的 shard 上当场弹出，只等一次跨核往返，不加入等待者，
+    // 等待期间同样停止接收。回复比请求大，发送放在另一个线程，免得两端都卡在写上。
     let address = start_server(ServerConfig {
         cores: CORES,
         limits: throttling_limits(),
@@ -527,14 +527,14 @@ fn a_half_closed_client_still_receives_replies_of_remote_units() {
 }
 
 #[test]
-fn a_half_close_revokes_a_remote_blocking_pop_and_drops_its_reply() {
+fn a_half_close_cancels_a_remote_blocking_pop_and_drops_its_reply() {
     let list = key_on(1, "halfclosedpop");
     let mut client = Client::connect_on(0);
     client.send_pipeline(&[&["BLPOP", &list, "0"], &["PING"]]);
     client.close_writes();
     assert!(
         client.read_until_closed().is_empty(),
-        "对端关闭写方向撤销了阻塞弹出，它的回复丢弃，此后的请求也不再处理"
+        "对端关闭写方向取消了阻塞弹出，它的回复丢弃，此后的请求也不再处理"
     );
 
     let mut pusher = Client::connect_on(2);

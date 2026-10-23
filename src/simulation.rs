@@ -1,8 +1,8 @@
 //! 确定性模拟：同一线程上的 N 个核各有一个 engine，连接把流水线请求经 `handle_request` 送进
 //! 所在核的 engine，消息按生成的次序逐条投递，每条通道保持 FIFO。连接像读取任务一样在单元挂起
-//! 时与自己撤销之后立即轮询一次，此后只在被唤醒之后轮询；轮询本身也是生成的一步，期限、对端
+//! 时与自己取消之后立即轮询一次，此后只在被唤醒之后轮询；轮询本身也是生成的一步，期限、对端
 //! 关闭与断开因此可以落在已经完成、还没轮询的单元上。期望的回复来自独立的模型：每个 shard 按
-//! engine 实际执行的次序串行重放各片，交接与撤销也在它们生效的那一步重放；回复的字节由模型
+//! engine 实际执行的次序串行重放各部分，交接与取消也在它们生效的那一步重放；回复的字节由模型
 //! 自己编码。
 
 use std::collections::{HashMap, VecDeque};
@@ -21,7 +21,7 @@ use crate::redis::wire::RequestAssembler;
 use crate::redis::{Handled, Pending, Replies, ReplyDropped, Session, handle_request};
 
 const KEYS: usize = 6;
-/// 列表命令只用 [`keys`] 里的前几个键：阻塞弹出与追加常常落在同一个键上，撤销与交接因此常常
+/// 列表命令只用 [`keys`] 里的前几个键：阻塞弹出与追加常常落在同一个键上，取消与交接因此常常
 /// 交错。
 const LIST_KEYS: usize = 4;
 
@@ -55,7 +55,7 @@ enum Step {
     Deliver { channel: Index },
     /// 一条被唤醒的连接轮询挂起的单元，完成时接着处理暂存的输入。
     Poll { woken: Index },
-    /// 一个带期限、还没撤销过的阻塞弹出到期。
+    /// 一个带期限、还没取消过的阻塞弹出到期。
     TimeOut { expiring: Index },
     /// 对端关闭写方向，仍然接收回复。
     HalfClose { connection: Index },
@@ -86,7 +86,7 @@ fn command() -> impl Strategy<Value = Command> {
         1 => keys().prop_map(Command::SetMany),
         3 => (list(), 1..=3usize).prop_map(|(key, elements)| Command::PushBack { key, elements }),
         1 => list().prop_map(Command::PopFront),
-        // 阻塞弹出多数带期限：期限引起的撤销与交接交错时，句柄还在等结局。
+        // 阻塞弹出多数带期限：期限引起的取消与交接交错时，句柄还在等结果。
         3 => (list(), prop::bool::weighted(0.75))
             .prop_map(|(key, timeout)| Command::PopFrontBlocking { key, timeout }),
         1 => any::<bool>().prop_map(|message| Command::Ping { message }),
@@ -305,7 +305,7 @@ struct ShardModel {
 }
 
 impl ShardModel {
-    /// 新建的列表记进 `created`，片执行完毕时交接。
+    /// 新建的列表记进 `created`，部分执行完毕时交接。
     fn execute(&mut self, operation: &Operation, created: &mut Vec<Key>) -> Outcome {
         match operation {
             Operation::Get(key) => match self.store.get(key) {
@@ -349,22 +349,22 @@ impl ShardModel {
         }
     }
 
-    /// 片新建的列表按新建的次序交给等待者，队首先得；键不再是列表或者弹空时停下。
+    /// 部分新建的列表按新建的次序交给等待者，队首先得；键不再是列表或者弹空时停下。
     fn hand_off(&mut self, created: Vec<Key>) -> Vec<(UnitId, Vec<u8>)> {
-        let mut deliveries = Vec::new();
+        let mut handoffs = Vec::new();
         for key in created {
             while let Some(&waiter) = self.waiters.get(&key).and_then(VecDeque::front) {
                 let Outcome::Popped(Some(element)) = self.pop(&key) else {
                     break;
                 };
-                self.unregister(&key, waiter);
-                deliveries.push((waiter, element));
+                self.dequeue(&key, waiter);
+                handoffs.push((waiter, element));
             }
         }
-        deliveries
+        handoffs
     }
 
-    /// 阻塞弹出：有元素时弹出，键不是列表时报错，否则加入等待者，结局留到交接或撤销。
+    /// 阻塞弹出：有元素时弹出，键不是列表时报错，否则加入等待者，结果留到交接或取消。
     fn pop_or_wait(&mut self, key: &[u8], unit: UnitId) -> Option<Outcome> {
         match self.pop(key) {
             Outcome::Popped(None) => {
@@ -378,8 +378,8 @@ impl ShardModel {
         }
     }
 
-    /// 撤销还在等的等待者；交接已经结束了它时返回 `false`。
-    fn unregister(&mut self, key: &[u8], unit: UnitId) -> bool {
+    /// 把还在等的等待者移出队列；交接已经结束了它时返回 `false`。
+    fn dequeue(&mut self, key: &[u8], unit: UnitId) -> bool {
         let Some(queue) = self.waiters.get_mut(key) else {
             return false;
         };
@@ -415,28 +415,28 @@ enum Reply {
 struct UnitModel {
     reply: Reply,
     operations: Vec<Operation>,
-    /// 各操作的结局，在片执行、交接或撤销生效的那一步定下。
+    /// 各操作的结果，在部分执行、交接或取消生效的那一步定下。
     outcomes: Vec<Option<Outcome>>,
-    /// 阻塞弹出第一次撤销的缘由是对端关闭写方向：撤销先生效时回复丢弃。
+    /// 阻塞弹出第一次取消的缘由是对端关闭写方向：取消先生效时回复丢弃。
     peer_closed_first: bool,
 }
 
-/// 提交时按路由记下的远端片，等着对应通道上的 `Admit`。
-enum ExpectedAdmit {
-    Piece {
+/// 提交时按路由记下的远端部分与阻塞弹出，等着对应通道上的 `Execute` 或 `PopOrWait`。
+enum ExpectedExecute {
+    Part {
         unit: UnitId,
         operations: Vec<usize>,
     },
-    BlockingPop(UnitId),
+    PopOrWait(UnitId),
 }
 
 struct Model {
     cores: usize,
     shards: Vec<ShardModel>,
     units: Vec<UnitModel>,
-    /// 每条（协调者，shard）通道上还没投递的 `Admit`，按发出的次序。
-    admits: HashMap<(usize, usize), VecDeque<ExpectedAdmit>>,
-    /// 投递过的 `Admit` 带着的条目地址。
+    /// 每条（协调者，shard）通道上还没投递的 `Execute` 与 `PopOrWait`，按发出的次序。
+    requests: HashMap<(usize, usize), VecDeque<ExpectedExecute>>,
+    /// 投递过的请求带着的单元地址。
     tags: HashMap<UnitTag, UnitId>,
 }
 
@@ -446,7 +446,7 @@ impl Model {
             cores,
             shards: (0..cores).map(|_| ShardModel::default()).collect(),
             units: Vec::new(),
-            admits: HashMap::new(),
+            requests: HashMap::new(),
             tags: HashMap::new(),
         }
     }
@@ -455,7 +455,8 @@ impl Model {
         shard_of(key, self.cores).index()
     }
 
-    /// 单元在 `home` 号核上提交：本核的片当场执行，远端的片记作对应通道上预期的 `Admit`。
+    /// 单元在 `home` 号核上提交：本核的部分当场执行，远端的部分记作对应通道上预期的 `Execute`；
+    /// 键在远端的阻塞弹出记作预期的 `PopOrWait`。
     fn issue(&mut self, home: usize, commands: &[Planned], transaction: bool) -> UnitId {
         let unit = self.units.len();
         let operations: Vec<Operation> = commands.iter().flat_map(Planned::operations).collect();
@@ -476,34 +477,37 @@ impl Model {
             if shard == home {
                 self.pop_or_wait(shard, unit);
             } else {
-                self.expect_admit(home, shard, ExpectedAdmit::BlockingPop(unit));
+                self.expect_execute(home, shard, ExpectedExecute::PopOrWait(unit));
             }
             return unit;
         }
 
-        let mut pieces: Vec<(usize, Vec<usize>)> = Vec::new();
+        let mut parts: Vec<(usize, Vec<usize>)> = Vec::new();
         for (index, operation) in self.units[unit].operations.iter().enumerate() {
             let shard = self.shard_of(operation.key());
-            match pieces.iter_mut().find(|(known, _)| *known == shard) {
-                Some((_, piece)) => piece.push(index),
-                None => pieces.push((shard, vec![index])),
+            match parts.iter_mut().find(|(known, _)| *known == shard) {
+                Some((_, part)) => part.push(index),
+                None => parts.push((shard, vec![index])),
             }
         }
-        for (shard, operations) in pieces {
+        for (shard, operations) in parts {
             if shard == home {
                 self.apply(shard, unit, &operations);
             } else {
-                self.expect_admit(home, shard, ExpectedAdmit::Piece { unit, operations });
+                self.expect_execute(home, shard, ExpectedExecute::Part { unit, operations });
             }
         }
         unit
     }
 
-    fn expect_admit(&mut self, from: usize, to: usize, admit: ExpectedAdmit) {
-        self.admits.entry((from, to)).or_default().push_back(admit);
+    fn expect_execute(&mut self, from: usize, to: usize, expected: ExpectedExecute) {
+        self.requests
+            .entry((from, to))
+            .or_default()
+            .push_back(expected);
     }
 
-    /// 一片在 `shard` 上执行完毕，随即交接它新建的列表。
+    /// 一个部分在 `shard` 上执行完毕，随即交接它新建的列表。
     fn apply(&mut self, shard: usize, unit: UnitId, operations: &[usize]) {
         let mut created = Vec::new();
         for &index in operations {
@@ -523,26 +527,26 @@ impl Model {
         }
     }
 
-    /// 撤销在 `shard` 上生效：等待者还在等时结局为空。
-    fn revoke(&mut self, shard: usize, unit: UnitId) {
+    /// 取消在 `shard` 上生效：等待者还在等时结果为空。
+    fn cancel(&mut self, shard: usize, unit: UnitId) {
         let key = self.units[unit].operations[0].key().to_vec();
-        if self.shards[shard].unregister(&key, unit) {
+        if self.shards[shard].dequeue(&key, unit) {
             self.settle(unit, Outcome::Popped(None));
         }
     }
 
-    /// 阻塞弹出的撤销从 `home` 号核发出：键在本核时当场生效，在远端时等 `Revoke` 投递到所属的
+    /// 阻塞弹出的取消从 `home` 号核发出：键在本核时当场生效，在远端时等 `Cancel` 投递到所属的
     /// shard 才生效。
-    fn revoke_from(&mut self, home: usize, unit: UnitId) {
+    fn cancel_from(&mut self, home: usize, unit: UnitId) {
         let shard = self.shard_of(self.units[unit].operations[0].key());
         if shard == home {
-            self.revoke(shard, unit);
+            self.cancel(shard, unit);
         }
     }
 
     fn settle(&mut self, unit: UnitId, outcome: Outcome) {
         let slot = &mut self.units[unit].outcomes[0];
-        assert!(slot.is_none(), "阻塞弹出恰好有一个结局");
+        assert!(slot.is_none(), "阻塞弹出恰好有一个结果");
         *slot = Some(outcome);
     }
 
@@ -554,47 +558,47 @@ impl Model {
         )
     }
 
-    /// 阻塞弹出第一次撤销的缘由是对端关闭写方向。
+    /// 阻塞弹出第一次取消的缘由是对端关闭写方向。
     fn record_peer_close(&mut self, unit: UnitId) {
         self.units[unit].peer_closed_first = true;
     }
 
-    /// 投递的消息在模型上的效果：`Admit` 与 `Revoke` 在模型上重放，撤销的回复与交付对照模型
-    /// 定下的结局。
+    /// 投递的消息在模型上的效果：`Execute`、`PopOrWait` 与 `Cancel` 在模型上重放，取消的回复与
+    /// 交接对照模型定下的结果。
     fn deliver(&mut self, from: usize, to: usize, observed: Observed) {
         match observed.kind {
-            MessageKind::Admit | MessageKind::AdmitBlockingPop => {
-                let admit = self
-                    .admits
+            MessageKind::Execute | MessageKind::PopOrWait => {
+                let expected = self
+                    .requests
                     .get_mut(&(from, to))
                     .and_then(VecDeque::pop_front)
-                    .expect("每条 Admit 对应提交时按路由记下的一片");
-                match (observed.kind, admit) {
-                    (MessageKind::Admit, ExpectedAdmit::Piece { unit, operations }) => {
+                    .expect("每条请求对应提交时按路由记下的一个部分或阻塞弹出");
+                match (observed.kind, expected) {
+                    (MessageKind::Execute, ExpectedExecute::Part { unit, operations }) => {
                         self.learn(observed.unit, unit);
                         self.apply(to, unit, &operations);
                     }
-                    (MessageKind::AdmitBlockingPop, ExpectedAdmit::BlockingPop(unit)) => {
+                    (MessageKind::PopOrWait, ExpectedExecute::PopOrWait(unit)) => {
                         self.learn(observed.unit, unit);
                         self.pop_or_wait(to, unit);
                     }
-                    _ => panic!("Admit 的种类与提交时记下的片不符"),
+                    _ => panic!("请求的种类与提交时记下的不符"),
                 }
             }
-            MessageKind::Revoke => {
+            MessageKind::Cancel => {
                 let unit = self.tags[&observed.unit];
-                self.revoke(to, unit);
+                self.cancel(to, unit);
             }
-            MessageKind::Revoked => {
+            MessageKind::Cancelled => {
                 assert!(
                     matches!(
                         self.blocking_outcome(observed.unit),
                         Some(Outcome::Popped(None))
                     ),
-                    "撤销在模型里也已生效"
+                    "取消在模型里也已生效"
                 );
             }
-            MessageKind::Delivery | MessageKind::RevokeFailed => {
+            MessageKind::HandedOff | MessageKind::AlreadyHandedOff => {
                 assert!(
                     matches!(
                         self.blocking_outcome(observed.unit),
@@ -603,7 +607,7 @@ impl Model {
                     "交接在模型里也已把元素交给这个等待者"
                 );
             }
-            MessageKind::Granted => {}
+            MessageKind::Executed | MessageKind::Pop => {}
         }
     }
 
@@ -611,7 +615,7 @@ impl Model {
         let known = *self.tags.entry(tag).or_insert(unit);
         assert_eq!(
             known, unit,
-            "一个单元的各片带着同一个条目地址，单元之间互不相同"
+            "一个单元的各部分带着同一个单元地址，单元之间互不相同"
         );
     }
 
@@ -717,7 +721,7 @@ fn stored(outcome: &Outcome) {
 
 #[track_caller]
 fn unexpected(outcome: &Outcome) -> ! {
-    panic!("结局 {outcome:?} 与回复的形状不符")
+    panic!("结果 {outcome:?} 与回复的形状不符")
 }
 
 fn simple(wire: &mut Vec<u8>, text: &str) {
@@ -778,8 +782,8 @@ struct Live<'e> {
     assembler: RequestAssembler,
     output: Replies,
     pending: Option<Pending<'e>>,
-    /// 挂起的阻塞弹出已经撤销过：期限到达，或者对端关闭了写方向。
-    revoked: bool,
+    /// 挂起的阻塞弹出已经取消过：期限到达，或者对端关闭了写方向。
+    cancelled: bool,
     /// 对端已经关闭写方向：此后不再有新的请求。
     peer_closed: bool,
     /// 输入里还没处理的帧，依次对应。
@@ -801,7 +805,7 @@ impl Live<'_> {
             assembler: RequestAssembler::new(limits.per_connection_unprocessed_input_limit),
             output: Replies::default(),
             pending: None,
-            revoked: false,
+            cancelled: false,
             peer_closed: false,
             frames: VecDeque::new(),
             expected: Vec::new(),
@@ -809,9 +813,9 @@ impl Live<'_> {
         }
     }
 
-    /// 挂起的是带期限、还没撤销过的阻塞弹出。
+    /// 挂起的是带期限、还没取消过的阻塞弹出。
     fn is_expiring(&self) -> bool {
-        !self.revoked
+        !self.cancelled
             && self
                 .pending
                 .as_ref()
@@ -837,7 +841,7 @@ struct Ended {
 enum Polled {
     Pending,
     Replied,
-    /// 对端关闭写方向引起的撤销先生效：回复丢弃，读取任务随之结束。
+    /// 对端关闭写方向引起的取消先生效：回复丢弃，读取任务随之结束。
     ReplyDropped,
 }
 
@@ -896,7 +900,7 @@ impl<'e> Simulation<'e> {
             }
             Step::TimeOut { expiring } => {
                 if let Some(index) = self.choose(expiring, Live::is_expiring) {
-                    self.revoke(index);
+                    self.expire(index);
                 }
             }
             Step::HalfClose { connection } => self.half_close(connection.index(connections)),
@@ -1051,10 +1055,10 @@ impl<'e> Simulation<'e> {
                 return;
             };
             live.pending = Some(pending);
-            live.revoked = false;
+            live.cancelled = false;
             // 对端已经关闭写方向时，读取任务开始等待之前单元就不再等别的连接。
             if live.peer_closed {
-                self.revoke_for_peer_close(index);
+                self.cancel_for_peer_close(index);
             }
             if !matches!(self.poll(index), Polled::Replied) {
                 return;
@@ -1142,8 +1146,8 @@ impl<'e> Simulation<'e> {
         self.model.is_blocking_pop(unit).then_some(unit)
     }
 
-    /// 期限到达：读取任务在同一次轮询里先看单元有没有完成，没有完成才撤销等待并随即再轮询。
-    fn revoke(&mut self, index: usize) {
+    /// 期限到达：读取任务在同一次轮询里先看单元有没有完成，没有完成才取消等待并随即再轮询。
+    fn expire(&mut self, index: usize) {
         match self.poll_awake(index) {
             Polled::Replied => {
                 self.feed(index, &[]);
@@ -1154,14 +1158,14 @@ impl<'e> Simulation<'e> {
         }
         let unit = self
             .pending_blocking_pop(index)
-            .expect("撤销的是挂起的阻塞弹出");
-        self.model.revoke_from(self.connections[index].core, unit);
+            .expect("取消的是挂起的阻塞弹出");
+        self.model.cancel_from(self.connections[index].core, unit);
         let live = &mut self.connections[index].live;
         live.pending
             .as_mut()
-            .expect("撤销的是挂起的阻塞弹出")
-            .revoke();
-        live.revoked = true;
+            .expect("取消的是挂起的阻塞弹出")
+            .expire();
+        live.cancelled = true;
         self.resume(index);
     }
 
@@ -1180,41 +1184,41 @@ impl<'e> Simulation<'e> {
             Polled::Replied => self.feed(index, &[]),
             Polled::ReplyDropped => unreachable!("对端关闭写方向之前回复不会丢弃"),
             Polled::Pending => {
-                self.revoke_for_peer_close(index);
+                self.cancel_for_peer_close(index);
                 self.resume(index);
             }
         }
     }
 
-    /// 对端关闭了写方向，挂起的单元不再等别的连接：还没撤销过的阻塞弹出随之撤销。
-    fn revoke_for_peer_close(&mut self, index: usize) {
-        if !self.connections[index].live.revoked
+    /// 对端关闭了写方向，挂起的单元不再等别的连接：还没取消过的阻塞弹出随之取消。
+    fn cancel_for_peer_close(&mut self, index: usize) {
+        if !self.connections[index].live.cancelled
             && let Some(unit) = self.pending_blocking_pop(index)
         {
-            self.model.revoke_from(self.connections[index].core, unit);
+            self.model.cancel_from(self.connections[index].core, unit);
             self.model.record_peer_close(unit);
-            self.connections[index].live.revoked = true;
+            self.connections[index].live.cancelled = true;
         }
         self.connections[index]
             .live
             .pending
             .as_mut()
             .expect("不再等别的连接的是挂起的单元")
-            .revoke_for_peer_close();
+            .cancel_for_peer_close();
     }
 
-    /// 连接断开：挂起的阻塞弹出随之撤销，会话与暂存的输入随之丢弃。
+    /// 连接断开：挂起的阻塞弹出随之取消，会话与暂存的输入随之丢弃。
     fn disconnect(&mut self, index: usize) {
         if let Some(unit) = self.pending_blocking_pop(index) {
-            self.model.revoke_from(self.connections[index].core, unit);
+            self.model.cancel_from(self.connections[index].core, unit);
         }
         self.reopen(index);
     }
 
-    /// 收尾：撤销挂起的阻塞弹出，按 `drain` 推进；再兜底轮询被唤醒的连接，撤销此后挂起的阻塞
-    /// 弹出，逐条投递到网络为空。兜底的每一轮至少撤销或投递一次，否则停下。
+    /// 收尾：取消挂起的阻塞弹出，按 `drain` 推进；再兜底轮询被唤醒的连接，取消此后挂起的阻塞
+    /// 弹出，逐条投递到网络为空。兜底的每一轮至少取消或投递一次，否则停下。
     fn finish(&mut self, drain: Drain) {
-        self.revoke_blocking();
+        self.cancel_blocking();
         match drain {
             Drain::DeliverBeforePolling => while self.deliver(None) {},
             Drain::Scheduled(steps) => {
@@ -1225,22 +1229,23 @@ impl<'e> Simulation<'e> {
         }
         loop {
             self.poll_woken();
-            let revoked = self.revoke_blocking();
+            let cancelled = self.cancel_blocking();
             let delivered = self.deliver(None);
-            if !revoked && !delivered {
+            if !cancelled && !delivered {
                 return;
             }
         }
     }
 
-    fn revoke_blocking(&mut self) -> bool {
+    fn cancel_blocking(&mut self) -> bool {
         let blocking: Vec<usize> = (0..self.connections.len())
             .filter(|&index| {
-                !self.connections[index].live.revoked && self.pending_blocking_pop(index).is_some()
+                !self.connections[index].live.cancelled
+                    && self.pending_blocking_pop(index).is_some()
             })
             .collect();
         for &index in &blocking {
-            self.revoke(index);
+            self.expire(index);
         }
         !blocking.is_empty()
     }
@@ -1281,7 +1286,7 @@ impl<'e> Simulation<'e> {
         for core in 0..self.cores.count() {
             assert!(
                 self.cores.engine(core).is_quiescent(),
-                "{core} 号核还有在途的条目或等待者"
+                "{core} 号核还有待定单元或等待者"
             );
         }
         assert!(self.cores.network().is_empty(), "网络上还有消息");

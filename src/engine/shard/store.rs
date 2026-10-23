@@ -3,22 +3,24 @@ use std::collections::VecDeque;
 
 use bytes::Bytes;
 
-use super::value::StoredValue;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("key holds a value of another type")]
-pub struct WrongType;
+use crate::engine::operation::WrongType;
 
 /// `foldhash::fast` 为速度放弃了 HashDoS 抗性；面向不可信客户端时换成
 /// `foldhash::quality::RandomState` 或 SipHash。
 type StoreHasher = foldhash::fast::RandomState;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StoredValue {
+    ByteString(Bytes),
+    List(VecDeque<Bytes>),
+}
 
 /// 写入方法只接受 `&[u8]` 并自行拷贝，存储绝不引用接收缓冲：否则一个小 value 就能把
 /// 整块 provided buffer 永久钉住。
 #[derive(Debug)]
 pub(super) struct KeyValueStore {
     entries: HashMap<Bytes, StoredValue, StoreHasher>,
-    /// 空列表即删除，等待者只会等在加入时不存在的键上，所以新建列表是唤醒等待者的
+    /// 空列表即删除，等待者只会等在入队时不存在的键上，所以新建列表是唤醒等待者的
     /// 充要时机。
     created_lists: Vec<Bytes>,
 }

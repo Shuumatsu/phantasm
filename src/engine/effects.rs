@@ -1,0 +1,44 @@
+use std::cell::{RefCell, RefMut};
+use std::task::Waker;
+
+use smallvec::SmallVec;
+
+/// 状态转移交回、留到借用放回之后处理的 waker：先析构 `to_drop`，再唤醒 `to_wake`。waker 的
+/// 析构与唤醒都可能运行任意代码，包括重新进入 engine。
+#[must_use = "waker 要在借用之外析构与唤醒"]
+#[derive(Default)]
+pub(in crate::engine) struct DeferredWakers {
+    to_drop: SmallVec<[Waker; 1]>,
+    to_wake: SmallVec<[Waker; 2]>,
+}
+
+impl DeferredWakers {
+    pub(in crate::engine) fn drop_later(&mut self, waker: Option<Waker>) {
+        self.to_drop.extend(waker);
+    }
+
+    pub(in crate::engine) fn wake_later(&mut self, waker: Option<Waker>) {
+        self.to_wake.extend(waker);
+    }
+
+    /// 放回状态转移所在的借用，再析构、唤醒。
+    pub(in crate::engine) fn apply_after_releasing<T>(self, guard: RefMut<'_, T>) {
+        drop(guard);
+        let Self { to_drop, to_wake } = self;
+        drop(to_drop);
+        for waker in to_wake {
+            waker.wake();
+        }
+    }
+}
+
+/// 在一次借用之内完成状态转移，放回借用之后再处理它交回的 waker。
+pub(in crate::engine) fn transition<S, R>(
+    cell: &RefCell<S>,
+    step: impl FnOnce(&mut S) -> (R, DeferredWakers),
+) -> R {
+    let mut state = cell.borrow_mut();
+    let (result, wakers) = step(&mut state);
+    wakers.apply_after_releasing(state);
+    result
+}

@@ -11,28 +11,28 @@ use super::reply::ReplySink;
 use super::unit::{UnitReply, write_blocking_pop};
 use crate::engine::Handle;
 
-/// 挂起的单元连同它的回复形状。析构即放弃回复：阻塞弹出随之撤销，其余结果丢弃。
+/// 挂起的单元连同它的回复形状。析构即放弃回复：阻塞弹出随之取消等待，其余结果丢弃。
 ///
-/// 阻塞弹出的等待因期限到达或对端关闭写方向而撤销，只有第一次撤销算数。回复在句柄完成时按结局
-/// 定下：撤销先生效时，期限引起的回复 null，对端关闭引起的丢弃回复；授予时的弹出或交接先于撤销
-/// 时，回复弹出的元素（授予时键不是列表则是类型错误），与撤销的缘由无关。
+/// 阻塞弹出的等待因期限到达或对端关闭写方向而取消，只有第一次取消算数。回复在句柄完成时按结果
+/// 定下：取消先生效时，期限引起的回复 null，对端关闭引起的丢弃回复；shard 上当场的弹出或交接先于
+/// 取消时，回复弹出的元素（当场弹出时键不是列表则是类型错误），与取消的缘由无关。
 #[must_use = "析构即放弃单元的回复"]
 pub struct Pending<'engine> {
     handle: Handle<'engine>,
     awaiting: Awaiting,
 }
 
-/// 对端关闭写方向引起的撤销先生效：回复丢弃。
+/// 对端关闭写方向引起的取消先生效：回复丢弃。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReplyDropped;
 
 enum Awaiting {
-    /// 阻塞弹出等别的连接追加元素：期限到达或对端关闭写方向时撤销。弹出的元素随键回复。
+    /// 阻塞弹出等别的连接追加元素：期限到达或对端关闭写方向时取消。弹出的元素随键回复。
     Element {
         key: Bytes,
         deadline: Option<Instant>,
-        /// 第一次撤销的缘由，决定撤销先生效时的回复。
-        revoked: Option<Revocation>,
+        /// 第一次取消的缘由，决定取消先生效时的回复。
+        cancelled: Option<CancelCause>,
     },
     /// 其余单元不等别的连接，结果总会到齐。
     Results {
@@ -41,10 +41,10 @@ enum Awaiting {
     },
 }
 
-enum Revocation {
-    /// 期限到达：撤销先生效时回复 null。
+enum CancelCause {
+    /// 期限到达：取消先生效时回复 null。
     Expired,
-    /// 对端关闭写方向：撤销先生效时丢弃回复。
+    /// 对端关闭写方向：取消先生效时丢弃回复。
     PeerClosed,
 }
 
@@ -59,7 +59,7 @@ impl<'engine> Pending<'engine> {
             awaiting: Awaiting::Element {
                 key: Bytes::copy_from_slice(key),
                 deadline,
-                revoked: None,
+                cancelled: None,
             },
         }
     }
@@ -77,7 +77,7 @@ impl<'engine> Pending<'engine> {
 
     /// 单元在等别的连接，可能一直等下去：阻塞弹出加入了等待者。其余单元的结果总会到齐。
     pub fn waits_for_other_connections(&self) -> bool {
-        self.handle.waits_for_other_connections()
+        self.handle.is_waiter()
     }
 
     /// `None` 表示一直等；只有阻塞弹出带期限。
@@ -88,31 +88,31 @@ impl<'engine> Pending<'engine> {
         }
     }
 
-    /// 期限已到：撤销阻塞弹出的等待，回复见 [`Pending`]。撤销本身不唤醒：调用方随后再轮询
+    /// 期限已到：取消阻塞弹出的等待，回复见 [`Pending`]。调用方随后再轮询
     /// [`Self::poll_reply`] 写入回复。
-    pub fn revoke(&mut self) {
-        self.revoke_for(Revocation::Expired);
+    pub fn expire(&mut self) {
+        self.cancel_for(CancelCause::Expired);
     }
 
-    /// 对端关闭了写方向，不再等别的连接：阻塞弹出随之撤销等待，回复见 [`Pending`]；其余单元不等
-    /// 别的连接，照常完成。与 [`Self::revoke`] 一样不唤醒。
-    pub fn revoke_for_peer_close(&mut self) {
-        self.revoke_for(Revocation::PeerClosed);
+    /// 对端关闭了写方向，不再等别的连接：阻塞弹出随之取消等待，回复见 [`Pending`]；其余单元不等
+    /// 别的连接，照常完成。调用方随后再轮询 [`Self::poll_reply`]。
+    pub fn cancel_for_peer_close(&mut self) {
+        self.cancel_for(CancelCause::PeerClosed);
     }
 
-    /// 只有第一次撤销交给句柄，此后的撤销什么也不做。
-    fn revoke_for(&mut self, cause: Revocation) {
+    /// 只有第一次取消交给句柄，此后的取消什么也不做。
+    fn cancel_for(&mut self, cause: CancelCause) {
         if let Awaiting::Element {
-            revoked: revoked @ None,
+            cancelled: cancelled @ None,
             ..
         } = &mut self.awaiting
         {
-            *revoked = Some(cause);
-            self.handle.revoke();
+            *cancelled = Some(cause);
+            self.handle.cancel_wait();
         }
     }
 
-    /// 句柄完成时把回复写进 `sink`，恰好一次；对端关闭引起的撤销先生效时不写，回复丢弃。
+    /// 句柄完成时把回复写进 `sink`，恰好一次；对端关闭引起的取消先生效时不写，回复丢弃。
     pub fn poll_reply(
         &mut self,
         context: &mut Context<'_>,
@@ -120,10 +120,11 @@ impl<'engine> Pending<'engine> {
     ) -> Poll<Result<(), ReplyDropped>> {
         let mut outcomes = ready!(Pin::new(&mut self.handle).poll(context));
         match &self.awaiting {
-            Awaiting::Element { key, revoked, .. } => {
+            Awaiting::Element { key, cancelled, .. } => {
                 let popped = outcomes.popped();
-                // 阻塞弹出只在撤销先生效时结果为空。
-                if matches!(popped, Ok(None)) && matches!(revoked, Some(Revocation::PeerClosed)) {
+                // 阻塞弹出只在取消先生效时结果为空。
+                if matches!(popped, Ok(None)) && matches!(cancelled, Some(CancelCause::PeerClosed))
+                {
                     return Poll::Ready(Err(ReplyDropped));
                 }
                 sink.reply(|encoder| write_blocking_pop(encoder, key, popped));
