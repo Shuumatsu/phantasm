@@ -39,6 +39,12 @@ impl<'k> Access<'k> {
         self.declared.push((key, Mode::Exclusive));
     }
 
+    /// 再声明 `additional` 项不必再分配。
+    #[inline(always)]
+    pub fn reserve(&mut self, additional: usize) {
+        self.declared.reserve(additional);
+    }
+
     #[inline(always)]
     fn declare(&mut self, operation: Operation<'k>) -> Result<(), Infallible> {
         self.declared.push((operation.key(), operation.mode()));
@@ -93,11 +99,6 @@ impl<'k> Operations<'k> for Access<'k> {
     #[inline(always)]
     fn pop_front(&mut self, key: &'k [u8]) -> Result<(), Infallible> {
         self.declare(Operation::PopFront { key })
-    }
-
-    #[inline(always)]
-    fn reserve(&mut self, additional: usize) {
-        self.declared.reserve(additional);
     }
 }
 

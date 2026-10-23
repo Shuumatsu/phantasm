@@ -14,10 +14,6 @@ pub trait Operations<'k> {
     fn delete(&mut self, key: &'k [u8]) -> Result<(), Self::Error>;
     fn push_back(&mut self, key: &'k [u8], elements: Elements<'k>) -> Result<(), Self::Error>;
     fn pop_front(&mut self, key: &'k [u8]) -> Result<(), Self::Error>;
-
-    /// 接下来还有 `additional` 个操作：要记下它们时一次备好空间。缺省不备：单元在创建时已按
-    /// 访问集备好。
-    fn reserve(&mut self, _additional: usize) {}
 }
 
 /// 追加到列表的元素，按调用方的存放方式借来：字节切片或 `Bytes`；至少一个，由调用方保证。

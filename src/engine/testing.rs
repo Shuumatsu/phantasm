@@ -13,8 +13,6 @@ use std::thread;
 use bytes::Bytes;
 
 pub(crate) use super::coordination::{MessageKind, Observed, UnitTag};
-use super::operation::Operation;
-use super::recorded::Recorded;
 use super::{
     Access, Elements, Engine, Handle, Message, Operations, Outcomes, Submitted, Unit, WrongType,
     shard_of,
@@ -96,17 +94,6 @@ pub(crate) fn key_on(cores: usize, shard: usize, name: &str) -> String {
         .map(|index| format!("{name}:{index}"))
         .find(|key| shard_of(key.as_bytes(), cores).index() == shard)
         .expect("编号足够多时每个 shard 都有键")
-}
-
-/// 依次读取 `keys` 的单元记下的操作。
-pub(in crate::engine) fn gets(keys: &[String]) -> Recorded<Operation<'_>> {
-    let mut operations = Recorded::default();
-    for key in keys {
-        operations.push(Operation::Get {
-            key: key.as_bytes(),
-        });
-    }
-    operations
 }
 
 /// 被唤醒时置位的 waker。

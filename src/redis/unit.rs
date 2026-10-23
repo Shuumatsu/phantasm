@@ -7,7 +7,7 @@ use bytes::Bytes;
 
 use super::command::{Command, Storage};
 use super::wire::{ResponseEncoder, SUPPORTED_PROTOCOL_VERSION};
-use crate::engine::{Elements, Operations, Outcomes, WrongType};
+use crate::engine::{Access, Elements, Operations, Outcomes, WrongType};
 
 /// `RPUSH` 的元素按请求帧或事务队列的存放方式交给 engine，不拷贝。
 pub(super) trait ElementList {
@@ -125,7 +125,6 @@ where
         }
         Command::GetMany { keys } => {
             let keys = keys.as_ref();
-            operations.reserve(keys.len());
             for key in keys {
                 operations.get(key.as_ref())?;
             }
@@ -133,7 +132,6 @@ where
         }
         Command::SetMany { pairs } => {
             let (pairs, _) = pairs.as_ref().as_chunks::<2>();
-            operations.reserve(pairs.len());
             for [key, value] in pairs {
                 operations.set(key.as_ref(), value.as_ref())?;
             }
@@ -141,7 +139,6 @@ where
         }
         Command::Delete { keys } => {
             let keys = keys.as_ref();
-            operations.reserve(keys.len());
             for key in keys {
                 operations.delete(key.as_ref())?;
             }
@@ -168,8 +165,24 @@ where
     })
 }
 
+/// 按命令发出的操作总数一次备好空间，再依次声明访问集；单元随后按访问集备好。
+#[inline(always)]
+pub(super) fn declare<'c, S>(commands: &'c [Command<S>]) -> Access<'c>
+where
+    S: Storage,
+    S::List: ElementList,
+{
+    let mut access = Access::default();
+    access.reserve(count_operations(commands));
+    for command in commands {
+        let Ok(_) = issue(command, &mut access);
+    }
+    access
+}
+
 /// 命令依次经 [`issue`] 发出的操作总数。
-pub(super) fn count_operations<S>(commands: &[Command<S>]) -> usize
+#[inline(always)]
+fn count_operations<S>(commands: &[Command<S>]) -> usize
 where
     S: Storage,
     S::List: ElementList,

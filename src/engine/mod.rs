@@ -37,7 +37,7 @@ use std::rc::Rc;
 use smallvec::smallvec;
 
 pub use access::{Access, AccessError};
-use coordination::{Effects, EntryAddress, FirstRemote, PopStart, State};
+use coordination::{Effects, EntryAddress, PopStart, State};
 pub use coordination::{Message, shard_of};
 pub use handle::Handle;
 pub use operation::{Elements, Operations};
@@ -80,9 +80,9 @@ impl Engine {
     pub fn submit<'k>(&self, unit: Unit<'k>) -> Submitted<'_, 'k> {
         let operations = unit.into_operations();
         let state = self.state.borrow_mut();
-        if let Some(first) = state.first_remote(&operations) {
+        if !state.is_local(&operations) {
             hint::cold_path();
-            let address = submit_across(state, operations, first);
+            let address = submit_across(state, operations);
             return Submitted::Pending(Handle::new(self, address));
         }
         Submitted::Ready(Outcomes::local(state, operations))
@@ -137,9 +137,8 @@ impl Default for Engine {
 fn submit_across(
     mut state: RefMut<'_, State>,
     operations: Recorded<Operation<'_>>,
-    first: FirstRemote,
 ) -> EntryAddress {
-    let (unit, effects) = state.submit_across(operations, first);
+    let (unit, effects) = state.submit_across(operations);
     effects.apply_after_releasing(state);
     unit
 }

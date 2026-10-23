@@ -2,8 +2,6 @@ use std::hash::BuildHasher;
 
 use foldhash::fast::FixedState;
 
-use crate::engine::operation::Operation;
-use crate::engine::recorded::Recorded;
 use crate::runtime::cores::CoreId;
 
 const ROUTING: FixedState = FixedState::with_seed(0x7068_616e_7461_736d);
@@ -17,7 +15,7 @@ pub fn shard_of(key: &[u8], cores: usize) -> CoreId {
         return CoreId::new(0);
     }
     let hash = ROUTING.hash_one(hash_tag(key));
-    // 散列值乘核数取高 64 位，均匀落进 [0, cores)，不需要除法。
+    // 散列值乘核数取高 64 位，均匀映射到 [0, cores)。
     CoreId::new(((u128::from(hash) * cores as u128) >> 64) as usize)
 }
 
@@ -32,41 +30,12 @@ fn hash_tag(key: &[u8]) -> &[u8] {
     }
 }
 
-/// 单元第一个落在别的 shard 上的操作，它之前的操作都在本核。
-pub(in crate::engine) struct FirstRemote {
-    pub(super) position: usize,
-    pub(super) shard: CoreId,
-}
-
-/// 键都在 `core` 上时为 `None`。
-#[inline(always)]
-pub(super) fn first_remote(
-    operations: &Recorded<Operation<'_>>,
-    core: CoreId,
-    cores: usize,
-) -> Option<FirstRemote> {
-    operations
-        .values()
-        .enumerate()
-        .find_map(|(position, operation)| {
-            let shard = shard_of(operation.key(), cores);
-            (shard != core).then_some(FirstRemote { position, shard })
-        })
-}
-
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
 
-    use super::{first_remote, hash_tag, shard_of};
-    use crate::engine::testing::{gets, key_on};
+    use super::{hash_tag, shard_of};
     use crate::runtime::cores::CoreId;
-
-    #[test]
-    fn a_unit_with_every_key_local_has_no_remote_operation() {
-        let keys = [key_on(3, 1, "a"), key_on(3, 1, "b")];
-        assert!(first_remote(&gets(&keys), CoreId::new(1), 3).is_none());
-    }
 
     #[rstest]
     #[case(b"{user1000}.following", b"user1000")]

@@ -23,7 +23,6 @@ use message::{Grant, Kind, OwnedOperation, Piece};
 #[cfg(test)]
 pub(crate) use message::{MessageKind, Observed, UnitTag};
 use pieces::Pieces;
-pub(in crate::engine) use routing::FirstRemote;
 pub use routing::shard_of;
 
 /// 本核的 shard 与在途表，多核部署时还有通往别的核的邮箱。没有当场完成的单元在在途表里占一个
@@ -119,14 +118,16 @@ impl State {
         effects
     }
 
-    /// 单元第一个落在别的 shard 上的操作；单核部署或者键都在本核时为 `None`。
+    /// 单元的键都在本核。
     #[inline(always)]
-    pub(in crate::engine) fn first_remote(
-        &self,
-        operations: &Recorded<Operation<'_>>,
-    ) -> Option<FirstRemote> {
-        let peers = self.peers.as_ref()?;
-        routing::first_remote(operations, self.in_flight.core(), peers.cores)
+    pub(in crate::engine) fn is_local(&self, operations: &Recorded<Operation<'_>>) -> bool {
+        let Some(peers) = &self.peers else {
+            return true;
+        };
+        let core = self.in_flight.core();
+        operations
+            .values()
+            .all(|operation| shard_of(operation.key(), peers.cores) == core)
     }
 
     /// 单元有操作落在别的 shard 上：每个远端 shard 的操作合成一条 `Admit`，按 shard 首次出现的
@@ -134,11 +135,10 @@ impl State {
     pub(in crate::engine) fn submit_across(
         &mut self,
         operations: Recorded<Operation<'_>>,
-        first: FirstRemote,
     ) -> (EntryAddress, Effects) {
         let peers = self.peers.as_ref().expect(MULTI_CORE);
         let core = self.in_flight.core();
-        let pieces = Pieces::route(&operations, core, first, peers.cores);
+        let pieces = Pieces::route(&operations, peers.cores);
 
         let unit = self.in_flight.vacant_address();
         let mut local = None;

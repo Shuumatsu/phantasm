@@ -1,14 +1,13 @@
+use std::slice;
 use std::time::Instant;
 
 use super::command::{Borrowed, Command, Owned, Request, TransactionControl, parse_request};
 use super::pending::Pending;
 use super::reply::{ReplySink, write_error};
 use super::session::{Session, TransactionError};
-use super::unit::{
-    UnitReply, count_operations, issue, write_blocking_pop, write_hello, write_pong,
-};
+use super::unit::{UnitReply, declare, issue, write_blocking_pop, write_hello, write_pong};
 use super::wire::RequestFrame;
-use crate::engine::{Access, Engine, Operations, Submitted, Unit};
+use crate::engine::{Engine, Submitted, Unit};
 
 #[must_use = "挂起的单元要等它写入回复，否则回复丢失"]
 pub enum Handled<'engine> {
@@ -80,9 +79,7 @@ fn execute<'engine>(
         },
 
         keyed => {
-            let mut access = Access::default();
-            let Ok(_) = issue(&keyed, &mut access);
-            let mut unit = Unit::new(access);
+            let mut unit = Unit::new(declare(slice::from_ref(&keyed)));
             let shape = issue(&keyed, &mut unit).expect(ISSUED_AS_DECLARED);
             reply_or_pend(
                 engine.submit(unit),
@@ -118,13 +115,7 @@ fn commit<'engine>(
     engine: &'engine Engine,
     sink: &impl ReplySink,
 ) -> Handled<'engine> {
-    // 访问集按整个事务的操作数备一次空间，逐条声明时不再扩容；单元随后按访问集备好。
-    let mut access = Access::default();
-    access.reserve(count_operations(queued));
-    for command in queued {
-        let Ok(_) = issue(command, &mut access);
-    }
-    let mut unit = Unit::new(access);
+    let mut unit = Unit::new(declare(queued));
     let shapes = queued
         .iter()
         .map(|command| issue(command, &mut unit).expect(ISSUED_AS_DECLARED))
