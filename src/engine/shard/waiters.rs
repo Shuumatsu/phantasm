@@ -3,8 +3,6 @@ use std::collections::HashMap;
 use bytes::Bytes;
 use slab::Slab;
 
-use super::store::KeyValueStore;
-
 /// 槽位复用之后旧的身份不再匹配：代数随每次入队递增。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::engine) struct WaiterId {
@@ -100,12 +98,11 @@ impl<T> ListWaiters<T> {
         Some(enqueued.waiter)
     }
 
-    /// 从队首起每弹出一个元素就摘除一个等待者。key 已不是列表时其余等待者继续等待，与
-    /// Redis 一致。
+    /// 从队首起，`pop` 每给出一个元素就摘除一个等待者；`pop` 给不出时其余等待者继续等待。
     pub(super) fn hand_off(
         &mut self,
         key: &[u8],
-        store: &mut KeyValueStore,
+        mut pop: impl FnMut() -> Option<Bytes>,
         handoffs: &mut Vec<Handoff<T>>,
     ) {
         let Some(queue) = self.queues.get_mut(key) else {
@@ -113,7 +110,7 @@ impl<T> ListWaiters<T> {
         };
         let mut head = Some(queue.head);
         while let Some(slot) = head {
-            let Ok(Some(element)) = store.pop_front(key) else {
+            let Some(element) = pop() else {
                 break;
             };
             let enqueued = self.waiters.remove(slot);
@@ -176,7 +173,48 @@ impl<T> ListWaiters<T> {
 mod tests {
     use bytes::Bytes;
 
-    use super::ListWaiters;
+    use super::{Handoff, ListWaiters};
+
+    #[test]
+    fn a_hand_off_stops_when_the_supplier_runs_out() {
+        let mut waiters = ListWaiters::new();
+        let ids: Vec<_> = (0..3)
+            .map(|index| waiters.enqueue(Bytes::from_static(b"list"), index))
+            .collect();
+
+        let mut supplied = [Bytes::from_static(b"a")].into_iter();
+        let mut calls = 0;
+        let mut handoffs = Vec::new();
+        waiters.hand_off(
+            b"list",
+            || {
+                calls += 1;
+                supplied.next()
+            },
+            &mut handoffs,
+        );
+        assert_eq!(
+            handoffs,
+            [Handoff {
+                waiter: 0,
+                element: Bytes::from_static(b"a"),
+            }]
+        );
+        assert_eq!(calls, 2, "给不出元素时停下");
+        assert_eq!(waiters.cancel(ids[0]), None, "交接已经结束了它");
+
+        let mut handoffs = Vec::new();
+        waiters.hand_off(b"list", || Some(Bytes::from_static(b"b")), &mut handoffs);
+        assert_eq!(
+            handoffs
+                .iter()
+                .map(|handoff| handoff.waiter)
+                .collect::<Vec<_>>(),
+            [1, 2],
+            "其余等待者按入队先后继续等到下一次交接"
+        );
+        assert_eq!(waiters.tracked_key_count(), 0);
+    }
 
     #[test]
     fn cancelled_waiters_leave_no_index_entries() {

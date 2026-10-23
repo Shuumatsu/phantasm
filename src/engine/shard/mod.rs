@@ -1,7 +1,7 @@
 //! 一个 shard 拥有的数据及其上的操作：键值存储与阻塞弹出的等待者。
 //!
-//! 每个操作同步完成：不等待，不调用 shard 之外的代码，产生的交接以值返回。把交接送到等待者
-//! 属于站点。
+//! 每个操作同步完成：不等待，产生的交接以值返回；只在阻塞弹出入队等待者时调用一次调用方给的
+//! `register` 取得等待者。把交接送到等待者属于站点。
 
 mod store;
 mod waiters;
@@ -9,7 +9,7 @@ mod waiters;
 use bytes::Bytes;
 
 use super::operation::{Elements, Operation, Outcome, WrongType};
-use store::KeyValueStore;
+use store::{KeyValueStore, Pushed};
 use waiters::ListWaiters;
 pub(in crate::engine) use waiters::{Handoff, WaiterId};
 
@@ -18,6 +18,9 @@ pub(in crate::engine) use waiters::{Handoff, WaiterId};
 pub(in crate::engine) struct Shard<T> {
     store: KeyValueStore,
     waiters: ListWaiters<T>,
+    /// 上次收尾以来新建的列表。空列表即删除，等待者只会等在入队时不存在的键上，所以新建列表
+    /// 是交接的充要时机。
+    created_lists: Vec<Bytes>,
 }
 
 pub(in crate::engine) enum PopReply {
@@ -68,6 +71,7 @@ impl<T> Shard<T> {
         Self {
             store: KeyValueStore::new(),
             waiters: ListWaiters::new(),
+            created_lists: Vec::new(),
         }
     }
 
@@ -82,40 +86,47 @@ impl<T> Shard<T> {
                 Outcome::Set
             }
             Operation::Delete { key } => Outcome::Delete(self.store.delete(key)),
-            Operation::PushBack { key, elements } => Outcome::PushBack(match elements {
-                Elements::Slices(elements) => self.store.push_back(key, elements),
-                Elements::Bytes(elements) => self.store.push_back(key, elements),
-            }),
+            Operation::PushBack { key, elements } => {
+                let pushed = match elements {
+                    Elements::Slices(elements) => self.store.push_back(key, elements),
+                    Elements::Bytes(elements) => self.store.push_back(key, elements),
+                };
+                Outcome::PushBack(pushed.map(|Pushed { length, created }| {
+                    self.created_lists.extend(created);
+                    length
+                }))
+            }
             Operation::PopFront { key } => Outcome::PopFront(self.store.pop_front(key)),
         }
     }
 
     /// 单元执行过程中新建了列表：收尾时可能有交接。
     pub(in crate::engine) fn has_created_lists(&self) -> bool {
-        self.store.has_created_lists()
+        !self.created_lists.is_empty()
     }
 
     /// 单元收尾：把它新建的列表交给等待者。新建的列表要等单元的操作都执行完毕才交接：单元
     /// 先追加、再弹出同一列表时，自己的弹出必须先拿到元素。
     pub(in crate::engine) fn finish(&mut self) -> Handoffs<T> {
-        let created = self.store.take_created_lists();
         let mut handoffs = Vec::new();
         // 同一单元里"建、删、再建"会记两次；交接幂等，无需去重。
-        for key in &created {
-            self.waiters.hand_off(key, &mut self.store, &mut handoffs);
+        for key in self.created_lists.drain(..) {
+            // key 已不是列表时其余等待者继续等待，与 Redis 一致。
+            let pop = || self.store.pop_front(&key).ok().flatten();
+            self.waiters.hand_off(&key, pop, &mut handoffs);
         }
-        self.store.recycle_created_lists(created);
         Handoffs(handoffs)
     }
 
-    /// 判空与入队等待者在同一步，此后新建的列表一定交接给它。弹出不会新建列表，所以没有交接。
+    /// 判空与入队等待者在同一步，此后新建的列表一定交接给它。`register` 只在入队时调用，给出
+    /// 入队的等待者。弹出不会新建列表，所以没有交接。
     pub(in crate::engine) fn pop_front_or_wait(
         &mut self,
         key: WaiterKey<'_>,
-        waiter: T,
+        register: impl FnOnce() -> T,
     ) -> PopReply {
         match self.store.pop_front(key.as_bytes()) {
-            Ok(None) => PopReply::Waiting(self.waiters.enqueue(key.into_owned(), waiter)),
+            Ok(None) => PopReply::Waiting(self.waiters.enqueue(key.into_owned(), register())),
             Ok(Some(element)) => PopReply::Popped(Ok(element)),
             Err(error) => PopReply::Popped(Err(error)),
         }
@@ -134,15 +145,18 @@ impl<T> Shard<T> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::collections::{HashMap, VecDeque};
 
     use bytes::Bytes;
     use proptest::prelude::*;
 
-    use super::{Elements, Handoff, Operation, Outcome, PopReply, Shard, WaiterId, WaiterKey};
+    use super::{
+        Elements, Handoff, Operation, Outcome, PopReply, Shard, WaiterId, WaiterKey, WrongType,
+    };
 
     fn wait(shard: &mut Shard<u32>, key: &[u8], waiter: u32) -> WaiterId {
-        match shard.pop_front_or_wait(WaiterKey::Borrowed(key), waiter) {
+        match shard.pop_front_or_wait(WaiterKey::Borrowed(key), || waiter) {
             PopReply::Waiting(id) => id,
             PopReply::Popped(_) => panic!("列表应当为空"),
         }
@@ -162,6 +176,78 @@ mod tests {
             waiter,
             element: Bytes::from_static(element),
         }
+    }
+
+    #[test]
+    fn a_waiter_is_registered_only_when_it_is_enqueued() {
+        let mut shard = Shard::new();
+        let registered = Cell::new(0);
+        let pop_or_wait = |shard: &mut Shard<u32>, key: &[u8]| {
+            shard.pop_front_or_wait(WaiterKey::Borrowed(key), || {
+                registered.set(registered.get() + 1);
+                7
+            })
+        };
+
+        push(&mut shard, b"list", &[b"a"]);
+        assert!(matches!(
+            pop_or_wait(&mut shard, b"list"),
+            PopReply::Popped(Ok(element)) if element == "a"
+        ));
+        shard.execute(Operation::Set {
+            key: b"string",
+            value: b"v",
+        });
+        assert!(matches!(
+            pop_or_wait(&mut shard, b"string"),
+            PopReply::Popped(Err(WrongType))
+        ));
+        assert_eq!(
+            registered.get(),
+            0,
+            "当场弹出或键不是列表时不入队，也就不给出等待者"
+        );
+
+        let PopReply::Waiting(id) = pop_or_wait(&mut shard, b"list") else {
+            panic!("空列表入队等待者")
+        };
+        assert_eq!(registered.get(), 1, "入队时恰好给出一次等待者");
+        assert_eq!(shard.cancel(id), Some(7));
+    }
+
+    #[test]
+    fn only_creating_a_list_is_recorded_until_the_finish() {
+        fn push_back(shard: &mut Shard<u32>, key: &[u8]) {
+            let outcome = shard.execute(Operation::PushBack {
+                key,
+                elements: Elements::Slices(&[b"a"]),
+            });
+            assert!(matches!(outcome, Outcome::PushBack(Ok(_))));
+        }
+
+        let mut shard = Shard::<u32>::new();
+        assert!(!shard.has_created_lists());
+        push_back(&mut shard, b"list");
+        assert!(shard.has_created_lists(), "新建列表要记录");
+        drop(shard.finish());
+        assert!(!shard.has_created_lists(), "收尾清空新建列表的记录");
+
+        push_back(&mut shard, b"list");
+        assert!(!shard.has_created_lists(), "追加到已存在的列表不记录");
+        shard.execute(Operation::Set {
+            key: b"string",
+            value: b"v",
+        });
+        assert!(!shard.has_created_lists(), "写入字符串不记录");
+
+        for _ in 0..2 {
+            assert!(matches!(
+                shard.execute(Operation::PopFront { key: b"list" }),
+                Outcome::PopFront(Ok(Some(_)))
+            ));
+        }
+        push_back(&mut shard, b"list");
+        assert!(shard.has_created_lists(), "弹空后再追加是重新新建");
     }
 
     #[test]
@@ -223,7 +309,8 @@ mod tests {
                 match step {
                     Step::Wait { key } => {
                         let waiter = issued.len() as u32;
-                        let reply = shard.pop_front_or_wait(WaiterKey::Borrowed(KEYS[key]), waiter);
+                        let reply =
+                            shard.pop_front_or_wait(WaiterKey::Borrowed(KEYS[key]), || waiter);
                         match model.lists.entry(key).or_default().pop_front() {
                             Some(expected) => prop_assert!(matches!(
                                 reply,

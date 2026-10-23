@@ -20,16 +20,19 @@ enum StoredValue {
 #[derive(Debug)]
 pub(super) struct KeyValueStore {
     entries: HashMap<Bytes, StoredValue, StoreHasher>,
-    /// 空列表即删除，等待者只会等在入队时不存在的键上，所以新建列表是唤醒等待者的
-    /// 充要时机。
-    created_lists: Vec<Bytes>,
+}
+
+/// 追加之后的列表长度；追加新建了列表时带着为它分配的键。
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Pushed {
+    pub(super) length: usize,
+    pub(super) created: Option<Bytes>,
 }
 
 impl KeyValueStore {
     pub(super) fn new() -> Self {
         Self {
             entries: HashMap::default(),
-            created_lists: Vec::new(),
         }
     }
 
@@ -65,30 +68,32 @@ impl KeyValueStore {
         &mut self,
         key: &[u8],
         elements: &[impl AsRef<[u8]>],
-    ) -> Result<usize, WrongType> {
+    ) -> Result<Pushed, WrongType> {
         debug_assert!(!elements.is_empty(), "至少要有一个元素，应由调用方保证");
 
-        let list = match self.entries.get_mut(key) {
-            Some(StoredValue::List(list)) => list,
+        let (list, created) = match self.entries.get_mut(key) {
+            Some(StoredValue::List(list)) => (list, None),
             Some(_) => return Err(WrongType),
             None => {
                 let owned_key = Bytes::copy_from_slice(key);
-                self.created_lists.push(owned_key.clone());
                 self.entries.insert(
-                    owned_key,
+                    owned_key.clone(),
                     StoredValue::List(VecDeque::with_capacity(elements.len())),
                 );
                 let Some(StoredValue::List(list)) = self.entries.get_mut(key) else {
                     unreachable!("刚插入的就是 List")
                 };
-                list
+                (list, Some(owned_key))
             }
         };
 
         for element in elements {
             list.push_back(Bytes::copy_from_slice(element.as_ref()));
         }
-        Ok(list.len())
+        Ok(Pushed {
+            length: list.len(),
+            created,
+        })
     }
 
     /// 弹空后删除该键：Redis 里不存在空列表。
@@ -106,28 +111,14 @@ impl KeyValueStore {
         }
         Ok(popped)
     }
-
-    pub(super) fn has_created_lists(&self) -> bool {
-        !self.created_lists.is_empty()
-    }
-
-    pub(super) fn take_created_lists(&mut self) -> Vec<Bytes> {
-        std::mem::take(&mut self.created_lists)
-    }
-
-    pub(super) fn recycle_created_lists(&mut self, mut handed_off: Vec<Bytes>) {
-        debug_assert!(
-            self.created_lists.is_empty(),
-            "交接只会弹出元素，不会新建列表"
-        );
-        handed_off.clear();
-        self.created_lists = handed_off;
-    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::KeyValueStore;
+    use bytes::Bytes;
+
+    use super::{KeyValueStore, Pushed};
+    use crate::engine::operation::WrongType;
 
     #[test]
     fn pop_front_drains_in_fifo_order_then_removes_key() {
@@ -150,23 +141,36 @@ mod tests {
     }
 
     #[test]
-    fn only_creating_a_list_is_recorded() {
+    fn a_push_reports_the_key_exactly_when_it_creates_the_list() {
         let mut store = KeyValueStore::new();
-        store.push_back(b"list", &[b"a"]).unwrap();
-        store.push_back(b"list", &[b"b"]).unwrap();
-        store.set(b"string", b"v");
         assert_eq!(
-            store.take_created_lists(),
-            [&b"list"[..]],
-            "追加到已存在的列表不可能有等待者，不必记录"
+            store.push_back(b"list", &[b"a"]),
+            Ok(Pushed {
+                length: 1,
+                created: Some(Bytes::from_static(b"list")),
+            })
+        );
+        assert_eq!(
+            store.push_back(b"list", &[b"b", b"c"]),
+            Ok(Pushed {
+                length: 3,
+                created: None,
+            }),
+            "追加到已存在的列表不新建"
         );
 
-        store.pop_front(b"list").unwrap();
-        store.pop_front(b"list").unwrap();
-        store.push_back(b"list", &[b"c"]).unwrap();
+        store.set(b"string", b"v");
+        assert_eq!(store.push_back(b"string", &[b"a"]), Err(WrongType));
+
+        for _ in 0..3 {
+            store.pop_front(b"list").unwrap();
+        }
         assert_eq!(
-            store.take_created_lists(),
-            [&b"list"[..]],
+            store.push_back(b"list", &[b"d"]),
+            Ok(Pushed {
+                length: 1,
+                created: Some(Bytes::from_static(b"list")),
+            }),
             "弹空后再追加是重新新建"
         );
     }

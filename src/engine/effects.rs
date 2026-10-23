@@ -21,6 +21,15 @@ impl DeferredWakers {
         self.to_wake.extend(waker);
     }
 
+    pub(in crate::engine) fn extend(&mut self, other: DeferredWakers) {
+        self.to_drop.extend(other.to_drop);
+        self.to_wake.extend(other.to_wake);
+    }
+
+    pub(in crate::engine) fn is_empty(&self) -> bool {
+        self.to_drop.is_empty() && self.to_wake.is_empty()
+    }
+
     /// 放回状态转移所在的借用，再析构、唤醒。
     pub(in crate::engine) fn apply_after_releasing<T>(self, guard: RefMut<'_, T>) {
         drop(guard);

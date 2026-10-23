@@ -588,6 +588,10 @@ impl Model {
             MessageKind::Cancel => {
                 let unit = self.tags[&observed.unit];
                 self.cancel(to, unit);
+                assert!(
+                    self.units[unit].outcomes[0].is_some(),
+                    "取消落空只因交接已经结束了等待者"
+                );
             }
             MessageKind::Cancelled => {
                 assert!(
@@ -598,7 +602,7 @@ impl Model {
                     "取消在模型里也已生效"
                 );
             }
-            MessageKind::HandedOff | MessageKind::AlreadyHandedOff => {
+            MessageKind::HandedOff => {
                 assert!(
                     matches!(
                         self.blocking_outcome(observed.unit),
@@ -1146,7 +1150,8 @@ impl<'e> Simulation<'e> {
         self.model.is_blocking_pop(unit).then_some(unit)
     }
 
-    /// 期限到达：读取任务在同一次轮询里先看单元有没有完成，没有完成才取消等待并随即再轮询。
+    /// 期限到达：读取任务在同一次轮询里先看单元有没有完成，没有完成才取消等待并随即再轮询；
+    /// 取消让单元完成时同样要唤醒读取任务。
     fn expire(&mut self, index: usize) {
         match self.poll_awake(index) {
             Polled::Replied => {
@@ -1166,7 +1171,9 @@ impl<'e> Simulation<'e> {
             .expect("取消的是挂起的阻塞弹出")
             .expire();
         live.cancelled = true;
-        self.resume(index);
+        if matches!(self.poll_awake(index), Polled::Replied) {
+            self.feed(index, &[]);
+        }
     }
 
     /// 对端关闭写方向：读取任务在同一次轮询里先看单元有没有完成，没有完成时单元不再等别的
@@ -1185,7 +1192,9 @@ impl<'e> Simulation<'e> {
             Polled::ReplyDropped => unreachable!("对端关闭写方向之前回复不会丢弃"),
             Polled::Pending => {
                 self.cancel_for_peer_close(index);
-                self.resume(index);
+                if matches!(self.poll_awake(index), Polled::Replied) {
+                    self.feed(index, &[]);
+                }
             }
         }
     }

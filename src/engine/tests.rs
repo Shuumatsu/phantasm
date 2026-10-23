@@ -163,6 +163,24 @@ mod blocking_pop {
     }
 
     #[test]
+    fn an_immediate_pop_inserts_no_pending_unit() {
+        let engine = Engine::new();
+        push(&engine, b"list", &[b"a"]);
+        let Submitted::Ready(mut outcomes) = engine.pop_front_or_wait(b"list") else {
+            panic!("列表有元素时当场弹出")
+        };
+        assert_eq!(outcomes.popped().unwrap().as_deref(), Some(&b"a"[..]));
+        drop(outcomes);
+        assert!(engine.is_quiescent(), "当场弹出不插入待定单元");
+
+        let mut waiter = wait(&engine, b"list");
+        push(&engine, b"list", &[b"b", b"c"]);
+        assert_eq!(popped(&mut waiter).as_deref(), Some(&b"b"[..]));
+        assert_eq!(pop(&engine, b"list").unwrap().as_deref(), Some(&b"c"[..]));
+        assert!(engine.is_quiescent());
+    }
+
+    #[test]
     fn a_waiter_keeps_waiting_when_the_key_is_no_longer_a_list() {
         let engine = Engine::new();
         let mut waiter = wait(&engine, b"key");
@@ -199,7 +217,7 @@ mod blocking_pop {
         let flag = flagged(&mut waiter);
 
         waiter.cancel_wait();
-        assert!(!flag.is_set(), "取消本身不唤醒，结果由之后的轮询取得");
+        assert!(flag.is_set(), "本核的取消当场定下结果，唤醒句柄");
         assert_eq!(popped(&mut waiter), None);
         assert!(engine.is_quiescent());
 
@@ -555,25 +573,20 @@ mod remote_blocking_pop {
         push(cores.engine(1), list.as_bytes(), &[b"a"]);
         assert_eq!(kinds(&cores, 0, 1), [MessageKind::Cancel]);
         assert_eq!(
-            cores.deliver(1, 0).map(|observed| observed.kind),
-            Some(MessageKind::HandedOff),
-            "交接的 HandedOff 先于 AlreadyHandedOff"
+            kinds(&cores, 1, 0),
+            [MessageKind::HandedOff],
+            "取消落空不回复，只有交接的 HandedOff"
         );
         assert_eq!(
             popped(&mut waiter).as_deref(),
             Some(&b"a"[..]),
             "交接先到，结果就是元素"
         );
-        assert!(
-            !cores.engine(0).is_quiescent(),
-            "待定单元留到 AlreadyHandedOff 到达"
-        );
-        assert_eq!(kinds(&cores, 1, 0), [MessageKind::AlreadyHandedOff]);
-        assert!(cores.are_quiescent());
+        assert!(cores.are_quiescent(), "没有待回复，取走结果即回收");
     }
 
     #[test]
-    fn an_already_handed_off_reply_arriving_before_the_poll_keeps_the_handed_off_element() {
+    fn a_cancel_reaching_the_shard_after_the_handed_off_element_was_taken_sends_no_reply() {
         let cores = Cores::new(2);
         let list = remote_list(&cores);
         let mut waiter = wait(cores.engine(0), list.as_bytes());
@@ -582,23 +595,54 @@ mod remote_blocking_pop {
 
         waiter.cancel_wait();
         push(cores.engine(1), list.as_bytes(), &[b"a"]);
-        assert_eq!(kinds(&cores, 0, 1), [MessageKind::Cancel]);
         assert_eq!(
             kinds(&cores, 1, 0),
-            [MessageKind::HandedOff, MessageKind::AlreadyHandedOff],
-            "两条消息都在句柄轮询之前到达"
+            [MessageKind::HandedOff],
+            "交接的 HandedOff 在 Cancel 到达 shard 之前就已到达"
         );
         assert!(flag.is_set());
         assert_eq!(
             popped(&mut waiter).as_deref(),
             Some(&b"a"[..]),
-            "取消失败不改写交接定下的结果"
+            "已发出、还没到 shard 的取消不改写交接定下的结果"
         );
-        assert!(cores.are_quiescent(), "待回复已经到齐，取走结果即回收");
+        assert!(
+            cores.engine(0).is_quiescent(),
+            "Cancel 还在路上，待定单元已经回收"
+        );
+        assert_eq!(kinds(&cores, 0, 1), [MessageKind::Cancel]);
+        assert!(cores.are_quiescent(), "取消落空不回复");
     }
 
     #[test]
-    fn a_handle_dropped_after_a_crossing_handoff_leaves_a_detached_unit_until_already_handed_off() {
+    fn a_cancel_crossing_a_handoff_reclaims_the_detached_unit_when_handed_off_arrives() {
+        let cores = Cores::new(2);
+        let list = remote_list(&cores);
+        let mut waiter = wait(cores.engine(0), list.as_bytes());
+        cores.deliver_all();
+
+        waiter.cancel_wait();
+        push(cores.engine(1), list.as_bytes(), &[b"a"]);
+        drop(waiter);
+        assert_eq!(kinds(&cores, 0, 1), [MessageKind::Cancel]);
+        assert!(
+            !cores.engine(0).is_quiescent(),
+            "脱离句柄的待定单元等交接的 HandedOff"
+        );
+        assert_eq!(kinds(&cores, 1, 0), [MessageKind::HandedOff]);
+        assert!(
+            cores.are_quiescent(),
+            "HandedOff 到达即回收，取消落空不再有消息"
+        );
+        assert_eq!(
+            pop(cores.engine(1), list.as_bytes()),
+            Ok(None),
+            "交给脱离句柄的待定单元的元素随之丢弃"
+        );
+    }
+
+    #[test]
+    fn a_handle_dropped_after_a_crossing_handoff_reclaims_its_unit_at_once() {
         let cores = Cores::new(2);
         let list = remote_list(&cores);
         let mut waiter = wait(cores.engine(0), list.as_bytes());
@@ -613,11 +657,9 @@ mod remote_blocking_pop {
         );
         drop(waiter);
         assert!(
-            !cores.engine(0).is_quiescent(),
-            "脱离句柄的待定单元留到 AlreadyHandedOff 到达"
+            cores.are_quiescent(),
+            "结果已定、没有待回复，脱离句柄即回收"
         );
-        assert_eq!(kinds(&cores, 1, 0), [MessageKind::AlreadyHandedOff]);
-        assert!(cores.are_quiescent());
         assert_eq!(
             pop(cores.engine(1), list.as_bytes()),
             Ok(None),
@@ -668,7 +710,8 @@ mod remote_blocking_pop {
         assert_eq!(kinds(&cores, 0, 1), [MessageKind::Cancel]);
         assert_eq!(
             kinds(&cores, 1, 0),
-            [MessageKind::HandedOff, MessageKind::AlreadyHandedOff]
+            [MessageKind::HandedOff],
+            "取消落空不回复"
         );
         assert!(cores.are_quiescent());
         assert_eq!(
@@ -686,6 +729,114 @@ mod remote_blocking_pop {
             Ok(None),
             "当场弹出的元素随脱离句柄的待定单元丢弃"
         );
+    }
+}
+
+/// 句柄在完成之前析构：待定单元在每个阶段脱离句柄，待回复到齐时回收。
+mod abandon {
+    use super::{kinds, remote_list};
+    use crate::engine::testing::{Cores, MessageKind, pending, pop, push, wait};
+    use crate::engine::{AccessSet, OperationSink, Unit};
+
+    #[test]
+    fn while_gathering_with_parts_outstanding() {
+        let cores = Cores::new(3);
+        let keys = [0, 1, 2].map(|shard| cores.key_on(shard, "key"));
+        let mut access = AccessSet::default();
+        for key in &keys {
+            access.write(key.as_bytes());
+        }
+        let mut unit = Unit::new(access);
+        for key in &keys {
+            unit.set(key.as_bytes(), b"value").unwrap();
+        }
+        drop(pending(cores.engine(0).submit(unit)));
+
+        assert!(
+            !cores.engine(0).is_quiescent(),
+            "两个远端部分的 Executed 还没到"
+        );
+        assert_eq!(kinds(&cores, 0, 1), [MessageKind::Execute]);
+        assert_eq!(kinds(&cores, 1, 0), [MessageKind::Executed]);
+        assert!(!cores.engine(0).is_quiescent(), "还差一个部分的 Executed");
+        assert_eq!(kinds(&cores, 0, 2), [MessageKind::Execute]);
+        assert_eq!(kinds(&cores, 2, 0), [MessageKind::Executed]);
+        assert!(cores.are_quiescent());
+    }
+
+    #[test]
+    fn while_the_pop_request_is_out_and_the_shard_enqueues_a_waiter() {
+        let cores = Cores::new(2);
+        let list = remote_list(&cores);
+        drop(wait(cores.engine(0), list.as_bytes()));
+
+        assert_eq!(kinds(&cores, 0, 1), [MessageKind::PopOrWait]);
+        assert_eq!(kinds(&cores, 1, 0), [MessageKind::Pop]);
+        assert_eq!(
+            kinds(&cores, 0, 1),
+            [MessageKind::Cancel],
+            "等待者编号一到就发出取消"
+        );
+        assert!(!cores.engine(0).is_quiescent(), "等取消的回复");
+        assert_eq!(kinds(&cores, 1, 0), [MessageKind::Cancelled]);
+        assert!(cores.are_quiescent());
+    }
+
+    #[test]
+    fn while_the_pop_request_is_out_and_the_shard_pops() {
+        let cores = Cores::new(2);
+        let list = remote_list(&cores);
+        push(cores.engine(1), list.as_bytes(), &[b"a"]);
+        drop(wait(cores.engine(0), list.as_bytes()));
+
+        assert_eq!(kinds(&cores, 0, 1), [MessageKind::PopOrWait]);
+        assert!(!cores.engine(0).is_quiescent(), "等 Pop");
+        assert_eq!(kinds(&cores, 1, 0), [MessageKind::Pop]);
+        assert!(
+            cores.are_quiescent(),
+            "当场弹出之后没有等待者可取消，不再发消息"
+        );
+        assert_eq!(
+            pop(cores.engine(1), list.as_bytes()),
+            Ok(None),
+            "弹出的元素随脱离句柄的待定单元丢弃"
+        );
+    }
+
+    #[test]
+    fn as_a_local_waiter() {
+        let cores = Cores::new(2);
+        drop(wait(cores.engine(0), cores.key_on(0, "list").as_bytes()));
+        assert!(cores.are_quiescent(), "本核的等待者当场取消，不发消息");
+    }
+
+    #[test]
+    fn as_a_remote_waiter_before_a_cancel_was_sent() {
+        let cores = Cores::new(2);
+        let list = remote_list(&cores);
+        let waiter = wait(cores.engine(0), list.as_bytes());
+        cores.deliver_all();
+
+        drop(waiter);
+        assert_eq!(kinds(&cores, 0, 1), [MessageKind::Cancel]);
+        assert!(!cores.engine(0).is_quiescent(), "等取消的回复");
+        assert_eq!(kinds(&cores, 1, 0), [MessageKind::Cancelled]);
+        assert!(cores.are_quiescent());
+    }
+
+    #[test]
+    fn as_a_remote_waiter_after_a_cancel_was_sent() {
+        let cores = Cores::new(2);
+        let list = remote_list(&cores);
+        let mut waiter = wait(cores.engine(0), list.as_bytes());
+        cores.deliver_all();
+
+        waiter.cancel_wait();
+        drop(waiter);
+        assert_eq!(kinds(&cores, 0, 1), [MessageKind::Cancel], "取消只发一次");
+        assert!(!cores.engine(0).is_quiescent(), "等取消的回复");
+        assert_eq!(kinds(&cores, 1, 0), [MessageKind::Cancelled]);
+        assert!(cores.are_quiescent());
     }
 }
 
@@ -716,16 +867,21 @@ mod wakers {
     }
 
     #[test]
-    fn a_cancelled_wait_releases_its_waker_after_releasing_the_engine() {
+    fn a_local_cancel_wakes_the_waiter_after_releasing_the_engine() {
         let engine = Rc::new(Engine::new());
         let reentry = Reentry::engine(&engine);
         let mut waiter = wait(&engine, b"list");
         assert!(poll(&mut waiter, &reentering()).is_pending());
 
         waiter.cancel_wait();
-        assert_eq!(reentry.count(), 0, "取消本身不碰 waker");
+        assert_eq!(
+            reentry.count(),
+            2,
+            "本核的取消当场定下结果，登记的 waker 在借用之外唤醒并析构"
+        );
         assert_eq!(popped(&mut waiter), None);
-        assert_eq!(reentry.count(), 1, "取走结果时登记的 waker 在借用之外析构");
+        assert_eq!(reentry.count(), 2, "取走结果时已没有 waker 可析构");
+        assert!(engine.is_quiescent());
     }
 
     #[test]
@@ -786,12 +942,7 @@ mod wakers {
         );
         assert_eq!(reentry.count(), 2, "交接完成的 waker 在借用之外唤醒并析构");
         assert_eq!(popped(&mut waiter).as_deref(), Some(&b"a"[..]));
-        assert!(
-            !cores.engine(0).is_quiescent(),
-            "取走结果之后待定单元留到 AlreadyHandedOff 到达"
-        );
-        assert_eq!(kinds(&cores, 1, 0), [MessageKind::AlreadyHandedOff]);
-        assert!(cores.are_quiescent());
+        assert!(cores.are_quiescent(), "取消落空不回复，取走结果即回收");
         assert_eq!(reentry.count(), 2);
     }
 

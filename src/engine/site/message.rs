@@ -27,7 +27,9 @@ pub(super) enum Request {
     Execute(SmallVec<[OwnedOperation; 1]>),
     /// 阻塞弹出：弹出，或者入队等待者。
     PopOrWait { key: Bytes },
-    /// 取消等待者。
+    /// 取消等待者，只在取消生效时回复 `Cancelled`。取消落空只因交接已经结束了等待者，那次交接的
+    /// `HandedOff` 在同一条通道上先到，所以发出 `Cancel` 之后恰好到一个 `HandedOff` 或
+    /// `Cancelled`。
     Cancel(WaiterId),
 }
 
@@ -47,7 +49,6 @@ pub(crate) enum MessageKind {
     Pop,
     Cancel,
     Cancelled,
-    AlreadyHandedOff,
     HandedOff,
 }
 
@@ -73,7 +74,6 @@ impl Message {
                     Report::Executed(_) => MessageKind::Executed,
                     Report::Pop(_) => MessageKind::Pop,
                     Report::Cancelled => MessageKind::Cancelled,
-                    Report::AlreadyHandedOff => MessageKind::AlreadyHandedOff,
                     Report::HandedOff(_) => MessageKind::HandedOff,
                 };
                 (kind, unit)

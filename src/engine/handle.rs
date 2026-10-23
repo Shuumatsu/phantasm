@@ -32,11 +32,12 @@ impl<'e> Handle<'e> {
     }
 
     /// 取消阻塞弹出的等待。取消先生效时结果为空；shard 上当场的弹出或交接先于取消时，结果是
-    /// 弹出的元素，当场弹出时键不是列表则是类型错误。结果由之后的轮询取得，取消本身不唤醒。
-    /// 其余单元没有等待可取消。完成之后调用无效果。
+    /// 弹出的元素，当场弹出时键不是列表则是类型错误。结果定下时唤醒句柄，包括本核的等待者当场
+    /// 取消时；结果由之后的轮询取得。其余单元没有等待可取消。完成之后调用无效果。
     pub fn cancel_wait(&mut self) {
         if !self.completed {
-            self.site.borrow_mut().cancel_wait(self.unit);
+            let unit = self.unit;
+            effects::transition(self.site, |site| ((), site.cancel_wait(unit)));
         }
     }
 }
