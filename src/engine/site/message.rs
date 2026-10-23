@@ -47,9 +47,9 @@ pub(crate) struct Observed {
 pub(crate) enum MessageKind {
     Execute,
     PopOrWait,
+    Cancel,
     Executed,
     Pop,
-    Cancel,
     Cancelled,
     HandedOff,
 }
@@ -61,7 +61,7 @@ pub(crate) struct UnitTag(UnitAddress);
 
 #[cfg(test)]
 impl Message {
-    pub(crate) fn observe(&self) -> Observed {
+    pub(in crate::engine) fn observe(&self) -> Observed {
         let (kind, unit) = match &self.0 {
             Body::Request { unit, request } => {
                 let kind = match request {

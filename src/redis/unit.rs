@@ -102,12 +102,12 @@ impl<B: AsRef<[u8]>> UnitReply<B> {
     }
 }
 
-/// 按调用顺序在 `operations` 上发出命令的操作，返回回复的形状。
+/// 按调用顺序把命令的操作交给 `sink`，返回回复的形状。
 // 内联进命令的处理，访问集与单元才能留在寄存器里，不经内存搬动。
 #[inline(always)]
 pub(super) fn issue<'c, S, O>(
     command: &'c Command<S>,
-    operations: &mut O,
+    sink: &mut O,
 ) -> Result<Shape<&'c [u8]>, O::Error>
 where
     S: Storage,
@@ -116,46 +116,46 @@ where
 {
     Ok(match command {
         Command::Get { key } => {
-            operations.get(key.as_ref())?;
+            sink.get(key.as_ref())?;
             Shape::Get
         }
         Command::Set { key, value } => {
-            operations.set(key.as_ref(), value.as_ref())?;
+            sink.set(key.as_ref(), value.as_ref())?;
             Shape::Set
         }
         Command::GetMany { keys } => {
             let keys = keys.as_ref();
             for key in keys {
-                operations.get(key.as_ref())?;
+                sink.get(key.as_ref())?;
             }
             Shape::GetMany(keys.len())
         }
         Command::SetMany { pairs } => {
             let (pairs, _) = pairs.as_ref().as_chunks::<2>();
             for [key, value] in pairs {
-                operations.set(key.as_ref(), value.as_ref())?;
+                sink.set(key.as_ref(), value.as_ref())?;
             }
             Shape::SetMany(pairs.len())
         }
         Command::Delete { keys } => {
             let keys = keys.as_ref();
             for key in keys {
-                operations.delete(key.as_ref())?;
+                sink.delete(key.as_ref())?;
             }
             Shape::Delete(keys.len())
         }
         Command::PushBack { key, elements } => {
-            operations.push_back(key.as_ref(), elements.elements())?;
+            sink.push_back(key.as_ref(), elements.elements())?;
             Shape::PushBack
         }
         Command::PopFront { key } => {
-            operations.pop_front(key.as_ref())?;
+            sink.pop_front(key.as_ref())?;
             Shape::PopFront
         }
         // 单独的 `BLPOP` 不经过这里；事务里的按立即语义执行（空列表回 null）：Redis 规定事务内
         // 不阻塞。
         Command::PopFrontBlocking { key, .. } => {
-            operations.pop_front(key.as_ref())?;
+            sink.pop_front(key.as_ref())?;
             Shape::PopFrontBlocking { key: key.as_ref() }
         }
         Command::Ping { message } => Shape::Ping {

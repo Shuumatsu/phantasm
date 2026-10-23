@@ -61,7 +61,8 @@ enum Step {
     HalfClose { connection: Index },
     /// 一条有挂起单元的连接断开，同一个核上随即换一条新连接。
     Disconnect { pending: Index },
-    /// 一条被唤醒、还没轮询的连接断开：单元已经完成，结果没有取走。
+    /// 一条被唤醒、还没轮询的连接断开：单元的结果已经定下、没有取走，或者远端的阻塞弹出刚成为
+    /// 等待者。
     DisconnectWoken { woken: Index },
 }
 
@@ -779,7 +780,8 @@ struct Connection<'e> {
 
 /// 一条连接的会话、输入与回复。连接结束时收到的回复连同期望的回复留到最后检查，其余随之丢弃。
 struct Live<'e> {
-    /// 挂起的单元完成时置位。每条连接各有一个：断开的连接收到的唤醒落不到新连接上。
+    /// 挂起的单元唤醒句柄时置位：结果定下，或者远端的阻塞弹出成为等待者。每条连接各有一个：
+    /// 断开的连接收到的唤醒落不到新连接上。
     flag: Arc<Flag>,
     waker: Waker,
     session: Session,
@@ -1111,6 +1113,13 @@ impl<'e> Simulation<'e> {
         }
     }
 
+    /// 取消让单元完成时同样要唤醒读取任务：唤醒必须已经发出，完成之后接着处理暂存的输入。
+    fn resume_awake(&mut self, index: usize) {
+        if matches!(self.poll_awake(index), Polled::Replied) {
+            self.feed(index, &[]);
+        }
+    }
+
     /// 轮询被唤醒的连接，直到没有连接被唤醒。
     fn poll_woken(&mut self) {
         loop {
@@ -1150,8 +1159,7 @@ impl<'e> Simulation<'e> {
         self.model.is_blocking_pop(unit).then_some(unit)
     }
 
-    /// 期限到达：读取任务在同一次轮询里先看单元有没有完成，没有完成才取消等待并随即再轮询；
-    /// 取消让单元完成时同样要唤醒读取任务。
+    /// 期限到达：读取任务在同一次轮询里先看单元有没有完成，没有完成才取消等待并随即再轮询。
     fn expire(&mut self, index: usize) {
         match self.poll_awake(index) {
             Polled::Replied => {
@@ -1171,9 +1179,7 @@ impl<'e> Simulation<'e> {
             .expect("取消的是挂起的阻塞弹出")
             .expire();
         live.cancelled = true;
-        if matches!(self.poll_awake(index), Polled::Replied) {
-            self.feed(index, &[]);
-        }
+        self.resume_awake(index);
     }
 
     /// 对端关闭写方向：读取任务在同一次轮询里先看单元有没有完成，没有完成时单元不再等别的
@@ -1192,9 +1198,7 @@ impl<'e> Simulation<'e> {
             Polled::ReplyDropped => unreachable!("对端关闭写方向之前回复不会丢弃"),
             Polled::Pending => {
                 self.cancel_for_peer_close(index);
-                if matches!(self.poll_awake(index), Polled::Replied) {
-                    self.feed(index, &[]);
-                }
+                self.resume_awake(index);
             }
         }
     }

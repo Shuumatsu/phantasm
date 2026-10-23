@@ -38,7 +38,7 @@ struct Enqueued<T> {
     next: Option<usize>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 struct Queue {
     head: usize,
     tail: usize,
@@ -88,7 +88,7 @@ impl<T> ListWaiters<T> {
         WaiterId { slot, generation }
     }
 
-    /// 等待者已由交接结束时返回 `None`。
+    /// 等待者已不在队列里时返回 `None`：已由交接结束，或者编号过时。
     pub(super) fn cancel(&mut self, id: WaiterId) -> Option<T> {
         if self.waiters.get(id.slot)?.generation != id.generation {
             return None;
@@ -164,7 +164,7 @@ impl<T> ListWaiters<T> {
     }
 
     #[cfg(test)]
-    pub(super) fn relinked(&self) -> usize {
+    fn relinked(&self) -> usize {
         self.relinked
     }
 }
@@ -176,7 +176,7 @@ mod tests {
     use super::{Handoff, ListWaiters};
 
     #[test]
-    fn a_hand_off_stops_when_the_supplier_runs_out() {
+    fn a_handoff_stops_when_the_supplier_runs_out() {
         let mut waiters = ListWaiters::new();
         let ids: Vec<_> = (0..3)
             .map(|index| waiters.enqueue(Bytes::from_static(b"list"), index))

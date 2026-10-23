@@ -9,7 +9,7 @@ use crate::engine::operation::WrongType;
 /// `foldhash::quality::RandomState` 或 SipHash。
 type StoreHasher = foldhash::fast::RandomState;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 enum StoredValue {
     ByteString(Bytes),
     List(VecDeque<Bytes>),
@@ -37,7 +37,7 @@ impl KeyValueStore {
     }
 
     #[cfg(test)]
-    pub(super) fn key_count(&self) -> usize {
+    fn key_count(&self) -> usize {
         self.entries.len()
     }
 

@@ -124,17 +124,17 @@ thread_local! {
 }
 
 /// 重入 waker 进入的 engine，只在本线程上：装好时重入计数清零，析构时卸下。
-pub(crate) struct Reentry(());
+pub(in crate::engine) struct Reentry(());
 
 impl Reentry {
     /// 重入单独的 `engine`。
-    pub(crate) fn engine(engine: &Rc<Engine>) -> Self {
+    pub(in crate::engine) fn engine(engine: &Rc<Engine>) -> Self {
         let engine = Rc::clone(engine);
         Self::install(move || assert_eq!(get(&engine, b"probe"), None))
     }
 
     /// 重入 `cores` 的 `core` 号核：探测的键落在这个核上，单元当场完成。
-    pub(crate) fn core(cores: &Rc<Cores>, core: usize) -> Self {
+    pub(in crate::engine) fn core(cores: &Rc<Cores>, core: usize) -> Self {
         let probe = cores.key_on(core, "probe");
         let cores = Rc::clone(cores);
         Self::install(move || assert_eq!(get(cores.engine(core), probe.as_bytes()), None))
@@ -147,7 +147,7 @@ impl Reentry {
     }
 
     /// 装好之后重入的次数。
-    pub(crate) fn count(&self) -> usize {
+    pub(in crate::engine) fn count(&self) -> usize {
         REENTRIES.get()
     }
 }
@@ -186,17 +186,20 @@ fn reenter() {
 }
 
 /// 交给轮询的临时重入 waker：语句结束之后，待定单元里的克隆就是最后一份引用。
-pub(crate) fn reentering() -> Waker {
+pub(in crate::engine) fn reentering() -> Waker {
     Waker::from(Arc::new(ReenteringWaker))
 }
 
-pub(crate) fn poll<'e>(handle: &mut Handle<'e>, waker: &Waker) -> Poll<Outcomes<'e, 'static>> {
+pub(in crate::engine) fn poll<'e>(
+    handle: &mut Handle<'e>,
+    waker: &Waker,
+) -> Poll<Outcomes<'e, 'static>> {
     Pin::new(handle).poll(&mut Context::from_waker(waker))
 }
 
 /// 以标志 waker 轮询一次还没完成的句柄。
 #[track_caller]
-pub(crate) fn flagged(handle: &mut Handle<'_>) -> Arc<Flag> {
+pub(in crate::engine) fn flagged(handle: &mut Handle<'_>) -> Arc<Flag> {
     let flag = Arc::new(Flag::default());
     assert!(poll(handle, &Waker::from(Arc::clone(&flag))).is_pending());
     flag
@@ -204,7 +207,7 @@ pub(crate) fn flagged(handle: &mut Handle<'_>) -> Arc<Flag> {
 
 /// 已经完成的阻塞弹出给出的元素。
 #[track_caller]
-pub(crate) fn popped(handle: &mut Handle<'_>) -> Option<Bytes> {
+pub(in crate::engine) fn popped(handle: &mut Handle<'_>) -> Option<Bytes> {
     let Poll::Ready(mut outcomes) = poll(handle, Waker::noop()) else {
         panic!("句柄应当已经完成")
     };
@@ -212,15 +215,15 @@ pub(crate) fn popped(handle: &mut Handle<'_>) -> Option<Bytes> {
 }
 
 #[track_caller]
-pub(crate) fn ready<'e, 'k>(submitted: Submitted<'e, 'k>) -> Outcomes<'e, 'k> {
+pub(in crate::engine) fn ready<'e, 'k>(submitted: Submitted<'e, 'k>) -> Outcomes<'e, 'k> {
     match submitted {
         Submitted::Ready(outcomes) => outcomes,
-        Submitted::Pending(_) => panic!("键都在本核的单元当场完成"),
+        Submitted::Pending(_) => panic!("应当当场给出结果"),
     }
 }
 
 #[track_caller]
-pub(crate) fn pending<'e>(submitted: Submitted<'e, '_>) -> Handle<'e> {
+pub(in crate::engine) fn pending<'e>(submitted: Submitted<'e, '_>) -> Handle<'e> {
     match submitted {
         Submitted::Pending(handle) => handle,
         Submitted::Ready(_) => panic!("单元应当等句柄给出结果"),
@@ -229,7 +232,7 @@ pub(crate) fn pending<'e>(submitted: Submitted<'e, '_>) -> Handle<'e> {
 
 /// 给出句柄的阻塞弹出。键在本核时已入队等待者；键在远端时由所属的 shard 弹出或入队等待者。
 #[track_caller]
-pub(crate) fn wait<'e>(engine: &'e Engine, key: &[u8]) -> Handle<'e> {
+pub(in crate::engine) fn wait<'e>(engine: &'e Engine, key: &[u8]) -> Handle<'e> {
     match engine.pop_front_or_wait(key) {
         Submitted::Pending(handle) => handle,
         Submitted::Ready(_) => panic!("列表应当为空"),
@@ -248,7 +251,7 @@ pub(crate) fn push(engine: &Engine, key: &[u8], elements: &[&[u8]]) {
 }
 
 #[track_caller]
-pub(crate) fn pop(engine: &Engine, key: &[u8]) -> Result<Option<Bytes>, WrongType> {
+pub(in crate::engine) fn pop(engine: &Engine, key: &[u8]) -> Result<Option<Bytes>, WrongType> {
     let mut access = AccessSet::default();
     access.write(key);
     let mut unit = Unit::new(access);
@@ -257,7 +260,7 @@ pub(crate) fn pop(engine: &Engine, key: &[u8]) -> Result<Option<Bytes>, WrongTyp
 }
 
 #[track_caller]
-pub(crate) fn get(engine: &Engine, key: &[u8]) -> Option<Vec<u8>> {
+pub(in crate::engine) fn get(engine: &Engine, key: &[u8]) -> Option<Vec<u8>> {
     let mut access = AccessSet::default();
     access.read(key);
     let mut unit = Unit::new(access);

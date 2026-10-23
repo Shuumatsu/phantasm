@@ -132,7 +132,7 @@ impl<T> Shard<T> {
         }
     }
 
-    /// 等待者已由交接结束时返回 `None`。
+    /// 等待者已不在队列里时返回 `None`：已由交接结束，或者编号过时。
     pub(in crate::engine) fn cancel(&mut self, id: WaiterId) -> Option<T> {
         self.waiters.cancel(id)
     }

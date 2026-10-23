@@ -419,7 +419,7 @@ mod tests {
     }
 
     #[test]
-    fn a_hand_off_completes_the_blocked_unit_in_the_same_step() {
+    fn a_handoff_completes_the_blocked_unit_in_the_same_step() {
         let engine = Engine::new();
         let mut waiter = Peer::new(&engine);
         let mut pusher = Peer::new(&engine);
@@ -460,7 +460,7 @@ mod tests {
     }
 
     #[test]
-    fn a_timeout_replies_null_unless_the_hand_off_came_first() {
+    fn a_timeout_replies_null_unless_the_handoff_came_first() {
         let engine = Engine::new();
         let mut waiter = Peer::new(&engine);
         let mut pusher = Peer::new(&engine);

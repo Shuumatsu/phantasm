@@ -243,7 +243,7 @@ fn throttling_limits() -> Limits {
 }
 
 #[test]
-fn a_hand_off_crosses_cores_and_replies_once() {
+fn a_handoff_crosses_cores_and_replies_once() {
     let list = key_on(1, "handoff");
     let mut waiter = Client::connect_on(0);
     waiter.send(&["BLPOP", &list, "0"]);
@@ -371,10 +371,10 @@ fn timeouts_racing_pushes_reply_exactly_once_and_conserve_elements() {
     }
     pushed.sort_unstable();
     received.sort_unstable();
-    assert!(popped_by_waiters > 0, "等待者收到过交接的元素");
+    assert!(popped_by_waiters > 0, "等待者弹出过元素");
     assert_eq!(
         received, pushed,
-        "每个元素恰好交出一次：交接给等待者，或者留在列表里"
+        "每个元素恰好交出一次：被等待者弹出，或者留在列表里"
     );
 }
 

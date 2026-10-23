@@ -95,13 +95,13 @@ impl Gathering {
 
     /// `shard` 上那个部分的结果。
     fn fill(&mut self, shard: CoreId, outcomes: OwnedOutcomes) {
-        let part = self
+        let index = self
             .split
             .shards()
             .iter()
             .position(|&known| known == shard)
             .expect("结果只来自单元涉及的 shard");
-        let slot = &mut self.outcomes[part];
+        let slot = &mut self.outcomes[index];
         debug_assert!(slot.is_none(), "每个部分的结果恰好到一次");
         *slot = Some(outcomes);
     }
@@ -155,7 +155,7 @@ impl PendingUnit {
                 },
                 Report::Pop(reply),
             ) => {
-                debug_assert_eq!(shard, from, "Pop 来自 PopOrWait 发往的 shard");
+                debug_assert_eq!(shard, from, "Pop 来自阻塞弹出交给的 shard");
                 match reply {
                     // 当场的弹出先于任何取消。
                     PopReply::Popped(popped) => {

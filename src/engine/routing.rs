@@ -52,7 +52,7 @@ impl Split {
         let mut order = Vec::new();
         for (position, operation) in operations.items().enumerate() {
             let shard = shard_of(operation.key(), cores);
-            let part = shards
+            let index = shards
                 .iter()
                 .position(|&known| known == shard)
                 .unwrap_or_else(|| {
@@ -65,7 +65,7 @@ impl Split {
                     order.reserve_exact(operations.len());
                     order.resize(position, 0);
                 }
-                order.push(u32::try_from(part).expect("部分数不超过核数"));
+                order.push(u32::try_from(index).expect("部分数不超过核数"));
             }
         }
         Self {
@@ -105,8 +105,8 @@ impl Split {
         let mut parts: SmallVec<[_; 2]> = outcomes.map(SmallVec::into_iter).collect();
         self.order
             .iter()
-            .map(|&part| {
-                parts[part as usize]
+            .map(|&index| {
+                parts[index as usize]
                     .next()
                     .expect("每个部分的结果数等于它的操作数")
             })
@@ -114,7 +114,7 @@ impl Split {
     }
 
     fn part_of(&self, position: usize) -> usize {
-        self.order.get(position).map_or(0, |&part| part as usize)
+        self.order.get(position).map_or(0, |&index| index as usize)
     }
 }
 
@@ -216,9 +216,9 @@ mod tests {
         let split = Split::route(&operations, 3);
         assert_eq!(split.shards(), [0, 2, 1].map(CoreId::new));
         assert_eq!(split.order[..], [0, 0, 1, 0, 2, 1]);
-        let keys_of = |part| {
+        let keys_of = |index| {
             split
-                .part(&operations, part)
+                .part(&operations, index)
                 .map(|operation| operation.key())
                 .collect::<Vec<_>>()
         };
@@ -247,9 +247,9 @@ mod tests {
                 .position(|key| key.as_bytes() == operation.key())
                 .expect("操作来自这个单元")
         };
-        let outcomes = (0..split.shards().len()).map(|part| {
+        let outcomes = (0..split.shards().len()).map(|index| {
             split
-                .part(&operations, part)
+                .part(&operations, index)
                 .map(|operation| Outcome::PushBack(Ok(position(operation))))
                 .collect()
         });
