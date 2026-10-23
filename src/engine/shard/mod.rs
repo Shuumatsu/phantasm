@@ -1,7 +1,6 @@
 //! 一个 shard 拥有的数据及其上的操作：键值存储与阻塞弹出的等待者。
 //!
-//! 每个操作同步完成：不等待，产生的交接以值返回；只在阻塞弹出入队等待者时调用一次调用方给的
-//! `register` 取得等待者。把交接送到等待者属于站点。
+//! 每个操作同步完成，产生的交接以值返回；站点负责把交接送到等待者。
 
 mod store;
 mod waiters;
@@ -24,13 +23,14 @@ pub(in crate::engine) struct Shard<T> {
 }
 
 pub(in crate::engine) enum PopReply {
-    /// 弹出的元素，或 key 不是列表；没有入队等待者。
+    /// 弹出的元素，或者键不是列表；没有入队等待者。
     Popped(Result<Bytes, WrongType>),
+    /// 入队了等待者，结果留到交接或取消。
     Waiting(WaiterId),
 }
 
-/// 阻塞弹出的键。本核的阻塞弹出借自调用方，入队等待者时才拷贝；`PopOrWait` 请求带来的键已经
-/// 拥有，入队等待者时直接移入。
+/// 阻塞弹出的键。本核阻塞弹出的键借自调用方，入队等待者时才拷贝；`PopOrWait` 请求带来的键
+/// 已经拥有，入队等待者时直接移入。
 pub(in crate::engine) enum WaiterKey<'k> {
     Borrowed(&'k [u8]),
     Owned(Bytes),
@@ -105,21 +105,21 @@ impl<T> Shard<T> {
         !self.created_lists.is_empty()
     }
 
-    /// 单元收尾：把它新建的列表交给等待者。新建的列表要等单元的操作都执行完毕才交接：单元
-    /// 先追加、再弹出同一列表时，自己的弹出必须先拿到元素。
+    /// 单元在这个 shard 上的操作都执行完毕之后收尾：把新建的列表交接给等待者。单元先追加、
+    /// 再弹出同一列表时，自己的弹出因此先拿到元素。
     pub(in crate::engine) fn finish(&mut self) -> Handoffs<T> {
         let mut handoffs = Vec::new();
-        // 同一单元里"建、删、再建"会记两次；交接幂等，无需去重。
+        // 同一单元里“建、删、再建”会记两次；交接幂等，无需去重。
         for key in self.created_lists.drain(..) {
-            // key 已不是列表时其余等待者继续等待，与 Redis 一致。
+            // 键已不是列表时其余等待者继续等待，与 Redis 一致。
             let pop = || self.store.pop_front(&key).ok().flatten();
             self.waiters.hand_off(&key, pop, &mut handoffs);
         }
         Handoffs(handoffs)
     }
 
-    /// 判空与入队等待者在同一步，此后新建的列表一定交接给它。`register` 只在入队时调用，给出
-    /// 入队的等待者。弹出不会新建列表，所以没有交接。
+    /// 判空与入队等待者在同一步，所以此后新建的列表交接时，这个等待者已在队列里，按入队先后得到
+    /// 元素。`register` 只在入队时调用，给出入队的等待者。弹出不会新建列表，所以没有交接。
     pub(in crate::engine) fn pop_front_or_wait(
         &mut self,
         key: WaiterKey<'_>,
@@ -179,7 +179,7 @@ mod tests {
     }
 
     #[test]
-    fn a_waiter_is_registered_only_when_it_is_enqueued() {
+    fn register_runs_only_when_a_waiter_is_enqueued() {
         let mut shard = Shard::new();
         let registered = Cell::new(0);
         let pop_or_wait = |shard: &mut Shard<u32>, key: &[u8]| {
@@ -265,7 +265,7 @@ mod tests {
         assert_eq!(
             shard.cancel(cancelled),
             None,
-            "槽位复用之后旧的身份不再匹配"
+            "过时的编号匹配不到复用槽位的等待者"
         );
         assert_eq!(push(&mut shard, b"list", &[b"b"]), [handoff(3, b"b")]);
         assert_eq!(shard.cancel(reusing_the_slot), None);
@@ -288,7 +288,7 @@ mod tests {
         ]
     }
 
-    /// 每个 key 上要么只有元素、要么只有等待者：有元素时阻塞弹出不入队等待者。
+    /// 每个键上要么只有元素、要么只有等待者：有元素时阻塞弹出不入队等待者。
     #[derive(Default)]
     struct Model {
         lists: HashMap<usize, VecDeque<Bytes>>,

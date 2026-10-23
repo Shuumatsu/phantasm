@@ -260,7 +260,7 @@ fn a_hand_off_crosses_cores_and_replies_once() {
 fn blocking_order_holds_for_waiters_on_different_cores() {
     let list = key_on(1, "fairness");
     let mut waiters = Vec::new();
-    // 等待者依次落在别的核与 shard 所在的核上，阻塞先后就是加入等待者的先后。
+    // 等待者依次落在别的核与 shard 所在的核上，阻塞先后就是入队的先后。
     for core in [0, 2, 1, 3] {
         let mut waiter = Client::connect_on(core);
         waiter.send(&["BLPOP", &list, "0"]);
@@ -374,7 +374,7 @@ fn timeouts_racing_pushes_reply_exactly_once_and_conserve_elements() {
     assert!(popped_by_waiters > 0, "等待者收到过交接的元素");
     assert_eq!(
         received, pushed,
-        "每个元素恰好交出一次：交给等待者，或者留在列表里"
+        "每个元素恰好交出一次：交接给等待者，或者留在列表里"
     );
 }
 
@@ -440,7 +440,7 @@ fn a_deep_pipeline_of_remote_units_is_throttled_instead_of_disconnected() {
 
 #[test]
 fn a_deep_pipeline_of_remote_pops_that_find_elements_is_throttled_instead_of_disconnected() {
-    // 列表里元素充足，每条 BLPOP 在所属的 shard 上当场弹出，只等一次跨核往返，不加入等待者，
+    // 列表里元素充足，每条 BLPOP 在所属的 shard 上当场弹出，只等一次跨核往返，不入队等待者，
     // 等待期间同样停止接收。回复比请求大，发送放在另一个线程，免得两端都卡在写上。
     let address = start_server(ServerConfig {
         cores: CORES,

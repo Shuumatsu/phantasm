@@ -1,5 +1,5 @@
-//! 测试用的部署与观察手段：同一线程上的 N 个核共用一个进程内网络，每核一个 engine，消息由测试
-//! 逐条投递；句柄的完成以标志 waker 观察，waker 是否在借用之外唤醒、析构以重入 waker 检查。
+//! 测试用的部署与观察手段。同一线程上的 N 个核共用一个进程内网络，每核一个 engine，消息由
+//! 测试逐条投递。句柄的完成以标志 waker 观察；重入 waker 检查 waker 是否在借用之外唤醒与析构。
 
 use std::cell::{Cell, RefCell};
 use std::future::Future;
@@ -96,7 +96,7 @@ pub(crate) fn key_on(cores: usize, shard: usize, name: &str) -> String {
         .expect("编号足够多时每个 shard 都有键")
 }
 
-/// 被唤醒时置位的 waker。
+/// 唤醒时置位的 waker。
 #[derive(Default)]
 pub(crate) struct Flag(AtomicBool);
 
@@ -158,7 +158,7 @@ impl Drop for Reentry {
     }
 }
 
-/// 唤醒与析构都重新进入装好的 engine：engine 还借着时 panic。
+/// 唤醒与析构都重新进入装好的 engine：站点的借用还没放回时 panic。
 struct ReenteringWaker;
 
 impl Wake for ReenteringWaker {
@@ -223,11 +223,11 @@ pub(crate) fn ready<'e, 'k>(submitted: Submitted<'e, 'k>) -> Outcomes<'e, 'k> {
 pub(crate) fn pending<'e>(submitted: Submitted<'e, '_>) -> Handle<'e> {
     match submitted {
         Submitted::Pending(handle) => handle,
-        Submitted::Ready(_) => panic!("单元应当挂起"),
+        Submitted::Ready(_) => panic!("单元应当等句柄给出结果"),
     }
 }
 
-/// 入队了等待者的阻塞弹出。
+/// 给出句柄的阻塞弹出。键在本核时已入队等待者；键在远端时由所属的 shard 弹出或入队等待者。
 #[track_caller]
 pub(crate) fn wait<'e>(engine: &'e Engine, key: &[u8]) -> Handle<'e> {
     match engine.pop_front_or_wait(key) {

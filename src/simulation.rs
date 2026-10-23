@@ -297,7 +297,7 @@ enum Value {
 
 type UnitId = usize;
 
-/// 一个 shard 的模型：键值与每个键上按加入先后排列的等待者。
+/// 一个 shard 的模型：键值与每个键上按入队先后排列的等待者。
 #[derive(Default)]
 struct ShardModel {
     store: HashMap<Key, Value>,
@@ -305,7 +305,7 @@ struct ShardModel {
 }
 
 impl ShardModel {
-    /// 新建的列表记进 `created`，部分执行完毕时交接。
+    /// 新建的列表记进 `created`，这个部分执行完毕时交接。
     fn execute(&mut self, operation: &Operation, created: &mut Vec<Key>) -> Outcome {
         match operation {
             Operation::Get(key) => match self.store.get(key) {
@@ -349,7 +349,7 @@ impl ShardModel {
         }
     }
 
-    /// 部分新建的列表按新建的次序交给等待者，队首先得；键不再是列表或者弹空时停下。
+    /// 一个部分新建的列表按新建的次序交接给等待者，队首先得；键不再是列表或者弹空时停下。
     fn hand_off(&mut self, created: Vec<Key>) -> Vec<(UnitId, Vec<u8>)> {
         let mut handoffs = Vec::new();
         for key in created {
@@ -364,7 +364,7 @@ impl ShardModel {
         handoffs
     }
 
-    /// 阻塞弹出：有元素时弹出，键不是列表时报错，否则加入等待者，结果留到交接或取消。
+    /// 阻塞弹出：有元素时弹出，键不是列表时报错，否则入队等待者，结果留到交接或取消。
     fn pop_or_wait(&mut self, key: &[u8], unit: UnitId) -> Option<Outcome> {
         match self.pop(key) {
             Outcome::Popped(None) => {
@@ -455,8 +455,8 @@ impl Model {
         shard_of(key, self.cores).index()
     }
 
-    /// 单元在 `home` 号核上提交：本核的部分当场执行，远端的部分记作对应通道上预期的 `Execute`；
-    /// 键在远端的阻塞弹出记作预期的 `PopOrWait`。
+    /// 单元在 `home` 号核上提交：本核的部分当场执行，远端的部分记作对应通道上还没投递的
+    /// `Execute`；键在远端的阻塞弹出记作还没投递的 `PopOrWait`。
     fn issue(&mut self, home: usize, commands: &[Planned], transaction: bool) -> UnitId {
         let unit = self.units.len();
         let operations: Vec<Operation> = commands.iter().flat_map(Planned::operations).collect();
@@ -563,8 +563,8 @@ impl Model {
         self.units[unit].peer_closed_first = true;
     }
 
-    /// 投递的消息在模型上的效果：`Execute`、`PopOrWait` 与 `Cancel` 在模型上重放，取消的回复与
-    /// 交接对照模型定下的结果。
+    /// 在模型上重放投递的消息：`Execute`、`PopOrWait` 与 `Cancel` 改变模型，`Cancelled` 与
+    /// `HandedOff` 对照模型定下的结果。
     fn deliver(&mut self, from: usize, to: usize, observed: Observed) {
         match observed.kind {
             MessageKind::Execute | MessageKind::PopOrWait => {
@@ -1126,7 +1126,7 @@ impl<'e> Simulation<'e> {
         }
     }
 
-    /// 投递一条消息，再在模型上重放它的效果：`channel` 选出有消息的通道，缺省时取第一条。
+    /// 投递一条消息，再在模型上重放它：`channel` 选出有消息的通道，缺省时取第一条。
     /// 网络为空时返回 `false`。
     fn deliver(&mut self, channel: Option<Index>) -> bool {
         let busy = self.cores.network().busy_channels();

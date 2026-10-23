@@ -42,7 +42,7 @@ mod access {
             panic!("本核的单元当场完成")
         };
         assert_eq!(outcomes.got(), Ok(Some(&b"1"[..])));
-        assert_eq!(outcomes.got(), Ok(None), "被拒的操作没有记下，也就没有执行");
+        assert_eq!(outcomes.got(), Ok(None), "单元只记下并执行访问集允许的操作");
     }
 }
 
@@ -73,7 +73,7 @@ mod local {
         assert!(!flag.is_set());
         assert!(
             poll(&mut waiter, Waker::noop()).is_pending(),
-            "元素已被单元自己取走，等待者仍在等"
+            "单元自己取走了元素，等待者仍在等"
         );
     }
 
@@ -116,7 +116,7 @@ mod local {
     }
 
     #[test]
-    fn outcomes_left_unread_still_execute_and_hand_off() {
+    fn unread_operations_still_execute_and_hand_off() {
         let engine = Engine::new();
         let mut waiter = wait(&engine, b"list");
 
@@ -230,7 +230,7 @@ mod blocking_pop {
     }
 
     #[test]
-    fn a_dropped_handle_leaves_the_queue() {
+    fn dropping_a_handle_cancels_its_waiter_or_abandons_its_element() {
         let engine = Engine::new();
         let abandoned = wait(&engine, b"list");
         let mut waiter = wait(&engine, b"list");
@@ -465,7 +465,7 @@ mod remote_blocking_pop {
         );
         assert!(
             cores.are_quiescent(),
-            "弹出之后没有等待者可取消，不再发消息"
+            "当场弹出定下了结果，没有等待者可取消"
         );
     }
 
@@ -632,12 +632,12 @@ mod remote_blocking_pop {
         assert_eq!(kinds(&cores, 1, 0), [MessageKind::HandedOff]);
         assert!(
             cores.are_quiescent(),
-            "HandedOff 到达即回收，取消落空不再有消息"
+            "HandedOff 到达即回收，落空的取消没有回复"
         );
         assert_eq!(
             pop(cores.engine(1), list.as_bytes()),
             Ok(None),
-            "交给脱离句柄的待定单元的元素随之丢弃"
+            "交接给脱离句柄的待定单元的元素随之丢弃"
         );
     }
 
@@ -663,7 +663,7 @@ mod remote_blocking_pop {
         assert_eq!(
             pop(cores.engine(1), list.as_bytes()),
             Ok(None),
-            "交给脱离句柄的待定单元的元素随之丢弃"
+            "交接给脱离句柄的待定单元的元素随之丢弃"
         );
     }
 
@@ -717,7 +717,7 @@ mod remote_blocking_pop {
         assert_eq!(
             pop(cores.engine(1), list.as_bytes()),
             Ok(None),
-            "交给脱离句柄的待定单元的元素随之丢弃"
+            "交接给脱离句柄的待定单元的元素随之丢弃"
         );
 
         push(cores.engine(1), list.as_bytes(), &[b"b"]);
@@ -794,7 +794,7 @@ mod abandon {
         assert_eq!(kinds(&cores, 1, 0), [MessageKind::Pop]);
         assert!(
             cores.are_quiescent(),
-            "当场弹出之后没有等待者可取消，不再发消息"
+            "当场弹出定下了结果，没有等待者可取消"
         );
         assert_eq!(
             pop(cores.engine(1), list.as_bytes()),
@@ -877,7 +877,7 @@ mod wakers {
         assert_eq!(
             reentry.count(),
             2,
-            "本核的取消当场定下结果，登记的 waker 在借用之外唤醒并析构"
+            "本核的取消当场定下结果，留下的 waker 在借用之外唤醒并析构"
         );
         assert_eq!(popped(&mut waiter), None);
         assert_eq!(reentry.count(), 2, "取走结果时已没有 waker 可析构");
@@ -885,14 +885,14 @@ mod wakers {
     }
 
     #[test]
-    fn a_dropped_handle_releases_its_waker_after_releasing_the_engine() {
+    fn a_dropped_local_waiter_releases_its_waker_after_releasing_the_engine() {
         let engine = Rc::new(Engine::new());
         let reentry = Reentry::engine(&engine);
         let mut waiter = wait(&engine, b"list");
         assert!(poll(&mut waiter, &reentering()).is_pending());
 
         drop(waiter);
-        assert_eq!(reentry.count(), 1, "句柄析构时登记的 waker 在借用之外析构");
+        assert_eq!(reentry.count(), 1, "句柄析构时留下的 waker 在借用之外析构");
         assert!(engine.is_quiescent());
     }
 
@@ -1011,7 +1011,7 @@ mod wakers {
     }
 
     #[test]
-    fn a_detached_unit_releases_its_waker_after_releasing_the_engine() {
+    fn a_dropped_remote_waiter_releases_its_waker_after_releasing_the_engine() {
         let cores = Rc::new(Cores::new(2));
         let reentry = Reentry::core(&cores, 0);
         let list = remote_list(&cores);
@@ -1020,7 +1020,7 @@ mod wakers {
         assert!(poll(&mut waiter, &reentering()).is_pending());
 
         drop(waiter);
-        assert_eq!(reentry.count(), 1, "句柄析构时登记的 waker 在借用之外析构");
+        assert_eq!(reentry.count(), 1, "句柄析构时留下的 waker 在借用之外析构");
         assert_eq!(kinds(&cores, 0, 1), [MessageKind::Cancel]);
         assert_eq!(kinds(&cores, 1, 0), [MessageKind::Cancelled]);
         assert!(

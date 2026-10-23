@@ -1,3 +1,5 @@
+//! 单元与访问集：调用方先声明访问集，单元只记下访问集允许的操作。
+
 use std::convert::Infallible;
 use std::ptr;
 
@@ -21,7 +23,7 @@ pub enum AccessError {
 }
 
 impl<'k> AccessSet<'k> {
-    /// 读：单元只能读这个键。
+    /// 声明读这个键；同一个键还声明了写时以写为准。
     #[inline(always)]
     pub fn read(&mut self, key: &'k [u8]) {
         self.declared.push((key, AccessMode::Read));
@@ -51,8 +53,8 @@ impl<'k> AccessSet<'k> {
         self.declared.len()
     }
 
-    /// 第 `position` 个操作通常带着第 `position` 项声明的同一个切片（访问集与操作出自同一段
-    /// 遍历），先比对它。
+    /// 调用方通常用同一段遍历代码走两遍：先声明访问集，再记下同样的操作。所以第 `position`
+    /// 个操作多半带着第 `position` 项声明的同一个 `&[u8]`，先比对这一项，比对不上才按内容扫描。
     #[inline(always)]
     fn permit(&self, position: usize, key: &[u8], mode: AccessMode) -> Result<(), AccessError> {
         match self.declared.get(position) {
@@ -113,7 +115,7 @@ fn permit_by_content<'k>(
     }
 }
 
-/// 单元：先给出访问集，再按调用顺序记下操作，访问集之外的操作被拒绝。记下操作不触及 engine，
+/// 单元：先给出访问集，再按调用顺序记下操作，拒绝访问集之外的操作。记下操作不触及 engine，
 /// 单元提交给 [`Engine::submit`](super::Engine::submit) 之后才执行；提交之前析构，记下的操作
 /// 随之丢弃。
 #[must_use = "单元提交之后才执行"]
@@ -136,7 +138,6 @@ impl<'k> Unit<'k> {
         self.operations
     }
 
-    /// 被拒的操作不记下。
     // 内联进各操作方法，操作的种类在编译期已知，取键与访问模式的分支随之消去。
     #[inline(always)]
     fn record(&mut self, operation: Operation<'k>) -> Result<(), AccessError> {
@@ -238,7 +239,7 @@ mod tests {
     }
 
     #[test]
-    fn operations_issued_out_of_declaration_order_are_still_checked() {
+    fn operations_recorded_out_of_declaration_order_are_still_checked() {
         let mut access = AccessSet::default();
         access.read(b"read");
         access.write(b"written");

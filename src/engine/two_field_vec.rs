@@ -2,8 +2,9 @@ use std::mem;
 
 /// 按记下的次序排列的项。前两项各占一个字段，更多的项放在堆上。
 ///
-/// 多数单元只有一两项：这时它只由普通字段组成，按值读写，不向外交出指向自己内部的指针，编译器
-/// 可以把它整个拆进寄存器，搬动时不经内存。访问集、单元与取结果的方法为此都内联进调用方。
+/// 多数单元只有一两个操作。这时 `TwoFieldVec` 只由普通字段组成，按值读写，也不向外交出指向
+/// 内部的指针。编译器因此可以把它整个拆进寄存器，搬动时不经内存。访问集、单元与取结果的方法
+/// 为此都内联进调用方。
 #[derive(Debug)]
 pub(in crate::engine) struct TwoFieldVec<T> {
     first: Option<T>,
@@ -158,11 +159,7 @@ mod tests {
         for item in 0..100 {
             vec.push(item);
         }
-        assert_eq!(
-            vec.rest.as_ptr(),
-            spilled,
-            "备好的空间够放全部的项，不再分配"
-        );
+        assert_eq!(vec.rest.as_ptr(), spilled, "备好的空间放得下全部的项");
         assert_eq!(
             vec.items().collect::<Vec<_>>(),
             (0..100).collect::<Vec<_>>()

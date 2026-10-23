@@ -1,3 +1,5 @@
+//! 路由：键按 hash tag 散列到所属的 shard；有操作落在别的 shard 上的单元按 shard 拆分成部分。
+
 use std::hash::BuildHasher;
 
 use foldhash::fast::FixedState;
@@ -11,14 +13,14 @@ const ROUTING: FixedState = FixedState::with_seed(0x7068_616e_7461_736d);
 
 /// 键所属的 shard，以核号给出：每个核一个 shard，shard 与所在的核同号。hash tag 规则与
 /// Redis Cluster 相同：第一个 `{` 与其后第一个 `}` 之间非空时只散列这一段，否则散列整个键。
-/// 种子固定，每个核都算出同一个 shard；固定种子也让不可信客户端可以把键集中到一个核上。
+/// 种子固定，每个核都算出同一个 shard；代价是不可信的一方可以构造集中到一个核上的键。
 pub fn shard_of(key: &[u8], cores: usize) -> CoreId {
     debug_assert_ne!(cores, 0, "至少有一个核");
     if cores == 1 {
         return CoreId::new(0);
     }
     let hash = ROUTING.hash_one(hash_tag(key));
-    // 散列值乘核数取高 64 位，均匀映射到 [0, cores)。
+    // 散列值乘核数取高 64 位，均匀映射到 `[0, cores)`。
     CoreId::new(((u128::from(hash) * cores as u128) >> 64) as usize)
 }
 
@@ -43,7 +45,8 @@ pub(in crate::engine) struct Split {
 }
 
 impl Split {
-    /// 按操作首次落到的 shard 拆分。
+    /// 按各操作的 shard 拆分，各部分按 shard 首次出现的次序排列。`Site::is_local` 算过的散列在
+    /// 这里重算：只发生在冷路径上，开销远小于跨核往返。
     pub(in crate::engine) fn route(operations: &TwoFieldVec<Operation<'_>>, cores: usize) -> Self {
         let mut shards = SmallVec::new();
         let mut order = Vec::new();
@@ -151,7 +154,7 @@ mod tests {
             assert_eq!(
                 shard_of(b"user1000", cores),
                 shard,
-                "带 tag 的键只按括号之间的部分散列"
+                "带 tag 的键只散列括号之间的内容"
             );
         }
     }

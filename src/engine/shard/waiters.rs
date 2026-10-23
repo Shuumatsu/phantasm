@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use bytes::Bytes;
 use slab::Slab;
 
-/// 槽位复用之后旧的身份不再匹配：代数随每次入队递增。
+/// 等待者编号。槽位会复用，代数随每次入队递增，过时的编号因此匹配不到复用槽位的等待者。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::engine) struct WaiterId {
     slot: usize,
@@ -17,8 +17,8 @@ pub(in crate::engine) struct Handoff<T> {
     pub(in crate::engine) element: Bytes,
 }
 
-/// 每个 key 的等待队列是穿过槽位的双向链表，按入队先后排列：Redis 要求最早阻塞的客户端
-/// 最先拿到元素。取消因此在常数时间内摘除任意位置的等待者，其余等待者的顺序不变。
+/// 每个键的等待队列按入队先后排列，与 Redis 一致：最早入队的等待者最先拿到元素。队列是穿过
+/// 槽位的双向链表，取消因此在常数时间内摘除任意位置的等待者，其余等待者的顺序不变。
 #[derive(Debug)]
 pub(super) struct ListWaiters<T> {
     waiters: Slab<Enqueued<T>>,
@@ -217,7 +217,7 @@ mod tests {
     }
 
     #[test]
-    fn cancelled_waiters_leave_no_index_entries() {
+    fn cancelled_waiters_leave_no_queues_behind() {
         let mut waiters = ListWaiters::new();
         for index in 0..64 {
             let key = Bytes::from(format!("key-{index}"));
@@ -228,7 +228,7 @@ mod tests {
     }
 
     #[test]
-    fn waiters_leaving_one_key_together_take_linear_work() {
+    fn cancelling_every_waiter_of_one_key_takes_linear_work() {
         let count = 1 << 16;
         for in_enqueue_order in [true, false] {
             let mut waiters = ListWaiters::new();

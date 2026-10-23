@@ -1,3 +1,8 @@
+//! 协调者：本核提交、没有当场完成的单元各有一个待定单元，随参与者的报告与句柄的轮询、取消、
+//! 析构走状态转移。
+//!
+//! 协调者只做状态转移，不发消息：要转发的取消以返回值交回站点。
+
 use std::mem;
 use std::task::{Poll, Waker};
 
@@ -14,8 +19,7 @@ use crate::runtime::cores::CoreId;
 
 const UNIT_OUTLIVES_HANDLE: &str = "句柄完成或析构之前，它的待定单元一直在协调者的表里";
 
-/// 本核协调、没有当场完成的单元，每个单元一个待定单元。待定单元脱离句柄、也没有待回复时回收；
-/// 每一步之后都检查。只走状态转移，不发消息：要转发的取消随 [`Step`] 交回。
+/// 本核的待定单元，按单元地址存取。
 pub(super) struct Coordinator {
     here: CoreId,
     units: Slab<PendingUnit>,
@@ -29,7 +33,7 @@ struct PendingUnit {
 }
 
 enum Attachment {
-    /// 句柄还等着结果，带着它最近一次轮询留下的 waker。
+    /// 句柄还等着结果；`Some` 是最近一次轮询留下、还没用来唤醒的 waker，唤醒时取走。
     Attached(Option<Waker>),
     /// 句柄取走了结果或已析构：结果无人取，也不唤醒谁。
     Detached,
@@ -164,7 +168,7 @@ impl PendingUnit {
                             cancel_sent: cancel_requested,
                         };
                         cancel = cancel_requested.then_some((shard, id));
-                        // 单元从此是等待者：唤醒句柄，持有者据此重新判断。
+                        // 单元成为等待者：唤醒句柄，让持有者重新判断 `is_waiter`。
                         self.wake(&mut wakers);
                     }
                 }
@@ -193,7 +197,7 @@ impl PendingUnit {
             return (Poll::Ready(outcomes), wakers);
         }
         let Attachment::Attached(registered) = &mut self.attachment else {
-            unreachable!("脱离句柄的待定单元不再被轮询");
+            unreachable!("句柄只轮询附着的待定单元");
         };
         if !registered
             .as_ref()
@@ -247,7 +251,7 @@ impl PendingUnit {
         }
     }
 
-    /// 句柄不再等结果：它留下的 waker 留到借用之外析构。
+    /// 待定单元脱离句柄：句柄留下的 waker 留到借用之外析构。
     fn detach(&mut self, wakers: &mut DeferredWakers) {
         if let Attachment::Attached(waker) =
             mem::replace(&mut self.attachment, Attachment::Detached)
@@ -308,7 +312,6 @@ impl Coordinator {
             .expect(UNIT_OUTLIVES_HANDLE)
     }
 
-    /// 单元是 shard 上的等待者。
     pub(super) fn is_waiter(&self, unit: UnitAddress) -> bool {
         let pending = self.get(unit).expect(UNIT_OUTLIVES_HANDLE);
         matches!(pending.phase, Phase::Waiter { .. })
@@ -327,8 +330,8 @@ impl Coordinator {
             .expect(UNIT_OUTLIVES_HANDLE)
     }
 
-    /// 在地址所指的待定单元上走一步，之后它脱离句柄、也没有待回复时回收。槽位空着或已被别的
-    /// 待定单元复用时返回 `None`。
+    /// 在地址所指的待定单元上走一步，之后它脱离句柄、也没有待回复时回收。槽位空着或别的待定
+    /// 单元已复用这个槽位时返回 `None`。
     fn transition<R>(
         &mut self,
         unit: UnitAddress,

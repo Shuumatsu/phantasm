@@ -1,3 +1,6 @@
+//! 句柄：等待没有当场完成的单元给出结果。轮询、取消与析构各在站点的一次借用之内完成，waker
+//! 在借用放回之后处理。
+
 use std::cell::RefCell;
 use std::future::Future;
 use std::pin::Pin;
@@ -26,14 +29,14 @@ impl<'e> Handle<'e> {
     }
 
     /// 单元是 shard 上的等待者：阻塞弹出入队了等待者，可能一直等下去。其余单元的结果总会到达。
-    /// 远端的阻塞弹出在 `Pop` 报告带回等待者编号时才成为等待者，那时句柄被唤醒。
+    /// 远端的阻塞弹出在 `Pop` 报告带回等待者编号时才成为等待者，那时唤醒句柄。
     pub fn is_waiter(&self) -> bool {
         !self.completed && self.site.borrow().is_waiter(self.unit)
     }
 
     /// 取消阻塞弹出的等待。取消先生效时结果为空；shard 上当场的弹出或交接先于取消时，结果是
     /// 弹出的元素，当场弹出时键不是列表则是类型错误。结果定下时唤醒句柄，包括本核的等待者当场
-    /// 取消时；结果由之后的轮询取得。其余单元没有等待可取消。完成之后调用无效果。
+    /// 取消时；结果由之后的轮询取得。其余单元，或者句柄完成之后，调用什么也不做。
     pub fn cancel_wait(&mut self) {
         if !self.completed {
             let unit = self.unit;

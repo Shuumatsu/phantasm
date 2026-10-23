@@ -75,7 +75,7 @@ impl<'engine> Pending<'engine> {
         }
     }
 
-    /// 单元在等别的连接，可能一直等下去：阻塞弹出加入了等待者。其余单元的结果总会到齐。
+    /// 单元在等别的连接，可能一直等下去：阻塞弹出入队了等待者。其余单元的结果总会到齐。
     pub fn waits_for_other_connections(&self) -> bool {
         self.handle.is_waiter()
     }

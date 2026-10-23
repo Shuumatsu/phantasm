@@ -1,8 +1,8 @@
 use bytes::Bytes;
 use smallvec::SmallVec;
 
-/// 操作接收方：单元的操作，每个只带一个键。创建单元之前记进访问集，`get` 读，其余写；创建
-/// 之后按调用顺序记到单元上。
+/// 操作接收方：单元的操作，每个只带一个键。创建单元之前在访问集上声明，`get` 读，其余写；
+/// 创建之后按调用顺序记在单元上。
 pub trait OperationSink<'k> {
     type Error;
 
@@ -13,7 +13,7 @@ pub trait OperationSink<'k> {
     fn pop_front(&mut self, key: &'k [u8]) -> Result<(), Self::Error>;
 }
 
-/// 追加到列表的元素，按调用方的存放方式借来：字节切片或 `Bytes`；至少一个，由调用方保证。
+/// 追加到列表的元素，按调用方的存放方式借来：`&[u8]` 或 `Bytes`；至少一个，由调用方保证。
 #[derive(Debug, Clone, Copy)]
 pub enum Elements<'k> {
     Slices(&'k [&'k [u8]]),
@@ -76,7 +76,7 @@ impl<'k> Operation<'k> {
     }
 }
 
-/// 发往别的核的操作：键、值与元素在发出之前拷贝，不与本核的缓冲共享引用计数。
+/// 发往别的核的操作：发出之前拷贝键、值与元素，消息不引用本核的缓冲。
 pub(in crate::engine) enum OwnedOperation {
     Get { key: Bytes },
     Set { key: Bytes, value: Bytes },

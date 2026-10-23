@@ -1,3 +1,5 @@
+//! 核间消息。协调者发出请求，参与者回以报告；每条消息都带着单元地址。
+
 use bytes::Bytes;
 use smallvec::SmallVec;
 
@@ -28,7 +30,7 @@ pub(super) enum Request {
     /// 阻塞弹出：弹出，或者入队等待者。
     PopOrWait { key: Bytes },
     /// 取消等待者，只在取消生效时回复 `Cancelled`。取消落空只因交接已经结束了等待者，那次交接的
-    /// `HandedOff` 在同一条通道上先到，所以发出 `Cancel` 之后恰好到一个 `HandedOff` 或
+    /// `HandedOff` 已经先发往协调者，所以发出 `Cancel` 之后恰好到一个 `HandedOff` 或
     /// `Cancelled`。
     Cancel(WaiterId),
 }

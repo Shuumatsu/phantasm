@@ -1,3 +1,11 @@
+//! 站点：本核的协调者与参与者。
+//!
+//! 协调者一侧为本核提交、没有当场完成的单元保留待定单元，参与者一侧执行本核 shard 上的请求。
+//! 对方在本核时，两侧在同一次借用里直接调用同一套处理函数；对方在别的核时经邮箱发消息。邮箱
+//! 不能发往本核，所以同核的往来只能直接调用。
+//!
+//! 参与者先送出一个部分引起的交接，再回复这个部分的 `Executed`。
+
 mod address;
 mod coordinator;
 mod message;
@@ -22,20 +30,20 @@ use message::{Body, Request};
 #[cfg(test)]
 pub(crate) use message::{MessageKind, Observed, UnitTag};
 
-/// 本核的 shard 与协调者，多核部署时还有通往别的核的邮箱。没有当场完成的单元在协调者那里是一个
-/// 待定单元，阻塞弹出以单元地址入队 shard 上的等待者。
+/// 本核的 shard 与协调者；多核部署时还有通往别的核的邮箱。shard 上的等待者是单元地址。
 pub(in crate::engine) struct Site {
     shard: Shard<UnitAddress>,
     coordinator: Coordinator,
     peers: Option<Peers>,
 }
 
-/// 别的核：键按核数路由到所属的 shard，发往远端 shard 的消息经邮箱。
+/// 别的核：键按核数路由到所属的 shard，发往别的核的请求与报告都经邮箱。
 struct Peers {
     cores: usize,
     mailbox: Rc<dyn Mailbox<Message>>,
 }
 
+/// 阻塞弹出当场弹出的结果，或者等结果的待定单元。
 pub(in crate::engine) enum PopOrPending {
     Popped(Result<Bytes, WrongType>),
     Pending(UnitAddress),
@@ -64,7 +72,7 @@ impl Site {
         }
     }
 
-    /// 本核单元的一个操作；单元的操作都执行完毕之后必须调用 [`Self::finish_local`]。
+    /// 本核单元的一个操作。单元经 [`Self::finish_local`] 收尾，没执行的操作交给它执行。
     #[inline(always)]
     pub(in crate::engine) fn execute(&mut self, operation: Operation<'_>) -> Outcome<&[u8]> {
         self.shard.execute(operation)
@@ -74,7 +82,7 @@ impl Site {
         self.shard.has_created_lists()
     }
 
-    /// 本核的单元收尾：执行没取结果的操作，再把单元新建的列表交给等待者。
+    /// 本核的单元收尾：执行没取结果的操作，再把单元新建的列表交接给等待者。
     pub(in crate::engine) fn finish_local<'k>(
         &mut self,
         unread: impl IntoIterator<Item = Operation<'k>>,
@@ -87,7 +95,6 @@ impl Site {
         wakers
     }
 
-    /// 单元的键都在本核。
     #[inline(always)]
     pub(in crate::engine) fn is_local(&self, operations: &TwoFieldVec<Operation<'_>>) -> bool {
         let Some(peers) = &self.peers else {
@@ -99,9 +106,9 @@ impl Site {
             .all(|operation| shard_of(operation.key(), peers.cores) == here)
     }
 
-    /// 单元有操作落在别的 shard 上：先插入汇集各部分结果的待定单元，再把每个远端部分合成一条
-    /// `Execute`，按 shard 首次出现的次序连续发出，最后执行本核的部分。各部分的结果随
-    /// `Executed` 交给返回的待定单元。
+    /// 单元有操作落在别的 shard 上：先拆分，把每个远端部分拷贝成一条 `Execute`；再插入汇集各
+    /// 部分结果的待定单元，按 shard 首次出现的次序连续发出各 `Execute`，最后执行本核的部分。
+    /// 各部分的结果随 `Executed` 交给返回的待定单元。
     pub(in crate::engine) fn submit_across(
         &mut self,
         operations: TwoFieldVec<Operation<'_>>,
@@ -192,8 +199,8 @@ impl Site {
         self.coordinator.is_waiter(unit)
     }
 
-    /// 取消阻塞弹出的等待：本核的等待者当场取消；远端的等待者发出 `Cancel`，编号未到时先记下
-    /// 意图。其余单元没有等待可取消。
+    /// 取消阻塞弹出的等待：本核的等待者当场取消；远端的等待者经 `Cancel` 取消，编号未到时先
+    /// 记下意图。其余单元没有等待可取消。
     pub(in crate::engine) fn cancel_wait(&mut self, unit: UnitAddress) -> DeferredWakers {
         let mut wakers = DeferredWakers::default();
         if let Some((shard, id)) = self.coordinator.cancel_wait(unit) {
@@ -291,7 +298,7 @@ impl Site {
         debug_assert_eq!(
             cancelled,
             Some(unit),
-            "本核的交接在同一步结束等待者，取消不会落空"
+            "本核的交接在同一步定下结果，所以等待者一定还在队列里"
         );
         self.accept(here, unit, Report::Cancelled, wakers);
     }
@@ -310,7 +317,7 @@ impl Site {
         outcomes
     }
 
-    /// 单元在本核 shard 上的部分执行完毕：新建的列表交给等待者。
+    /// 单元在本核 shard 上的部分执行完毕：新建的列表交接给等待者。
     fn finish_part(&mut self, wakers: &mut DeferredWakers) {
         let handoffs = self.shard.finish();
         self.route_handoffs(handoffs, wakers);

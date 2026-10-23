@@ -5,7 +5,7 @@ use bytes::Bytes;
 
 use crate::engine::operation::WrongType;
 
-/// `foldhash::fast` 为速度放弃了 HashDoS 抗性；面向不可信客户端时换成
+/// `foldhash::fast` 为速度放弃了 HashDoS 抗性；键来自不可信的一方时换成
 /// `foldhash::quality::RandomState` 或 SipHash。
 type StoreHasher = foldhash::fast::RandomState;
 
@@ -15,8 +15,8 @@ enum StoredValue {
     List(VecDeque<Bytes>),
 }
 
-/// 写入方法只接受 `&[u8]` 并自行拷贝，存储绝不引用接收缓冲：否则一个小 value 就能把
-/// 整块 provided buffer 永久钉住。
+/// 写入方法自行拷贝键、值与元素，拿到 `Bytes` 也拷贝，存储绝不引用调用方的缓冲：否则一个
+/// 小值就能把调用方的整块缓冲永久钉住。
 #[derive(Debug)]
 pub(super) struct KeyValueStore {
     entries: HashMap<Bytes, StoredValue, StoreHasher>,
@@ -51,7 +51,7 @@ impl KeyValueStore {
 
     pub(super) fn set(&mut self, key: &[u8], value: &[u8]) {
         let value = StoredValue::ByteString(Bytes::copy_from_slice(value));
-        // 不用 `entry`：它要求 owned 键，覆盖既有键时也会拷贝键。
+        // 不用 `entry`：它要求拥有的键，覆盖既有键时也会拷贝键。
         match self.entries.get_mut(key) {
             Some(existing) => *existing = value,
             None => {

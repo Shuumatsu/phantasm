@@ -1,10 +1,12 @@
+//! 延后的 waker：状态转移只收集 waker，放回借用之后再析构与唤醒。waker 的析构与唤醒都可能
+//! 运行任意代码，包括重新进入 engine。
+
 use std::cell::{RefCell, RefMut};
 use std::task::Waker;
 
 use smallvec::SmallVec;
 
-/// 状态转移交回、留到借用放回之后处理的 waker：先析构 `to_drop`，再唤醒 `to_wake`。waker 的
-/// 析构与唤醒都可能运行任意代码，包括重新进入 engine。
+/// 状态转移交回的 waker：借用放回之后先析构 `to_drop`，再唤醒 `to_wake`。
 #[must_use = "waker 要在借用之外析构与唤醒"]
 #[derive(Default)]
 pub(in crate::engine) struct DeferredWakers {
