@@ -1,8 +1,9 @@
-use bytes::Bytes;
-use smallvec::SmallVec;
+//! 单键操作及其结果：engine 各层共用的底层词汇，不依赖 engine 的其他模块。
 
-/// 操作接收方：单元的操作，每个只带一个键。创建单元之前在访问集上声明，`get` 读，其余写；
-/// 创建之后按调用顺序记在单元上。
+use bytes::Bytes;
+use smallvec::{SmallVec, smallvec};
+
+/// 操作接收方：每个方法对应一种单键操作。
 pub trait OperationSink<'k> {
     type Error;
 
@@ -74,6 +75,30 @@ impl<'k> Operation<'k> {
             | Self::PopFront { .. } => AccessMode::Write,
         }
     }
+
+    pub(in crate::engine) fn into_owned(self) -> OwnedOperation {
+        let copy = Bytes::copy_from_slice;
+        match self {
+            Self::Get { key } => OwnedOperation::Get { key: copy(key) },
+            Self::Set { key, value } => OwnedOperation::Set {
+                key: copy(key),
+                value: copy(value),
+            },
+            Self::Delete { key } => OwnedOperation::Delete { key: copy(key) },
+            Self::PushBack { key, elements } => OwnedOperation::PushBack {
+                key: copy(key),
+                elements: match elements {
+                    Elements::Slices(elements) => {
+                        elements.iter().map(|element| copy(element)).collect()
+                    }
+                    Elements::Bytes(elements) => {
+                        elements.iter().map(|element| copy(element)).collect()
+                    }
+                },
+            },
+            Self::PopFront { key } => OwnedOperation::PopFront { key: copy(key) },
+        }
+    }
 }
 
 /// 发往别的核的操作：发出之前拷贝键、值与元素，消息不引用本核的缓冲。
@@ -86,30 +111,6 @@ pub(in crate::engine) enum OwnedOperation {
 }
 
 impl OwnedOperation {
-    pub(in crate::engine) fn copied(operation: Operation<'_>) -> Self {
-        let copy = Bytes::copy_from_slice;
-        match operation {
-            Operation::Get { key } => Self::Get { key: copy(key) },
-            Operation::Set { key, value } => Self::Set {
-                key: copy(key),
-                value: copy(value),
-            },
-            Operation::Delete { key } => Self::Delete { key: copy(key) },
-            Operation::PushBack { key, elements } => Self::PushBack {
-                key: copy(key),
-                elements: match elements {
-                    Elements::Slices(elements) => {
-                        elements.iter().map(|element| copy(element)).collect()
-                    }
-                    Elements::Bytes(elements) => {
-                        elements.iter().map(|element| copy(element)).collect()
-                    }
-                },
-            },
-            Operation::PopFront { key } => Self::PopFront { key: copy(key) },
-        }
-    }
-
     pub(in crate::engine) fn as_operation(&self) -> Operation<'_> {
         match self {
             Self::Get { key } => Operation::Get { key },
@@ -137,6 +138,11 @@ pub(in crate::engine) enum Outcome<V> {
 
 /// 拥有的结果，按调用顺序：一个部分的，或者整个单元的。多数单元只有一个操作。
 pub(in crate::engine) type OwnedOutcomes = SmallVec<[Outcome<Bytes>; 1]>;
+
+/// 阻塞弹出当场弹出时单元的结果：弹出的元素，或者键不是列表。
+pub(in crate::engine) fn popped_outcomes(popped: Result<Bytes, WrongType>) -> OwnedOutcomes {
+    smallvec![Outcome::PopFront(popped.map(Some))]
+}
 
 impl Outcome<&[u8]> {
     /// 读到的值拷贝出存储，结果才能留到借用之外。

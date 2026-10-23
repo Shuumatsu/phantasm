@@ -66,7 +66,7 @@ enum Step {
     DisconnectWoken { woken: Index },
 }
 
-/// 收尾的次序：此后不再有新的请求与期限。
+/// 排空的次序：此后不再有新的请求与期限。
 #[derive(Debug, Clone)]
 enum Drain {
     /// 先投递到网络为空，再轮询：完成的单元在轮询之前还会收到迟到的消息。
@@ -147,7 +147,7 @@ proptest! {
         for step in steps {
             simulation.step(step);
         }
-        simulation.finish(drain);
+        simulation.drain(drain);
         simulation.check();
     }
 }
@@ -292,7 +292,7 @@ enum Outcome {
 }
 
 enum Value {
-    Text(Vec<u8>),
+    ByteString(Vec<u8>),
     List(VecDeque<Vec<u8>>),
 }
 
@@ -311,16 +311,17 @@ impl ShardModel {
         match operation {
             Operation::Get(key) => match self.store.get(key) {
                 None => Outcome::Got(None),
-                Some(Value::Text(value)) => Outcome::Got(Some(value.clone())),
+                Some(Value::ByteString(value)) => Outcome::Got(Some(value.clone())),
                 Some(Value::List(_)) => Outcome::WrongType,
             },
             Operation::Set(key, value) => {
-                self.store.insert(key.clone(), Value::Text(value.clone()));
+                self.store
+                    .insert(key.clone(), Value::ByteString(value.clone()));
                 Outcome::Stored
             }
             Operation::Delete(key) => Outcome::Deleted(self.store.remove(key).is_some()),
             Operation::PushBack(key, elements) => match self.store.get_mut(key) {
-                Some(Value::Text(_)) => Outcome::WrongType,
+                Some(Value::ByteString(_)) => Outcome::WrongType,
                 Some(Value::List(list)) => {
                     list.extend(elements.iter().cloned());
                     Outcome::Pushed(list.len())
@@ -339,7 +340,7 @@ impl ShardModel {
     fn pop(&mut self, key: &[u8]) -> Outcome {
         match self.store.get_mut(key) {
             None => Outcome::Popped(None),
-            Some(Value::Text(_)) => Outcome::WrongType,
+            Some(Value::ByteString(_)) => Outcome::WrongType,
             Some(Value::List(list)) => {
                 let element = list.pop_front();
                 if list.is_empty() {
@@ -408,13 +409,13 @@ enum Shape {
     Ping(Option<Vec<u8>>),
 }
 
-enum Reply {
+enum UnitReply {
     Command(Shape),
     Transaction(Vec<Shape>),
 }
 
 struct UnitModel {
-    reply: Reply,
+    reply: UnitReply,
     operations: Vec<Operation>,
     /// 各操作的结果，在部分执行、交接或取消生效的那一步定下。
     outcomes: Vec<Option<Outcome>>,
@@ -423,11 +424,8 @@ struct UnitModel {
 }
 
 /// 提交时按路由记下的远端部分与阻塞弹出，等着对应通道上的 `Execute` 或 `PopOrWait`。
-enum ExpectedExecute {
-    Part {
-        unit: UnitId,
-        operations: Vec<usize>,
-    },
+enum ExpectedRequest {
+    Execute { unit: UnitId, positions: Vec<usize> },
     PopOrWait(UnitId),
 }
 
@@ -436,7 +434,7 @@ struct Model {
     shards: Vec<ShardModel>,
     units: Vec<UnitModel>,
     /// 每条（协调者，shard）通道上还没投递的 `Execute` 与 `PopOrWait`，按发出的次序。
-    requests: HashMap<(usize, usize), VecDeque<ExpectedExecute>>,
+    requests: HashMap<(usize, usize), VecDeque<ExpectedRequest>>,
     /// 投递过的请求带着的单元地址。
     tags: HashMap<UnitTag, UnitId>,
 }
@@ -458,13 +456,13 @@ impl Model {
 
     /// 单元在 `home` 号核上提交：本核的部分当场执行，远端的部分记作对应通道上还没投递的
     /// `Execute`；键在远端的阻塞弹出记作还没投递的 `PopOrWait`。
-    fn issue(&mut self, home: usize, commands: &[Planned], transaction: bool) -> UnitId {
+    fn submit(&mut self, home: usize, commands: &[Planned], transaction: bool) -> UnitId {
         let unit = self.units.len();
         let operations: Vec<Operation> = commands.iter().flat_map(Planned::operations).collect();
         let reply = if transaction {
-            Reply::Transaction(commands.iter().map(Planned::shape).collect())
+            UnitReply::Transaction(commands.iter().map(Planned::shape).collect())
         } else {
-            Reply::Command(commands[0].shape())
+            UnitReply::Command(commands[0].shape())
         };
         self.units.push(UnitModel {
             reply,
@@ -478,53 +476,53 @@ impl Model {
             if shard == home {
                 self.pop_or_wait(shard, unit);
             } else {
-                self.expect_execute(home, shard, ExpectedExecute::PopOrWait(unit));
+                self.expect_request(home, shard, ExpectedRequest::PopOrWait(unit));
             }
             return unit;
         }
 
         let mut parts: Vec<(usize, Vec<usize>)> = Vec::new();
-        for (index, operation) in self.units[unit].operations.iter().enumerate() {
+        for (position, operation) in self.units[unit].operations.iter().enumerate() {
             let shard = self.shard_of(operation.key());
             match parts.iter_mut().find(|(known, _)| *known == shard) {
-                Some((_, part)) => part.push(index),
-                None => parts.push((shard, vec![index])),
+                Some((_, part)) => part.push(position),
+                None => parts.push((shard, vec![position])),
             }
         }
-        for (shard, operations) in parts {
+        for (shard, positions) in parts {
             if shard == home {
-                self.apply(shard, unit, &operations);
+                self.run_part(shard, unit, &positions);
             } else {
-                self.expect_execute(home, shard, ExpectedExecute::Part { unit, operations });
+                self.expect_request(home, shard, ExpectedRequest::Execute { unit, positions });
             }
         }
         unit
     }
 
-    fn expect_execute(&mut self, from: usize, to: usize, expected: ExpectedExecute) {
+    fn expect_request(&mut self, from: usize, to: usize, expected: ExpectedRequest) {
         self.requests
             .entry((from, to))
             .or_default()
             .push_back(expected);
     }
 
-    /// 一个部分在 `shard` 上执行完毕，随即交接它新建的列表。
-    fn apply(&mut self, shard: usize, unit: UnitId, operations: &[usize]) {
+    /// 单元在 `shard` 上的部分：逐个执行，再把新建的列表交接给等待者。
+    fn run_part(&mut self, shard: usize, unit: UnitId, positions: &[usize]) {
         let mut created = Vec::new();
-        for &index in operations {
+        for &position in positions {
             let outcome =
-                self.shards[shard].execute(&self.units[unit].operations[index], &mut created);
-            self.units[unit].outcomes[index] = Some(outcome);
+                self.shards[shard].execute(&self.units[unit].operations[position], &mut created);
+            self.units[unit].outcomes[position] = Some(outcome);
         }
         for (waiter, element) in self.shards[shard].hand_off(created) {
-            self.settle(waiter, Outcome::Popped(Some(element)));
+            self.settle_blocking_pop(waiter, Outcome::Popped(Some(element)));
         }
     }
 
     fn pop_or_wait(&mut self, shard: usize, unit: UnitId) {
         let key = self.units[unit].operations[0].key().to_vec();
         if let Some(outcome) = self.shards[shard].pop_or_wait(&key, unit) {
-            self.settle(unit, outcome);
+            self.settle_blocking_pop(unit, outcome);
         }
     }
 
@@ -532,7 +530,7 @@ impl Model {
     fn cancel(&mut self, shard: usize, unit: UnitId) {
         let key = self.units[unit].operations[0].key().to_vec();
         if self.shards[shard].dequeue(&key, unit) {
-            self.settle(unit, Outcome::Popped(None));
+            self.settle_blocking_pop(unit, Outcome::Popped(None));
         }
     }
 
@@ -545,7 +543,7 @@ impl Model {
         }
     }
 
-    fn settle(&mut self, unit: UnitId, outcome: Outcome) {
+    fn settle_blocking_pop(&mut self, unit: UnitId, outcome: Outcome) {
         let slot = &mut self.units[unit].outcomes[0];
         assert!(slot.is_none(), "阻塞弹出恰好有一个结果");
         *slot = Some(outcome);
@@ -555,7 +553,7 @@ impl Model {
     fn is_blocking_pop(&self, unit: UnitId) -> bool {
         matches!(
             self.units[unit].reply,
-            Reply::Command(Shape::PopFrontBlocking(_))
+            UnitReply::Command(Shape::PopFrontBlocking(_))
         )
     }
 
@@ -575,11 +573,11 @@ impl Model {
                     .and_then(VecDeque::pop_front)
                     .expect("每条请求对应提交时按路由记下的一个部分或阻塞弹出");
                 match (observed.kind, expected) {
-                    (MessageKind::Execute, ExpectedExecute::Part { unit, operations }) => {
+                    (MessageKind::Execute, ExpectedRequest::Execute { unit, positions }) => {
                         self.learn(observed.unit, unit);
-                        self.apply(to, unit, &operations);
+                        self.run_part(to, unit, &positions);
                     }
-                    (MessageKind::PopOrWait, ExpectedExecute::PopOrWait(unit)) => {
+                    (MessageKind::PopOrWait, ExpectedRequest::PopOrWait(unit)) => {
                         self.learn(observed.unit, unit);
                         self.pop_or_wait(to, unit);
                     }
@@ -639,8 +637,8 @@ impl Model {
             .map(|outcome| outcome.as_ref().expect("回复之前单元的每个操作都已执行"));
         let mut wire = Vec::new();
         match &model.reply {
-            Reply::Command(shape) => shape.encode(&mut outcomes, &mut wire),
-            Reply::Transaction(shapes) => {
+            UnitReply::Command(shape) => shape.encode(&mut outcomes, &mut wire),
+            UnitReply::Transaction(shapes) => {
                 array(&mut wire, shapes.len());
                 for shape in shapes {
                     shape.encode(&mut outcomes, &mut wire);
@@ -1046,7 +1044,7 @@ impl<'e> Simulation<'e> {
                             commands,
                             transaction,
                         } => {
-                            let unit = model.issue(core, &commands, transaction);
+                            let unit = model.submit(core, &commands, transaction);
                             expected.push(Expected::Unit(unit));
                             *last = Some(unit);
                         }
@@ -1228,9 +1226,9 @@ impl<'e> Simulation<'e> {
         self.reopen(index);
     }
 
-    /// 收尾：取消挂起的阻塞弹出，按 `drain` 推进；再兜底轮询被唤醒的连接，取消此后挂起的阻塞
-    /// 弹出，逐条投递到网络为空。兜底的每一轮至少取消或投递一次，否则停下。
-    fn finish(&mut self, drain: Drain) {
+    /// 排空：取消挂起的阻塞弹出，按给定的次序推进；再兜底轮询被唤醒的连接，取消此后挂起的
+    /// 阻塞弹出，逐条投递到网络为空。兜底的每一轮至少取消或投递一次，否则停下。
+    fn drain(&mut self, drain: Drain) {
         self.cancel_blocking();
         match drain {
             Drain::DeliverBeforePolling => while self.deliver(None) {},

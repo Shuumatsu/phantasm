@@ -12,6 +12,7 @@ use std::thread;
 
 use bytes::Bytes;
 
+use super::operation::Operation;
 pub(crate) use super::site::{MessageKind, Observed, UnitTag};
 use super::{
     AccessSet, Elements, Engine, Handle, Message, OperationSink, Outcomes, Submitted, Unit,
@@ -119,7 +120,7 @@ impl Flag {
 
 thread_local! {
     /// 重入 waker 唤醒与析构时调用：借用一次装好的 engine。
-    static REENTERED: RefCell<Option<Rc<dyn Fn()>>> = const { RefCell::new(None) };
+    static PROBE: RefCell<Option<Rc<dyn Fn()>>> = const { RefCell::new(None) };
     static REENTRIES: Cell<usize> = const { Cell::new(0) };
 }
 
@@ -135,13 +136,13 @@ impl Reentry {
 
     /// 重入 `cores` 的 `core` 号核：探测的键落在这个核上，单元当场完成。
     pub(in crate::engine) fn core(cores: &Rc<Cores>, core: usize) -> Self {
-        let probe = cores.key_on(core, "probe");
+        let key = cores.key_on(core, "probe");
         let cores = Rc::clone(cores);
-        Self::install(move || assert_eq!(get(cores.engine(core), probe.as_bytes()), None))
+        Self::install(move || assert_eq!(get(cores.engine(core), key.as_bytes()), None))
     }
 
     fn install(probe: impl Fn() + 'static) -> Self {
-        REENTERED.set(Some(Rc::new(probe)));
+        PROBE.set(Some(Rc::new(probe)));
         REENTRIES.set(0);
         Self(())
     }
@@ -154,7 +155,7 @@ impl Reentry {
 
 impl Drop for Reentry {
     fn drop(&mut self) {
-        REENTERED.take();
+        PROBE.take();
     }
 }
 
@@ -178,7 +179,7 @@ fn reenter() {
     if thread::panicking() {
         return;
     }
-    let probe = REENTERED
+    let probe = PROBE
         .with_borrow(Clone::clone)
         .expect("测试先装好重入的 engine");
     probe();
@@ -232,10 +233,31 @@ pub(in crate::engine) fn pending<'e>(submitted: Submitted<'e, '_>) -> Handle<'e>
 
 /// 给出句柄的阻塞弹出。键在本核时已入队等待者；键在远端时由所属的 shard 弹出或入队等待者。
 #[track_caller]
-pub(in crate::engine) fn wait<'e>(engine: &'e Engine, key: &[u8]) -> Handle<'e> {
-    match engine.pop_front_or_wait(key) {
-        Submitted::Pending(handle) => handle,
-        Submitted::Ready(_) => panic!("列表应当为空"),
+pub(in crate::engine) fn blocking_pop<'e>(engine: &'e Engine, key: &[u8]) -> Handle<'e> {
+    pending(engine.pop_front_or_wait(key))
+}
+
+/// 同一列操作走两遍：先声明访问集，再记下到单元，与 redis 层相同。
+#[track_caller]
+pub(in crate::engine) fn unit_of<'k>(operations: &[Operation<'k>]) -> Unit<'k> {
+    let mut access = AccessSet::default();
+    for &operation in operations {
+        let Ok(()) = issue(&mut access, operation);
+    }
+    let mut unit = Unit::new(access);
+    for &operation in operations {
+        issue(&mut unit, operation).unwrap();
+    }
+    unit
+}
+
+fn issue<'k, S: OperationSink<'k>>(sink: &mut S, operation: Operation<'k>) -> Result<(), S::Error> {
+    match operation {
+        Operation::Get { key } => sink.get(key),
+        Operation::Set { key, value } => sink.set(key, value),
+        Operation::Delete { key } => sink.delete(key),
+        Operation::PushBack { key, elements } => sink.push_back(key, elements),
+        Operation::PopFront { key } => sink.pop_front(key),
     }
 }
 
@@ -243,29 +265,21 @@ pub(in crate::engine) fn wait<'e>(engine: &'e Engine, key: &[u8]) -> Handle<'e> 
 
 #[track_caller]
 pub(crate) fn push(engine: &Engine, key: &[u8], elements: &[&[u8]]) {
-    let mut access = AccessSet::default();
-    access.write(key);
-    let mut unit = Unit::new(access);
-    unit.push_back(key, Elements::Slices(elements)).unwrap();
+    let unit = unit_of(&[Operation::PushBack {
+        key,
+        elements: Elements::Slices(elements),
+    }]);
     ready(engine.submit(unit)).pushed().unwrap();
 }
 
 #[track_caller]
 pub(in crate::engine) fn pop(engine: &Engine, key: &[u8]) -> Result<Option<Bytes>, WrongType> {
-    let mut access = AccessSet::default();
-    access.write(key);
-    let mut unit = Unit::new(access);
-    unit.pop_front(key).unwrap();
-    ready(engine.submit(unit)).popped()
+    ready(engine.submit(unit_of(&[Operation::PopFront { key }]))).popped()
 }
 
 #[track_caller]
 pub(in crate::engine) fn get(engine: &Engine, key: &[u8]) -> Option<Vec<u8>> {
-    let mut access = AccessSet::default();
-    access.read(key);
-    let mut unit = Unit::new(access);
-    unit.get(key).unwrap();
-    ready(engine.submit(unit))
+    ready(engine.submit(unit_of(&[Operation::Get { key }])))
         .got()
         .unwrap()
         .map(<[u8]>::to_vec)

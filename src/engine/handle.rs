@@ -6,7 +6,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 
-use super::effects;
+use super::deferred_wakers;
 use super::outcomes::Outcomes;
 use super::site::{Site, UnitAddress};
 
@@ -29,7 +29,7 @@ impl<'e> Handle<'e> {
     }
 
     /// 单元是 shard 上的等待者：阻塞弹出入队了等待者，可能一直等下去。其余单元的结果总会到达。
-    /// 远端的阻塞弹出在 `Pop` 报告带回等待者编号时才成为等待者，那时唤醒句柄。
+    /// 键在远端时，本核处理所属 shard 入队等待者的消息之后单元才成为等待者，那时唤醒句柄。
     pub fn is_waiter(&self) -> bool {
         !self.completed && self.site.borrow().is_waiter(self.unit)
     }
@@ -40,7 +40,7 @@ impl<'e> Handle<'e> {
     pub fn cancel_wait(&mut self) {
         if !self.completed {
             let unit = self.unit;
-            effects::transition(self.site, |site| ((), site.cancel_wait(unit)));
+            deferred_wakers::transition(self.site, |site| ((), site.cancel_wait(unit)));
         }
     }
 }
@@ -51,7 +51,7 @@ impl<'e> Future for Handle<'e> {
     fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
         assert!(!self.completed, "句柄完成之后不能再轮询");
         let Self { site, unit, .. } = *self;
-        let polled = effects::transition(site, |site| site.poll(unit, context.waker()));
+        let polled = deferred_wakers::transition(site, |site| site.poll(unit, context.waker()));
         let outcomes = ready!(polled);
         self.completed = true;
         Poll::Ready(Outcomes::owned(outcomes))
@@ -62,7 +62,7 @@ impl Drop for Handle<'_> {
     fn drop(&mut self) {
         if !self.completed {
             let unit = self.unit;
-            effects::transition(self.site, |site| ((), site.abandon(unit)));
+            deferred_wakers::transition(self.site, |site| ((), site.abandon(unit)));
         }
     }
 }

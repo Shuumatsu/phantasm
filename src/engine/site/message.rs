@@ -1,12 +1,16 @@
-//! 核间消息。协调者发出请求，参与者回以报告；每条消息都带着单元地址。
+//! 核间协议：协调者发出请求，参与者回以报告；每条消息都带着单元地址。
+//!
+//! 参与者先送出一个部分引起的交接，再回复这个部分的 `Executed`。
+//!
+//! 取消落空只因交接已经结束了等待者，那次交接的 `HandedOff` 已经先发往协调者，所以落空的取消
+//! 不回复；发出 `Cancel` 之后协调者恰好收到 `HandedOff` 与 `Cancelled` 之一。
 
 use bytes::Bytes;
 use smallvec::SmallVec;
 
-use super::address::UnitAddress;
-use super::coordinator::Report;
-use crate::engine::operation::OwnedOperation;
-use crate::engine::shard::WaiterId;
+use super::unit_address::UnitAddress;
+use crate::engine::operation::{OwnedOperation, OwnedOutcomes};
+use crate::engine::shard::{PopReply, WaiterId};
 
 /// 核间消息，内容只由 engine 解读，只含拥有的数据。
 pub struct Message(pub(super) Body);
@@ -25,14 +29,24 @@ pub(super) enum Body {
 }
 
 pub(super) enum Request {
-    /// 单元落在参与者 shard 上的部分，按调用顺序；收到即执行全部操作。
+    /// 单元落在参与者 shard 上的部分，按调用顺序；收到即执行全部操作，回以 `Executed`。
     Execute(SmallVec<[OwnedOperation; 1]>),
-    /// 阻塞弹出：弹出，或者入队等待者。
+    /// 阻塞弹出：弹出，或者入队等待者，回以 `Pop`。
     PopOrWait { key: Bytes },
-    /// 取消等待者，只在取消生效时回复 `Cancelled`。取消落空只因交接已经结束了等待者，那次交接的
-    /// `HandedOff` 已经先发往协调者，所以发出 `Cancel` 之后恰好到一个 `HandedOff` 或
-    /// `Cancelled`。
+    /// 取消等待者，生效时回以 `Cancelled`。
     Cancel(WaiterId),
+}
+
+/// 参与者交给协调者的报告。
+pub(super) enum Report {
+    /// 一个部分各操作的结果，按调用顺序。
+    Executed(OwnedOutcomes),
+    /// 阻塞弹出当场弹出了元素、键不是列表，或者入队了等待者。
+    Pop(PopReply),
+    /// 等待者已取消。
+    Cancelled,
+    /// 交接给等待者的元素，参与者在交接时送出。
+    HandedOff(Bytes),
 }
 
 /// 测试看到的一条消息：种类与它所属的单元。

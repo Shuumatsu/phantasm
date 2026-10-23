@@ -1,6 +1,6 @@
 use std::mem;
 
-/// 按记下的次序排列的项。前两项各占一个字段，更多的项放在堆上。
+/// 按放入的次序排列的项。前两项各占一个字段，更多的项放在堆上。
 ///
 /// 多数单元只有一两个操作。这时 `TwoFieldVec` 只由普通字段组成，按值读写，也不向外交出指向
 /// 内部的指针。编译器因此可以把它整个拆进寄存器，搬动时不经内存。访问集、单元与取结果的方法
@@ -34,7 +34,7 @@ impl<T: Copy> TwoFieldVec<T> {
         }
     }
 
-    /// 再记下 `additional` 项不必再分配。
+    /// 再放入 `additional` 项不必再分配。
     #[inline(always)]
     pub(in crate::engine) fn reserve(&mut self, additional: usize) {
         let spilled = (self.len() + additional).saturating_sub(2);
@@ -57,7 +57,7 @@ impl<T: Copy> TwoFieldVec<T> {
         }
     }
 
-    /// 各项的副本，按记下的次序。
+    /// 各项的副本，按放入的次序。
     #[inline(always)]
     pub(in crate::engine) fn items(&self) -> impl Iterator<Item = T> + '_ {
         self.first
@@ -124,7 +124,7 @@ mod tests {
     use super::TwoFieldVec;
 
     #[test]
-    fn items_come_back_in_the_order_they_were_recorded() {
+    fn items_come_back_in_the_order_they_were_pushed() {
         let mut vec = TwoFieldVec::default();
         for item in 0..5 {
             assert_eq!(vec.len(), item);

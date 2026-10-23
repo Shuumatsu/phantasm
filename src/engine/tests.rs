@@ -1,4 +1,5 @@
-//! 门面层面的测试：只经公开接口与测试支持驱动 engine。
+//! 门面层面的测试：经公开接口与测试支持驱动 engine。单元的操作以 engine 内部的 `Operation`
+//! 列出，由 `testing::unit_of` 经公开接口声明访问集、记下到单元。
 
 use crate::engine::testing::{Cores, MessageKind};
 
@@ -24,7 +25,7 @@ mod access {
     fn a_rejected_operation_is_not_executed() {
         let engine = Engine::new();
         let mut access = AccessSet::default();
-        access.write(b"declared");
+        access.set(b"declared", b"1");
         let mut unit = Unit::new(access);
         assert_eq!(unit.set(b"declared", b"1"), Ok(()));
         assert_eq!(unit.set(b"undeclared", b"2"), Err(AccessError::Undeclared));
@@ -33,8 +34,8 @@ mod access {
         drop(outcomes);
 
         let mut access = AccessSet::default();
-        access.read(b"declared");
-        access.read(b"undeclared");
+        access.get(b"declared");
+        access.get(b"undeclared");
         let mut unit = Unit::new(access);
         unit.get(b"declared").unwrap();
         unit.get(b"undeclared").unwrap();
@@ -45,24 +46,26 @@ mod access {
 }
 
 /// 键都在本核的单元。
-mod local {
+mod local_unit {
     use std::task::Waker;
 
-    use crate::engine::testing::{flagged, get, poll, popped, ready, wait};
-    use crate::engine::{AccessSet, Elements, Engine, OperationSink, Unit};
+    use crate::engine::operation::Operation;
+    use crate::engine::testing::{Cores, blocking_pop, flagged, get, poll, popped, ready, unit_of};
+    use crate::engine::{Elements, Engine};
 
     #[test]
     fn a_unit_pops_its_own_push_before_waiters_do() {
         let engine = Engine::new();
-        let mut waiter = wait(&engine, b"list");
+        let mut waiter = blocking_pop(&engine, b"list");
         let flag = flagged(&mut waiter);
 
-        let mut access = AccessSet::default();
-        access.write(b"list");
-        access.write(b"list");
-        let mut unit = Unit::new(access);
-        unit.push_back(b"list", Elements::Slices(&[b"a"])).unwrap();
-        unit.pop_front(b"list").unwrap();
+        let unit = unit_of(&[
+            Operation::PushBack {
+                key: b"list",
+                elements: Elements::Slices(&[b"a"]),
+            },
+            Operation::PopFront { key: b"list" },
+        ]);
         let mut outcomes = ready(engine.submit(unit));
         assert_eq!(outcomes.pushed(), Ok(1));
         assert_eq!(outcomes.popped().unwrap().as_deref(), Some(&b"a"[..]));
@@ -78,14 +81,19 @@ mod local {
     #[test]
     fn a_list_recreated_within_one_unit_still_reaches_the_waiter() {
         let engine = Engine::new();
-        let mut waiter = wait(&engine, b"list");
+        let mut waiter = blocking_pop(&engine, b"list");
 
-        let mut access = AccessSet::default();
-        access.write(b"list");
-        let mut unit = Unit::new(access);
-        unit.push_back(b"list", Elements::Slices(&[b"a"])).unwrap();
-        unit.pop_front(b"list").unwrap();
-        unit.push_back(b"list", Elements::Slices(&[b"b"])).unwrap();
+        let unit = unit_of(&[
+            Operation::PushBack {
+                key: b"list",
+                elements: Elements::Slices(&[b"a"]),
+            },
+            Operation::PopFront { key: b"list" },
+            Operation::PushBack {
+                key: b"list",
+                elements: Elements::Slices(&[b"b"]),
+            },
+        ]);
         let mut outcomes = ready(engine.submit(unit));
         assert_eq!(outcomes.pushed(), Ok(1));
         assert_eq!(outcomes.popped().unwrap().as_deref(), Some(&b"a"[..]));
@@ -99,14 +107,18 @@ mod local {
     #[test]
     fn a_unit_dropped_before_submission_executes_nothing() {
         let engine = Engine::new();
-        let mut waiter = wait(&engine, b"list");
+        let mut waiter = blocking_pop(&engine, b"list");
 
-        let mut access = AccessSet::default();
-        access.write(b"key");
-        access.write(b"list");
-        let mut unit = Unit::new(access);
-        unit.set(b"key", b"value").unwrap();
-        unit.push_back(b"list", Elements::Slices(&[b"a"])).unwrap();
+        let unit = unit_of(&[
+            Operation::Set {
+                key: b"key",
+                value: b"value",
+            },
+            Operation::PushBack {
+                key: b"list",
+                elements: Elements::Slices(&[b"a"]),
+            },
+        ]);
         drop(unit);
 
         assert_eq!(get(&engine, b"key"), None);
@@ -114,35 +126,67 @@ mod local {
     }
 
     #[test]
-    fn unread_operations_still_execute_and_hand_off() {
+    fn a_unit_executes_and_hands_off_even_if_no_outcome_is_taken() {
         let engine = Engine::new();
-        let mut waiter = wait(&engine, b"list");
+        let mut waiter = blocking_pop(&engine, b"list");
 
-        let mut access = AccessSet::default();
-        access.write(b"key");
-        access.write(b"list");
-        let mut unit = Unit::new(access);
-        unit.set(b"key", b"value").unwrap();
-        unit.push_back(b"list", Elements::Slices(&[b"a"])).unwrap();
+        let unit = unit_of(&[
+            Operation::Set {
+                key: b"key",
+                value: b"value",
+            },
+            Operation::PushBack {
+                key: b"list",
+                elements: Elements::Slices(&[b"a"]),
+            },
+        ]);
         drop(engine.submit(unit));
 
         assert_eq!(get(&engine, b"key").as_deref(), Some(&b"value"[..]));
         assert_eq!(popped(&mut waiter).as_deref(), Some(&b"a"[..]));
     }
+
+    #[test]
+    fn a_unit_with_every_key_local_sends_nothing() {
+        let cores = Cores::new(2);
+        let engine = cores.engine(0);
+        let (key, list) = (cores.key_on(0, "key"), cores.key_on(0, "list"));
+        let unit = unit_of(&[
+            Operation::Set {
+                key: key.as_bytes(),
+                value: b"value",
+            },
+            Operation::PushBack {
+                key: list.as_bytes(),
+                elements: Elements::Slices(&[b"a"]),
+            },
+        ]);
+        let mut outcomes = ready(engine.submit(unit));
+        outcomes.stored();
+        assert_eq!(outcomes.pushed(), Ok(1));
+        drop(outcomes);
+
+        let mut waiter = blocking_pop(engine, cores.key_on(0, "empty").as_bytes());
+        waiter.cancel_wait();
+        assert_eq!(popped(&mut waiter), None);
+        assert!(cores.network().is_empty(), "键都在本核的单元不发消息");
+        assert!(cores.are_quiescent());
+    }
 }
 
 /// 键在本核的阻塞弹出。
-mod blocking_pop {
+mod local_blocking_pop {
     use std::sync::Arc;
     use std::task::Waker;
 
-    use crate::engine::testing::{flagged, poll, pop, popped, push, ready, wait};
-    use crate::engine::{AccessSet, Elements, Engine, OperationSink, Unit, WrongType};
+    use crate::engine::operation::Operation;
+    use crate::engine::testing::{blocking_pop, flagged, poll, pop, popped, push, ready, unit_of};
+    use crate::engine::{Elements, Engine, WrongType};
 
     #[test]
     fn a_handoff_follows_enqueue_order_and_leaves_the_rest_waiting() {
         let engine = Engine::new();
-        let mut waiters: Vec<_> = (0..3).map(|_| wait(&engine, b"list")).collect();
+        let mut waiters: Vec<_> = (0..3).map(|_| blocking_pop(&engine, b"list")).collect();
         let flags: Vec<_> = waiters.iter_mut().map(flagged).collect();
 
         push(&engine, b"list", &[b"a", b"b"]);
@@ -169,7 +213,7 @@ mod blocking_pop {
         drop(outcomes);
         assert!(engine.is_quiescent(), "当场弹出不插入待定单元");
 
-        let mut waiter = wait(&engine, b"list");
+        let mut waiter = blocking_pop(&engine, b"list");
         push(&engine, b"list", &[b"b", b"c"]);
         assert_eq!(popped(&mut waiter).as_deref(), Some(&b"b"[..]));
         assert_eq!(pop(&engine, b"list").unwrap().as_deref(), Some(&b"c"[..]));
@@ -179,13 +223,18 @@ mod blocking_pop {
     #[test]
     fn a_waiter_keeps_waiting_when_the_key_is_no_longer_a_list() {
         let engine = Engine::new();
-        let mut waiter = wait(&engine, b"key");
+        let mut waiter = blocking_pop(&engine, b"key");
 
-        let mut access = AccessSet::default();
-        access.write(b"key");
-        let mut unit = Unit::new(access);
-        unit.push_back(b"key", Elements::Slices(&[b"a"])).unwrap();
-        unit.set(b"key", b"string").unwrap();
+        let unit = unit_of(&[
+            Operation::PushBack {
+                key: b"key",
+                elements: Elements::Slices(&[b"a"]),
+            },
+            Operation::Set {
+                key: b"key",
+                value: b"string",
+            },
+        ]);
         drop(engine.submit(unit));
 
         assert!(poll(&mut waiter, Waker::noop()).is_pending());
@@ -196,7 +245,7 @@ mod blocking_pop {
     #[test]
     fn a_cancel_after_the_handoff_still_yields_the_element() {
         let engine = Engine::new();
-        let mut waiter = wait(&engine, b"list");
+        let mut waiter = blocking_pop(&engine, b"list");
         push(&engine, b"list", &[b"a"]);
 
         waiter.cancel_wait();
@@ -207,7 +256,7 @@ mod blocking_pop {
     #[test]
     fn a_cancelled_wait_completes_empty() {
         let engine = Engine::new();
-        let mut waiter = wait(&engine, b"list");
+        let mut waiter = blocking_pop(&engine, b"list");
         let flag = flagged(&mut waiter);
 
         waiter.cancel_wait();
@@ -226,15 +275,15 @@ mod blocking_pop {
     #[test]
     fn dropping_a_handle_cancels_its_waiter_or_abandons_its_element() {
         let engine = Engine::new();
-        let abandoned = wait(&engine, b"list");
-        let mut waiter = wait(&engine, b"list");
+        let abandoned = blocking_pop(&engine, b"list");
+        let mut waiter = blocking_pop(&engine, b"list");
         drop(abandoned);
 
         push(&engine, b"list", &[b"a"]);
         assert_eq!(popped(&mut waiter).as_deref(), Some(&b"a"[..]));
         assert!(engine.is_quiescent());
 
-        let handed_off = wait(&engine, b"list");
+        let handed_off = blocking_pop(&engine, b"list");
         push(&engine, b"list", &[b"b"]);
         drop(handed_off);
         assert!(engine.is_quiescent(), "交接之后析构句柄，元素随之丢弃");
@@ -242,48 +291,22 @@ mod blocking_pop {
     }
 }
 
-/// 多核部署中的单元：键在别的 shard 上的部分经消息往返。
-mod across_cores {
+/// 有操作落在别的 shard 上的单元：远端部分经消息往返，本核的部分当场执行。
+mod unit_across_shards {
     use std::task::{Poll, Waker};
 
     use super::deliver_kinds;
-    use crate::engine::testing::{
-        Cores, MessageKind, flagged, get, pending, poll, popped, ready, wait,
-    };
-    use crate::engine::{AccessSet, Elements, OperationSink, Unit};
-
-    #[test]
-    fn a_unit_with_every_key_local_sends_nothing() {
-        let cores = Cores::new(2);
-        let engine = cores.engine(0);
-        let (key, list) = (cores.key_on(0, "key"), cores.key_on(0, "list"));
-        let mut access = AccessSet::default();
-        access.write(key.as_bytes());
-        access.write(list.as_bytes());
-        let mut unit = Unit::new(access);
-        unit.set(key.as_bytes(), b"value").unwrap();
-        unit.push_back(list.as_bytes(), Elements::Slices(&[b"a"]))
-            .unwrap();
-        let mut outcomes = ready(engine.submit(unit));
-        outcomes.stored();
-        assert_eq!(outcomes.pushed(), Ok(1));
-        drop(outcomes);
-
-        let mut waiter = wait(engine, cores.key_on(0, "empty").as_bytes());
-        waiter.cancel_wait();
-        assert_eq!(popped(&mut waiter), None);
-        assert!(cores.network().is_empty(), "键都在本核的单元不发消息");
-        assert!(cores.are_quiescent());
-    }
+    use crate::engine::operation::Operation;
+    use crate::engine::testing::{Cores, MessageKind, flagged, get, pending, poll, ready, unit_of};
 
     #[test]
     fn a_remote_unit_completes_when_its_executed_report_arrives() {
         let cores = Cores::new(2);
         let key = cores.key_on(1, "key");
-        let mut access = AccessSet::default();
-        access.write(key.as_bytes());
-        let mut unit = Unit::new(access);
-        unit.set(key.as_bytes(), b"value").unwrap();
+        let unit = unit_of(&[Operation::Set {
+            key: key.as_bytes(),
+            value: b"value",
+        }]);
         let mut handle = pending(cores.engine(0).submit(unit));
         let flag = flagged(&mut handle);
 
@@ -313,15 +336,14 @@ mod across_cores {
             cores.key_on(0, "d"),
             cores.key_on(2, "e"),
         ];
-        let mut access = AccessSet::default();
-        for key in &keys {
-            access.write(key.as_bytes());
-        }
-        let mut unit = Unit::new(access);
-        for key in &keys {
-            unit.set(key.as_bytes(), key.as_bytes()).unwrap();
-        }
-        let mut handle = pending(cores.engine(0).submit(unit));
+        let operations: Vec<_> = keys
+            .iter()
+            .map(|key| Operation::Set {
+                key: key.as_bytes(),
+                value: key.as_bytes(),
+            })
+            .collect();
+        let mut handle = pending(cores.engine(0).submit(unit_of(&operations)));
         assert_eq!(
             get(cores.engine(0), keys[3].as_bytes()).as_deref(),
             Some(keys[3].as_bytes()),
@@ -361,25 +383,22 @@ mod across_cores {
         let cores = Cores::new(3);
         let keys: Vec<String> = (0..3).map(|shard| cores.key_on(shard, "key")).collect();
         for (shard, key) in keys.iter().enumerate() {
-            let mut access = AccessSet::default();
-            access.write(key.as_bytes());
-            let mut unit = Unit::new(access);
-            unit.set(key.as_bytes(), key.as_bytes()).unwrap();
+            let unit = unit_of(&[Operation::Set {
+                key: key.as_bytes(),
+                value: key.as_bytes(),
+            }]);
             ready(cores.engine(shard).submit(unit)).stored();
         }
 
         let [zero, one, two] = [0, 1, 2].map(|shard| keys[shard].as_bytes());
-        let mut access = AccessSet::default();
-        for key in [two, zero, one] {
-            access.write(key);
-        }
-        let mut unit = Unit::new(access);
-        unit.get(two).unwrap();
-        unit.get(zero).unwrap();
-        unit.get(one).unwrap();
-        unit.delete(one).unwrap();
-        unit.get(two).unwrap();
-        unit.get(one).unwrap();
+        let unit = unit_of(&[
+            Operation::Get { key: two },
+            Operation::Get { key: zero },
+            Operation::Get { key: one },
+            Operation::Delete { key: one },
+            Operation::Get { key: two },
+            Operation::Get { key: one },
+        ]);
         let mut handle = pending(cores.engine(0).submit(unit));
         let flag = flagged(&mut handle);
 
@@ -409,10 +428,11 @@ mod remote_blocking_pop {
     use std::task::{Poll, Waker};
 
     use super::{deliver_kinds, remote_list};
+    use crate::engine::Elements;
+    use crate::engine::operation::Operation;
     use crate::engine::testing::{
-        Cores, MessageKind, flagged, pending, poll, pop, popped, push, wait,
+        Cores, MessageKind, blocking_pop, flagged, pending, poll, pop, popped, push, unit_of,
     };
-    use crate::engine::{AccessSet, Elements, OperationSink, Unit};
 
     #[test]
     fn a_remote_blocking_pop_pops_on_the_shard_when_the_list_has_elements() {
@@ -420,12 +440,12 @@ mod remote_blocking_pop {
         let list = remote_list(&cores);
         push(cores.engine(1), list.as_bytes(), &[b"a"]);
 
-        let mut waiter = wait(cores.engine(0), list.as_bytes());
-        waiter.cancel_wait();
+        let mut handle = blocking_pop(cores.engine(0), list.as_bytes());
+        handle.cancel_wait();
         assert_eq!(deliver_kinds(&cores, 0, 1), [MessageKind::PopOrWait]);
         assert_eq!(deliver_kinds(&cores, 1, 0), [MessageKind::Pop]);
         assert_eq!(
-            popped(&mut waiter).as_deref(),
+            popped(&mut handle).as_deref(),
             Some(&b"a"[..]),
             "当场的弹出先于取消意图"
         );
@@ -438,11 +458,11 @@ mod remote_blocking_pop {
     #[test]
     fn a_remote_blocking_pop_is_a_waiter_once_it_is_enqueued() {
         let cores = Cores::new(2);
-        let local = wait(cores.engine(0), cores.key_on(0, "local").as_bytes());
+        let local = blocking_pop(cores.engine(0), cores.key_on(0, "local").as_bytes());
         assert!(local.is_waiter(), "本核的阻塞弹出当场入队等待者");
 
         let list = remote_list(&cores);
-        let mut remote = wait(cores.engine(0), list.as_bytes());
+        let mut remote = blocking_pop(cores.engine(0), list.as_bytes());
         let flag = flagged(&mut remote);
         assert!(!remote.is_waiter(), "Pop 到达之前只等一次往返");
         cores.deliver_all();
@@ -455,29 +475,28 @@ mod remote_blocking_pop {
     }
 
     #[test]
-    fn a_push_on_one_core_hands_off_to_a_waiter_on_another() {
+    fn a_handoff_to_a_remote_waiter_crosses_to_its_coordinator() {
         let cores = Cores::new(2);
         let list = remote_list(&cores);
-        let mut waiter = wait(cores.engine(0), list.as_bytes());
+        let mut waiter = blocking_pop(cores.engine(0), list.as_bytes());
         let flag = flagged(&mut waiter);
         cores.deliver_all();
         assert!(flag.take(), "入队 1 号 shard 上的等待者时唤醒句柄");
         let flag = flagged(&mut waiter);
 
         push(cores.engine(1), list.as_bytes(), &[b"a", b"b"]);
-        assert!(!flag.is_set(), "交接经消息送到等待者所在的核");
+        assert!(!flag.is_set(), "交接经消息送到等待者的协调者");
         assert_eq!(deliver_kinds(&cores, 1, 0), [MessageKind::HandedOff]);
         assert!(flag.is_set());
         assert_eq!(popped(&mut waiter).as_deref(), Some(&b"a"[..]));
         assert_eq!(pop(cores.engine(1), list.as_bytes()), Ok(Some("b".into())));
 
-        let mut waiter = wait(cores.engine(0), list.as_bytes());
+        let mut waiter = blocking_pop(cores.engine(0), list.as_bytes());
         cores.deliver_all();
-        let mut access = AccessSet::default();
-        access.write(list.as_bytes());
-        let mut unit = Unit::new(access);
-        unit.push_back(list.as_bytes(), Elements::Slices(&[b"c"]))
-            .unwrap();
+        let unit = unit_of(&[Operation::PushBack {
+            key: list.as_bytes(),
+            elements: Elements::Slices(&[b"c"]),
+        }]);
         let mut pusher = pending(cores.engine(0).submit(unit));
         assert_eq!(deliver_kinds(&cores, 0, 1), [MessageKind::Execute]);
         assert_eq!(
@@ -498,7 +517,7 @@ mod remote_blocking_pop {
     fn a_cancel_before_the_waiter_id_arrives_is_sent_once_it_arrives() {
         let cores = Cores::new(2);
         let list = remote_list(&cores);
-        let mut waiter = wait(cores.engine(0), list.as_bytes());
+        let mut waiter = blocking_pop(cores.engine(0), list.as_bytes());
         let flag = flagged(&mut waiter);
 
         waiter.cancel_wait();
@@ -532,7 +551,7 @@ mod remote_blocking_pop {
     fn a_handoff_crossing_a_cancel_completes_with_the_element() {
         let cores = Cores::new(2);
         let list = remote_list(&cores);
-        let mut waiter = wait(cores.engine(0), list.as_bytes());
+        let mut waiter = blocking_pop(cores.engine(0), list.as_bytes());
         cores.deliver_all();
 
         waiter.cancel_wait();
@@ -555,7 +574,7 @@ mod remote_blocking_pop {
     fn a_cancel_reaching_the_shard_after_the_handed_off_element_was_taken_sends_no_reply() {
         let cores = Cores::new(2);
         let list = remote_list(&cores);
-        let mut waiter = wait(cores.engine(0), list.as_bytes());
+        let mut waiter = blocking_pop(cores.engine(0), list.as_bytes());
         cores.deliver_all();
         let flag = flagged(&mut waiter);
 
@@ -584,7 +603,7 @@ mod remote_blocking_pop {
     fn a_cancel_crossing_a_handoff_reclaims_the_detached_unit_when_handed_off_arrives() {
         let cores = Cores::new(2);
         let list = remote_list(&cores);
-        let mut waiter = wait(cores.engine(0), list.as_bytes());
+        let mut waiter = blocking_pop(cores.engine(0), list.as_bytes());
         cores.deliver_all();
 
         waiter.cancel_wait();
@@ -611,7 +630,7 @@ mod remote_blocking_pop {
     fn a_handle_dropped_after_a_crossing_handoff_reclaims_its_unit_at_once() {
         let cores = Cores::new(2);
         let list = remote_list(&cores);
-        let mut waiter = wait(cores.engine(0), list.as_bytes());
+        let mut waiter = blocking_pop(cores.engine(0), list.as_bytes());
         cores.deliver_all();
 
         waiter.cancel_wait();
@@ -637,7 +656,7 @@ mod remote_blocking_pop {
     fn a_cancel_reaching_the_shard_first_completes_empty() {
         let cores = Cores::new(2);
         let list = remote_list(&cores);
-        let mut waiter = wait(cores.engine(0), list.as_bytes());
+        let mut waiter = blocking_pop(cores.engine(0), list.as_bytes());
         cores.deliver_all();
 
         waiter.cancel_wait();
@@ -657,22 +676,23 @@ mod remote_blocking_pop {
 /// 句柄在完成之前析构：待定单元在每个阶段脱离句柄，待回复到齐时回收。
 mod abandon {
     use super::{deliver_kinds, remote_list};
-    use crate::engine::testing::{Cores, MessageKind, get, pending, pop, push, wait};
-    use crate::engine::{AccessSet, OperationSink, Unit};
+    use crate::engine::operation::Operation;
+    use crate::engine::testing::{
+        Cores, MessageKind, blocking_pop, get, pending, pop, push, unit_of,
+    };
 
     #[test]
     fn while_gathering_with_parts_outstanding() {
         let cores = Cores::new(3);
         let keys = [0, 1, 2].map(|shard| cores.key_on(shard, "key"));
-        let mut access = AccessSet::default();
-        for key in &keys {
-            access.write(key.as_bytes());
-        }
-        let mut unit = Unit::new(access);
-        for key in &keys {
-            unit.set(key.as_bytes(), b"value").unwrap();
-        }
-        drop(pending(cores.engine(0).submit(unit)));
+        let operations: Vec<_> = keys
+            .iter()
+            .map(|key| Operation::Set {
+                key: key.as_bytes(),
+                value: b"value",
+            })
+            .collect();
+        drop(pending(cores.engine(0).submit(unit_of(&operations))));
 
         assert!(
             !cores.engine(0).is_quiescent(),
@@ -697,7 +717,7 @@ mod abandon {
     fn while_the_pop_request_is_out_and_the_shard_enqueues_a_waiter() {
         let cores = Cores::new(2);
         let list = remote_list(&cores);
-        drop(wait(cores.engine(0), list.as_bytes()));
+        drop(blocking_pop(cores.engine(0), list.as_bytes()));
 
         assert_eq!(deliver_kinds(&cores, 0, 1), [MessageKind::PopOrWait]);
         assert_eq!(deliver_kinds(&cores, 1, 0), [MessageKind::Pop]);
@@ -716,7 +736,7 @@ mod abandon {
         let cores = Cores::new(2);
         let list = remote_list(&cores);
         push(cores.engine(1), list.as_bytes(), &[b"a"]);
-        drop(wait(cores.engine(0), list.as_bytes()));
+        drop(blocking_pop(cores.engine(0), list.as_bytes()));
 
         assert_eq!(deliver_kinds(&cores, 0, 1), [MessageKind::PopOrWait]);
         assert!(!cores.engine(0).is_quiescent(), "等 Pop");
@@ -735,7 +755,10 @@ mod abandon {
     #[test]
     fn as_a_local_waiter() {
         let cores = Cores::new(2);
-        drop(wait(cores.engine(0), cores.key_on(0, "list").as_bytes()));
+        drop(blocking_pop(
+            cores.engine(0),
+            cores.key_on(0, "list").as_bytes(),
+        ));
         assert!(cores.are_quiescent(), "本核的等待者当场取消，不发消息");
     }
 
@@ -743,7 +766,7 @@ mod abandon {
     fn as_a_remote_waiter_before_a_cancel_was_sent() {
         let cores = Cores::new(2);
         let list = remote_list(&cores);
-        let waiter = wait(cores.engine(0), list.as_bytes());
+        let waiter = blocking_pop(cores.engine(0), list.as_bytes());
         cores.deliver_all();
 
         drop(waiter);
@@ -757,7 +780,7 @@ mod abandon {
     fn as_a_remote_waiter_after_a_cancel_was_sent() {
         let cores = Cores::new(2);
         let list = remote_list(&cores);
-        let mut waiter = wait(cores.engine(0), list.as_bytes());
+        let mut waiter = blocking_pop(cores.engine(0), list.as_bytes());
         cores.deliver_all();
 
         waiter.cancel_wait();
@@ -779,16 +802,17 @@ mod wakers {
     use std::task::{Poll, Waker};
 
     use super::{deliver_kinds, remote_list};
+    use crate::engine::operation::Operation;
     use crate::engine::testing::{
-        Cores, MessageKind, Reentry, pending, poll, popped, push, reentering, wait,
+        Cores, MessageKind, Reentry, blocking_pop, pending, poll, popped, push, reentering, unit_of,
     };
-    use crate::engine::{AccessSet, Elements, Engine, OperationSink, Unit};
+    use crate::engine::{Elements, Engine};
 
     #[test]
     fn a_handoff_wakes_the_waiter_after_releasing_the_engine() {
         let engine = Rc::new(Engine::new());
         let reentry = Reentry::engine(&engine);
-        let mut waiter = wait(&engine, b"list");
+        let mut waiter = blocking_pop(&engine, b"list");
 
         assert!(poll(&mut waiter, &reentering()).is_pending());
         assert!(poll(&mut waiter, &reentering()).is_pending());
@@ -803,7 +827,7 @@ mod wakers {
     fn a_local_cancel_wakes_the_waiter_after_releasing_the_engine() {
         let engine = Rc::new(Engine::new());
         let reentry = Reentry::engine(&engine);
-        let mut waiter = wait(&engine, b"list");
+        let mut waiter = blocking_pop(&engine, b"list");
         assert!(poll(&mut waiter, &reentering()).is_pending());
 
         waiter.cancel_wait();
@@ -818,10 +842,10 @@ mod wakers {
     }
 
     #[test]
-    fn a_dropped_local_waiter_releases_its_waker_after_releasing_the_engine() {
+    fn a_dropped_local_waiter_drops_its_waker_after_releasing_the_engine() {
         let engine = Rc::new(Engine::new());
         let reentry = Reentry::engine(&engine);
-        let mut waiter = wait(&engine, b"list");
+        let mut waiter = blocking_pop(&engine, b"list");
         assert!(poll(&mut waiter, &reentering()).is_pending());
 
         drop(waiter);
@@ -834,10 +858,9 @@ mod wakers {
         let cores = Rc::new(Cores::new(2));
         let reentry = Reentry::core(&cores, 0);
         let key = cores.key_on(1, "key");
-        let mut access = AccessSet::default();
-        access.read(key.as_bytes());
-        let mut unit = Unit::new(access);
-        unit.get(key.as_bytes()).unwrap();
+        let unit = unit_of(&[Operation::Get {
+            key: key.as_bytes(),
+        }]);
         let mut handle = pending(cores.engine(0).submit(unit));
         assert!(poll(&mut handle, &reentering()).is_pending());
 
@@ -862,7 +885,7 @@ mod wakers {
         let cores = Rc::new(Cores::new(2));
         let reentry = Reentry::core(&cores, 0);
         let list = remote_list(&cores);
-        let mut waiter = wait(cores.engine(0), list.as_bytes());
+        let mut waiter = blocking_pop(cores.engine(0), list.as_bytes());
         cores.deliver_all();
         assert!(poll(&mut waiter, &reentering()).is_pending());
 
@@ -884,16 +907,19 @@ mod wakers {
         let cores = Rc::new(Cores::new(2));
         let reentry = Reentry::core(&cores, 0);
         let (list, remote) = (cores.key_on(0, "list"), cores.key_on(1, "key"));
-        let mut waiter = wait(cores.engine(0), list.as_bytes());
+        let mut waiter = blocking_pop(cores.engine(0), list.as_bytes());
         assert!(poll(&mut waiter, &reentering()).is_pending());
 
-        let mut access = AccessSet::default();
-        access.write(list.as_bytes());
-        access.write(remote.as_bytes());
-        let mut unit = Unit::new(access);
-        unit.push_back(list.as_bytes(), Elements::Slices(&[b"a"]))
-            .unwrap();
-        unit.set(remote.as_bytes(), b"value").unwrap();
+        let unit = unit_of(&[
+            Operation::PushBack {
+                key: list.as_bytes(),
+                elements: Elements::Slices(&[b"a"]),
+            },
+            Operation::Set {
+                key: remote.as_bytes(),
+                value: b"value",
+            },
+        ]);
         let mut pusher = pending(cores.engine(0).submit(unit));
         assert_eq!(
             reentry.count(),
@@ -917,14 +943,13 @@ mod wakers {
         let cores = Rc::new(Cores::new(2));
         let reentry = Reentry::core(&cores, 1);
         let list = remote_list(&cores);
-        let mut waiter = wait(cores.engine(1), list.as_bytes());
+        let mut waiter = blocking_pop(cores.engine(1), list.as_bytes());
         assert!(poll(&mut waiter, &reentering()).is_pending());
 
-        let mut access = AccessSet::default();
-        access.write(list.as_bytes());
-        let mut unit = Unit::new(access);
-        unit.push_back(list.as_bytes(), Elements::Slices(&[b"a"]))
-            .unwrap();
+        let unit = unit_of(&[Operation::PushBack {
+            key: list.as_bytes(),
+            elements: Elements::Slices(&[b"a"]),
+        }]);
         let mut pusher = pending(cores.engine(0).submit(unit));
         assert_eq!(deliver_kinds(&cores, 0, 1), [MessageKind::Execute]);
         assert_eq!(
@@ -944,11 +969,11 @@ mod wakers {
     }
 
     #[test]
-    fn a_dropped_remote_waiter_releases_its_waker_after_releasing_the_engine() {
+    fn a_dropped_remote_waiter_drops_its_waker_after_releasing_the_engine() {
         let cores = Rc::new(Cores::new(2));
         let reentry = Reentry::core(&cores, 0);
         let list = remote_list(&cores);
-        let mut waiter = wait(cores.engine(0), list.as_bytes());
+        let mut waiter = blocking_pop(cores.engine(0), list.as_bytes());
         cores.deliver_all();
         assert!(poll(&mut waiter, &reentering()).is_pending());
 

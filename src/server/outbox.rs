@@ -10,7 +10,7 @@ use crate::redis::ReplySink;
 use crate::redis::wire::ResponseEncoder;
 use crate::runtime::watermark_gate::{WatermarkGate, Watermarks};
 
-/// 读取任务与写出任务之间的响应缓冲，也是两者之间唯一的收尾通道。
+/// 读取任务与写出任务之间的响应缓冲，也是两者之间通知结束的唯一通道。
 ///
 /// 占用包括已交给写出任务、尚未确认写出的字节。每个字节编码时计入本连接与本核的占用，
 /// 确认写出或中止时归还，恰好一次。
@@ -439,7 +439,7 @@ mod tests {
         run_ready_tasks();
         outbox.finish_reading();
         run_ready_tasks();
-        assert_eq!(polls.get(), 1, "发送期间新数据与收尾都不该唤醒写出任务");
+        assert_eq!(polls.get(), 1, "发送期间新数据与读取结束都不该唤醒写出任务");
         assert!(outcome.borrow().is_none());
 
         outbox.abort();

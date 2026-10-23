@@ -117,13 +117,13 @@ impl KeyValueStore {
     }
 
     /// 交还取走的记录，复用它的空间。
-    pub(super) fn recycle_created_lists(&mut self, mut handed_off: Vec<Bytes>) {
+    pub(super) fn recycle_created_lists(&mut self, mut created: Vec<Bytes>) {
         debug_assert!(
             self.created_lists.is_empty(),
             "交接只会弹出元素，不会新建列表"
         );
-        handed_off.clear();
-        self.created_lists = handed_off;
+        created.clear();
+        self.created_lists = created;
     }
 }
 
@@ -163,6 +163,7 @@ mod tests {
         assert!(!store.has_created_lists(), "追加到已存在的列表不记录");
 
         store.set(b"string", b"v");
+        assert!(!store.has_created_lists(), "写入字符串不记录");
         assert_eq!(store.push_back(b"string", &[b"a"]), Err(WrongType));
         assert!(!store.has_created_lists(), "类型不符的追加不记录");
 

@@ -503,7 +503,7 @@ fn stopping_wakes_cores_parked_in_the_kernel() {
     expect_stopped(&reported, CORES);
 }
 
-/// 析构时报告自己，并唤醒另一个任务，像连接收尾时归还名额、唤醒等名额的接受循环。
+/// 析构时报告自己，并唤醒另一个任务，像连接结束时归还名额、唤醒等名额的接受循环。
 struct WakeOnDrop {
     waiting: Rc<Cell<Option<std::task::Waker>>>,
     dropped: mpsc::Sender<&'static str>,

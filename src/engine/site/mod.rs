@@ -3,12 +3,10 @@
 //! 协调者一侧为本核提交、没有当场完成的单元保留待定单元，参与者一侧执行本核 shard 上的请求。
 //! 对方在本核时，两侧在同一次借用里直接调用同一套处理函数；对方在别的核时经邮箱发消息。邮箱
 //! 不能发往本核，所以同核的往来只能直接调用。
-//!
-//! 参与者先送出一个部分引起的交接，再回复这个部分的 `Executed`。
 
-mod address;
 mod coordinator;
 mod message;
+mod unit_address;
 
 use std::rc::Rc;
 use std::task::{Poll, Waker};
@@ -16,47 +14,47 @@ use std::task::{Poll, Waker};
 use bytes::Bytes;
 use smallvec::SmallVec;
 
-use super::effects::DeferredWakers;
-use super::operation::{Operation, Outcome, OwnedOperation, OwnedOutcomes, WrongType};
+use super::deferred_wakers::DeferredWakers;
+use super::operation::{Operation, Outcome, OwnedOperation, OwnedOutcomes, popped_outcomes};
 use super::routing::{Split, shard_of};
-use super::shard::{Handoff, Handoffs, PopReply, Shard, WaiterId, WaiterKey};
+use super::shard::{BlockingPopKey, Handoff, Handoffs, PopReply, Shard, WaiterId};
 use super::two_field_vec::TwoFieldVec;
 use crate::runtime::cores::CoreId;
 use crate::runtime::mailbox::Mailbox;
-pub(in crate::engine) use address::UnitAddress;
-use coordinator::{Coordinator, Gathering, Phase, Report, Step};
+use coordinator::{Coordinator, Step};
 pub use message::Message;
-use message::{Body, Request};
+use message::{Body, Report, Request};
 #[cfg(test)]
 pub(crate) use message::{MessageKind, Observed, UnitTag};
+pub(in crate::engine) use unit_address::UnitAddress;
 
-/// 本核的 shard 与协调者；多核部署时还有通往别的核的邮箱。shard 上的等待者是单元地址。
+/// 本核的 shard 与协调者；多核部署时还有核数与通往别的核的邮箱。shard 上的等待者是单元地址。
 pub(in crate::engine) struct Site {
     shard: Shard<UnitAddress>,
     coordinator: Coordinator,
-    peers: Option<Peers>,
+    multi_core: Option<MultiCore>,
 }
 
-/// 别的核：键按核数路由到所属的 shard，发往别的核的请求与报告都经邮箱。
-struct Peers {
+/// 多核部署：核数（含本核）把键路由到所属的 shard，发往别的核的请求与报告都经邮箱。
+struct MultiCore {
     cores: usize,
     mailbox: Rc<dyn Mailbox<Message>>,
 }
 
 /// 阻塞弹出当场弹出的结果，或者等结果的待定单元。
 pub(in crate::engine) enum PopOrPending {
-    Popped(Result<Bytes, WrongType>),
+    Popped(OwnedOutcomes),
     Pending(UnitAddress),
 }
 
-const MULTI_CORE: &str = "远端的部分、等待者与消息只出现在多核部署里";
+const REMOTE_IMPLIES_MULTI_CORE: &str = "远端的部分、等待者与消息只出现在多核部署里";
 
 impl Site {
     pub(in crate::engine) fn new() -> Self {
         Self {
             shard: Shard::new(),
             coordinator: Coordinator::new(CoreId::new(0)),
-            peers: None,
+            multi_core: None,
         }
     }
 
@@ -65,14 +63,14 @@ impl Site {
         Self {
             shard: Shard::new(),
             coordinator: Coordinator::new(mailbox.core()),
-            peers: Some(Peers {
+            multi_core: Some(MultiCore {
                 cores: mailbox.cores(),
                 mailbox,
             }),
         }
     }
 
-    /// 本核单元的一个操作。单元经 [`Self::finish_local`] 收尾，没执行的操作交给它执行。
+    /// 本核单元的一个操作。[`Self::run_remaining`] 执行余下的操作并收尾。
     #[inline(always)]
     pub(in crate::engine) fn execute(&mut self, operation: Operation<'_>) -> Outcome<&[u8]> {
         self.shard.execute(operation)
@@ -82,12 +80,12 @@ impl Site {
         self.shard.has_created_lists()
     }
 
-    /// 本核的单元收尾：执行没取结果的操作，再把单元新建的列表交接给等待者。
-    pub(in crate::engine) fn finish_local<'k>(
+    /// 执行本核单元余下的操作，再收尾：把单元新建的列表交接给等待者。
+    pub(in crate::engine) fn run_remaining<'k>(
         &mut self,
-        unread: impl IntoIterator<Item = Operation<'k>>,
+        remaining: impl IntoIterator<Item = Operation<'k>>,
     ) -> DeferredWakers {
-        for operation in unread {
+        for operation in remaining {
             self.shard.execute(operation);
         }
         let mut wakers = DeferredWakers::default();
@@ -97,13 +95,13 @@ impl Site {
 
     #[inline(always)]
     pub(in crate::engine) fn is_local(&self, operations: &TwoFieldVec<Operation<'_>>) -> bool {
-        let Some(peers) = &self.peers else {
+        let Some(multi_core) = &self.multi_core else {
             return true;
         };
         let here = self.coordinator.here();
         operations
             .items()
-            .all(|operation| shard_of(operation.key(), peers.cores) == here)
+            .all(|operation| shard_of(operation.key(), multi_core.cores) == here)
     }
 
     /// 单元有操作落在别的 shard 上：先拆分，把每个远端部分拷贝成一条 `Execute`；再插入汇集各
@@ -113,8 +111,13 @@ impl Site {
         &mut self,
         operations: TwoFieldVec<Operation<'_>>,
     ) -> (UnitAddress, DeferredWakers) {
-        let cores = self.peers.as_ref().expect(MULTI_CORE).cores;
+        let cores = self
+            .multi_core
+            .as_ref()
+            .expect(REMOTE_IMPLIES_MULTI_CORE)
+            .cores;
         let here = self.coordinator.here();
+        // `Split::route` 重算 `is_local` 算过的散列：只发生在冷路径上，开销远小于跨核往返。
         let split = Split::route(&operations, cores);
 
         let mut remote: SmallVec<[(CoreId, Request); 2]> = SmallVec::new();
@@ -124,14 +127,12 @@ impl Site {
             if shard == here {
                 local = Some(part.collect());
             } else {
-                let part = part.map(OwnedOperation::copied).collect();
+                let part = part.map(Operation::into_owned).collect();
                 remote.push((shard, Request::Execute(part)));
             }
         }
 
-        let unit = self
-            .coordinator
-            .insert(Phase::Gathering(Gathering::new(split)));
+        let unit = self.coordinator.insert_gathering(split);
         for (shard, request) in remote {
             self.send(shard, Body::Request { unit, request });
         }
@@ -147,13 +148,10 @@ impl Site {
     /// 回来。本核的当场弹出不插入待定单元。
     pub(in crate::engine) fn pop_front_or_wait(&mut self, key: &[u8]) -> PopOrPending {
         let here = self.coordinator.here();
-        if let Some(peers) = &self.peers {
-            let shard = shard_of(key, peers.cores);
+        if let Some(multi_core) = &self.multi_core {
+            let shard = shard_of(key, multi_core.cores);
             if shard != here {
-                let unit = self.coordinator.insert(Phase::PopRequested {
-                    shard,
-                    cancel_requested: false,
-                });
+                let unit = self.coordinator.insert_pop_requested(shard);
                 let key = Bytes::copy_from_slice(key);
                 self.send(
                     shard,
@@ -166,21 +164,20 @@ impl Site {
             }
         }
         let mut inserted = None;
-        let reply = self.shard.pop_front_or_wait(WaiterKey::Borrowed(key), || {
-            let unit = self.coordinator.insert(Phase::PopRequested {
-                shard: here,
-                cancel_requested: false,
+        let reply = self
+            .shard
+            .pop_front_or_wait(BlockingPopKey::Borrowed(key), || {
+                let unit = self.coordinator.insert_pop_requested(here);
+                inserted = Some(unit);
+                unit
             });
-            inserted = Some(unit);
-            unit
-        });
         let id = match reply {
-            PopReply::Popped(popped) => return PopOrPending::Popped(popped),
-            PopReply::Waiting(id) => id,
+            PopReply::Popped(popped) => return PopOrPending::Popped(popped_outcomes(popped)),
+            PopReply::Enqueued(id) => id,
         };
         let unit = inserted.expect("入队等待者时插入了待定单元");
         let mut wakers = DeferredWakers::default();
-        self.accept(here, unit, Report::Pop(PopReply::Waiting(id)), &mut wakers);
+        self.accept(here, unit, Report::Pop(PopReply::Enqueued(id)), &mut wakers);
         debug_assert!(wakers.is_empty(), "刚插入的待定单元还没有 waker");
         PopOrPending::Pending(unit)
     }
@@ -193,8 +190,6 @@ impl Site {
         self.coordinator.poll(unit, waker)
     }
 
-    /// 单元是 shard 上的等待者：阻塞弹出入队了等待者，结果取决于之后何时有元素追加。其余单元的
-    /// 结果总会到达。
     pub(in crate::engine) fn is_waiter(&self, unit: UnitAddress) -> bool {
         self.coordinator.is_waiter(unit)
     }
@@ -209,7 +204,7 @@ impl Site {
         wakers
     }
 
-    /// 句柄在完成之前析构，放弃结果：阻塞弹出随之取消等待，其余单元的结果丢弃。
+    /// 待定单元脱离句柄，协调者交回的取消经 [`Self::forward_cancel`] 转发。
     pub(in crate::engine) fn abandon(&mut self, unit: UnitAddress) -> DeferredWakers {
         let mut wakers = DeferredWakers::default();
         let step = self.coordinator.abandon(unit);
@@ -240,9 +235,10 @@ impl Site {
             Request::Execute(operations) => Report::Executed(
                 self.run_part(operations.iter().map(OwnedOperation::as_operation), wakers),
             ),
-            Request::PopOrWait { key } => {
-                Report::Pop(self.shard.pop_front_or_wait(WaiterKey::Owned(key), || unit))
-            }
+            Request::PopOrWait { key } => Report::Pop(
+                self.shard
+                    .pop_front_or_wait(BlockingPopKey::Owned(key), || unit),
+            ),
             Request::Cancel(id) => {
                 // 取消落空时交接的 `HandedOff` 已经先发出，不回复。
                 let Some(cancelled) = self.shard.cancel(id) else {
@@ -320,12 +316,12 @@ impl Site {
     /// 单元在本核 shard 上的部分执行完毕：新建的列表交接给等待者。
     fn finish_part(&mut self, wakers: &mut DeferredWakers) {
         let handoffs = self.shard.finish();
-        self.route_handoffs(handoffs, wakers);
+        self.forward_handoffs(handoffs, wakers);
     }
 
-    /// 交接的元素送到等待者的协调者：本核的直接交给协调者，waker 收进 `wakers`；别的核的经
+    /// 把交接转发给等待者的协调者：本核的直接交给协调者，waker 收进 `wakers`；别的核的经
     /// `HandedOff`。
-    fn route_handoffs(&mut self, handoffs: Handoffs<UnitAddress>, wakers: &mut DeferredWakers) {
+    fn forward_handoffs(&mut self, handoffs: Handoffs<UnitAddress>, wakers: &mut DeferredWakers) {
         let here = self.coordinator.here();
         for Handoff {
             waiter: unit,
@@ -343,8 +339,11 @@ impl Site {
 
     /// 发往别的核。
     fn send(&self, to: CoreId, body: Body) {
-        let peers = self.peers.as_ref().expect(MULTI_CORE);
-        peers.mailbox.send(to, Message(body));
+        self.multi_core
+            .as_ref()
+            .expect(REMOTE_IMPLIES_MULTI_CORE)
+            .mailbox
+            .send(to, Message(body));
     }
 
     #[cfg(test)]

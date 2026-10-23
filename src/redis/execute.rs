@@ -3,9 +3,9 @@ use std::time::Instant;
 
 use super::command::{Borrowed, Command, Owned, Request, TransactionControl, parse_request};
 use super::pending::Pending;
-use super::reply::{ReplySink, write_error};
+use super::reply::{ReplySink, write_blocking_pop, write_error, write_hello, write_pong};
 use super::session::{Session, TransactionError};
-use super::unit::{UnitReply, declare, issue, write_blocking_pop, write_hello, write_pong};
+use super::unit::{UnitReply, declare, issue};
 use super::wire::RequestFrame;
 use crate::engine::{Engine, Submitted, Unit};
 
@@ -21,15 +21,15 @@ pub fn handle_request<'engine>(
     frame: &RequestFrame<'_>,
     session: &mut Session,
     engine: &'engine Engine,
-    client: &impl ReplySink,
+    sink: &impl ReplySink,
 ) -> Handled<'engine> {
     let command = match parse_request(frame.name(), frame.arguments()) {
         Ok(Request::Transaction(control)) => {
-            return control_transaction(control, session, engine, client);
+            return control_transaction(control, session, engine, sink);
         }
         Ok(Request::Command(command)) => command,
         Err(error) => {
-            write_error(client, &error);
+            write_error(sink, &error);
             if let Some(transaction) = session.transaction() {
                 transaction.poison();
             }
@@ -39,13 +39,13 @@ pub fn handle_request<'engine>(
 
     if let Some(transaction) = session.transaction() {
         match transaction.push(command) {
-            Ok(()) => client.reply(|encoder| encoder.simple_string("QUEUED")),
-            Err(error) => write_error(client, &error),
+            Ok(()) => sink.reply(|encoder| encoder.simple_string("QUEUED")),
+            Err(error) => write_error(sink, &error),
         }
         return Handled::Replied;
     }
 
-    execute(command, session.client_id(), engine, client)
+    execute(command, session.client_id(), engine, sink)
 }
 
 const ISSUED_AS_DECLARED: &str = "访问集与操作出自同一段遍历";
@@ -54,22 +54,22 @@ fn execute<'engine>(
     command: Command<Borrowed<'_>>,
     client_id: u64,
     engine: &'engine Engine,
-    client: &impl ReplySink,
+    sink: &impl ReplySink,
 ) -> Handled<'engine> {
     match command {
         Command::Ping { message } => {
-            client.reply(|encoder| write_pong(encoder, message));
+            sink.reply(|encoder| write_pong(encoder, message));
             Handled::Replied
         }
 
         Command::Hello => {
-            client.reply(|encoder| write_hello(encoder, client_id));
+            sink.reply(|encoder| write_hello(encoder, client_id));
             Handled::Replied
         }
 
         Command::PopFrontBlocking { key, timeout } => match engine.pop_front_or_wait(key) {
             Submitted::Ready(mut outcomes) => {
-                client.reply(|encoder| write_blocking_pop(encoder, key, outcomes.popped()));
+                sink.reply(|encoder| write_blocking_pop(encoder, key, outcomes.popped()));
                 Handled::Replied
             }
             Submitted::Pending(handle) => {
@@ -85,7 +85,7 @@ fn execute<'engine>(
                 engine.submit(unit),
                 UnitReply::Command(shape),
                 client_id,
-                client,
+                sink,
             )
         }
     }
@@ -143,13 +143,13 @@ fn reply_or_pend<'engine>(
             Handled::Replied
         }
         Submitted::Pending(handle) => {
-            Handled::Pending(Pending::results(handle, reply.copied(), client_id))
+            Handled::Pending(Pending::outcomes(handle, reply.into_owned(), client_id))
         }
     }
 }
 
-fn report(sink: &impl ReplySink, outcome: Result<(), TransactionError>) {
-    match outcome {
+fn report(sink: &impl ReplySink, result: Result<(), TransactionError>) {
+    match result {
         Ok(()) => sink.reply(|encoder| encoder.simple_string("OK")),
         Err(error) => write_error(sink, &error),
     }
@@ -218,7 +218,7 @@ mod tests {
 
         /// 句柄应当已经完成：回复在这次轮询里写入。
         #[track_caller]
-        fn finish(&mut self, pending: &mut Pending<'engine>) -> Vec<u8> {
+        fn replied(&mut self, pending: &mut Pending<'engine>) -> Vec<u8> {
             assert_eq!(
                 pending.poll_reply(&mut Context::from_waker(Waker::noop()), &self.output),
                 Poll::Ready(Ok(())),
@@ -430,7 +430,7 @@ mod tests {
         assert_eq!(pusher.run("RPUSH list a b"), b":2\r\n");
         assert!(flag.is_set(), "交接在 RPUSH 的同一步完成阻塞的单元");
         assert_eq!(
-            waiter.finish(&mut blocked),
+            waiter.replied(&mut blocked),
             b"*2\r\n$4\r\nlist\r\n$1\r\na\r\n"
         );
         assert_eq!(pusher.run("LPOP list"), b"$1\r\nb\r\n");
@@ -468,13 +468,13 @@ mod tests {
         let mut timed_out = waiter.pend("BLPOP list 1");
         assert!(timed_out.deadline().is_some());
         timed_out.expire();
-        assert_eq!(waiter.finish(&mut timed_out), b"_\r\n");
+        assert_eq!(waiter.replied(&mut timed_out), b"_\r\n");
 
         let mut handed_off = waiter.pend("BLPOP list 1");
         pusher.run("RPUSH list a");
         handed_off.expire();
         assert_eq!(
-            waiter.finish(&mut handed_off),
+            waiter.replied(&mut handed_off),
             b"*2\r\n$4\r\nlist\r\n$1\r\na\r\n",
             "交接已经确定了回复，超时不再改写"
         );
@@ -499,7 +499,7 @@ mod tests {
             "元素交给了还在等的客户端"
         );
         assert_eq!(
-            waiter.finish(&mut blocked),
+            waiter.replied(&mut blocked),
             b"*2\r\n$4\r\nlist\r\n$1\r\na\r\n"
         );
     }
@@ -528,7 +528,10 @@ mod tests {
         client.poll_pending(&mut pending, &flag);
         cores.deliver(2, 0);
         assert!(flag.is_set());
-        assert_eq!(client.finish(&mut pending), b"*2\r\n$1\r\n1\r\n$1\r\n2\r\n");
+        assert_eq!(
+            client.replied(&mut pending),
+            b"*2\r\n$1\r\n1\r\n$1\r\n2\r\n"
+        );
         assert!(cores.are_quiescent());
     }
 
@@ -557,7 +560,7 @@ mod tests {
         let mut pending = client.pend("EXEC");
         cores.deliver_all();
         assert_eq!(
-            String::from_utf8_lossy(&client.finish(&mut pending)),
+            String::from_utf8_lossy(&client.replied(&mut pending)),
             "*8\r\n+OK\r\n+OK\r\n$1\r\n2\r\n$1\r\n1\r\n:2\r\n$1\r\na\r\n:3\r\n+PONG\r\n"
         );
         assert!(cores.are_quiescent());
@@ -577,7 +580,7 @@ mod tests {
         waiter.poll_pending(&mut blocked, &flag);
         cores.deliver_all();
         assert!(flag.is_set(), "取消经远端 shard 确认之后单元完成");
-        assert_eq!(waiter.finish(&mut blocked), b"_\r\n");
+        assert_eq!(waiter.replied(&mut blocked), b"_\r\n");
         assert_eq!(
             Peer::new(cores.engine(1)).run(&format!("RPUSH {list} a")),
             b":1\r\n",
@@ -610,7 +613,7 @@ mod tests {
         blocked.cancel_for_peer_close();
         cores.deliver_all();
         assert_eq!(
-            client.finish(&mut blocked),
+            client.replied(&mut blocked),
             popped_reply(&list, "a"),
             "shard 上当场弹出的元素照常回复，与键在本核时一样"
         );
@@ -653,7 +656,7 @@ mod tests {
             expired.cancel_for_peer_close();
             cores.deliver_all();
             assert_eq!(
-                client.finish(&mut expired),
+                client.replied(&mut expired),
                 b"_\r\n",
                 "期限先取消了等待，回复 null，与键在本核时一样"
             );
@@ -686,7 +689,7 @@ mod tests {
         );
         cores.deliver_all();
         assert_eq!(
-            client.finish(&mut blocked),
+            client.replied(&mut blocked),
             popped_reply(&list, "a"),
             "交接先于取消生效，元素照常回复，不随对端关闭丢失"
         );
@@ -709,7 +712,7 @@ mod tests {
         blocked.cancel_for_peer_close();
         cores.deliver_all();
         assert_eq!(
-            client.finish(&mut blocked),
+            client.replied(&mut blocked),
             popped_reply(&list, "a"),
             "交接先于期限的取消生效，回复元素，此后的对端关闭不改写结果"
         );

@@ -45,8 +45,7 @@ pub(in crate::engine) struct Split {
 }
 
 impl Split {
-    /// 按各操作的 shard 拆分，各部分按 shard 首次出现的次序排列。`Site::is_local` 算过的散列在
-    /// 这里重算：只发生在冷路径上，开销远小于跨核往返。
+    /// 按各操作的 shard 拆分，各部分按 shard 首次出现的次序排列。
     pub(in crate::engine) fn route(operations: &TwoFieldVec<Operation<'_>>, cores: usize) -> Self {
         let mut shards = SmallVec::new();
         let mut order = Vec::new();

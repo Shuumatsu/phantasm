@@ -4,16 +4,15 @@
 //!
 //! - 门面：[`Engine`] 提交单元，返回 [`Submitted`]。键都在本核的单元给出 [`Outcomes`]，其余
 //!   单元给出 [`Handle`]。阻塞弹出能当场定下结果时给出结果，否则给出句柄。
-//! - 单元：调用方先在 [`AccessSet`] 里声明访问集，再经 [`OperationSink`] 在 [`Unit`] 上按调用
-//!   顺序记下单键操作。单元拒绝访问集之外的操作。
-//! - 站点（`Site`）兼任两个角色。协调者为本核提交、没有当场完成的单元各保留一个待定单元；
-//!   参与者执行本核 shard 上的操作。两个角色在同一个核上时直接调用，在不同的核上时经邮箱发
-//!   消息。只有站点做这个选择。
+//! - 单元：调用方经 [`OperationSink`] 先在 [`AccessSet`] 上按操作声明访问集，再在 [`Unit`] 上
+//!   按调用顺序记下单键操作。单元拒绝访问集之外的操作。
+//! - 站点（`Site`）：本核的协调者与参与者。协调者与参与者之间直接调用还是经邮箱发消息，只由
+//!   站点决定。
 //! - shard：键值存储与阻塞弹出的等待者。等待者的类型是泛型参数，对 shard 不透明。
 //! - 路由：[`shard_of`] 给出键所属的 shard。`Split` 把单元拆分成各 shard 上的部分，结果到齐
 //!   之后排回调用顺序。
 //! - 延后的 waker：状态转移把 waker 收进 `DeferredWakers` 交回，放回借用之后再处理：经
-//!   `transition`，或者由已经持有借用的一方调用 `apply_after_releasing`。
+//!   `deferred_wakers::transition`，或者由已经持有借用的一方调用 `apply_after_releasing`。
 //!
 //! # 执行
 //!
@@ -30,24 +29,14 @@
 //!
 //! # 协议
 //!
-//! 从一个核发往另一个核的消息按发出的次序到达，消息只含拥有的数据。协调者发出请求，参与者
-//! 回以报告：
-//!
-//! - `Execute` 带着单元的一个部分，回以 `Executed`：这个部分各操作的结果。
-//! - `PopOrWait` 在 shard 上弹出或入队等待者，回以 `Pop`：弹出的结果，或者等待者编号。
-//! - `Cancel` 取消等待者，只在取消生效时回以 `Cancelled`。取消落空只因交接已经结束了等待者，
-//!   那次交接的 `HandedOff` 已经先发往协调者，所以落空的取消不回复。协调者因此恰好收到
-//!   `HandedOff` 与 `Cancelled` 之一。
-//! - `HandedOff` 带着交接给等待者的元素，由参与者在交接时送出。
-//!
-//! 待回复由待定单元的阶段推出。句柄取走结果或析构时，待定单元脱离句柄。待定单元脱离句柄且
-//! 没有待回复时回收。
+//! 从一个核发往另一个核的消息按发出的次序到达，消息只含拥有的数据。请求与报告的种类及其次序
+//! 见站点的 `message` 模块。
 //!
 //! # 边界
 //!
 //! engine 只认识键、值与其上的操作，不读取时钟：期限由上层判断，到期时经句柄取消等待。
 
-mod effects;
+mod deferred_wakers;
 mod handle;
 mod operation;
 mod outcomes;
@@ -65,11 +54,9 @@ use std::cell::{RefCell, RefMut};
 use std::hint;
 use std::rc::Rc;
 
-use smallvec::smallvec;
-
 pub use handle::Handle;
+use operation::Operation;
 pub use operation::{Elements, OperationSink, WrongType};
-use operation::{Operation, Outcome};
 pub use outcomes::Outcomes;
 pub use routing::shard_of;
 pub use site::Message;
@@ -122,12 +109,9 @@ impl Engine {
     // 调用方提交单元那一支的寄存器分配与栈帧布局。
     #[inline(never)]
     pub fn pop_front_or_wait(&self, key: &[u8]) -> Submitted<'_, 'static> {
-        let reply = self.site.borrow_mut().pop_front_or_wait(key);
-        match reply {
-            PopOrPending::Popped(popped) => {
-                let outcome = Outcome::PopFront(popped.map(Some));
-                Submitted::Ready(Outcomes::owned(smallvec![outcome]))
-            }
+        let popped_or_pending = self.site.borrow_mut().pop_front_or_wait(key);
+        match popped_or_pending {
+            PopOrPending::Popped(outcomes) => Submitted::Ready(Outcomes::owned(outcomes)),
             PopOrPending::Pending(unit) => Submitted::Pending(Handle::new(&self.site, unit)),
         }
     }
@@ -135,7 +119,7 @@ impl Engine {
     /// 处理别的核经邮箱发来的一条消息；每个发送核的消息按它发出的次序逐条交来。waker 在借用
     /// 之外唤醒。
     pub fn receive(&self, from: CoreId, message: Message) {
-        effects::transition(&self.site, |site| ((), site.receive(from, message)));
+        deferred_wakers::transition(&self.site, |site| ((), site.receive(from, message)));
     }
 
     /// 协调者没有待定单元，shard 上没有等待者。
@@ -160,8 +144,7 @@ pub enum Submitted<'e, 'k> {
     Pending(Handle<'e>),
 }
 
-/// 单元有操作落在别的 shard 上：发出各部分，本核的部分当场执行。返回汇集各部分结果的待定单元
-/// 的地址。
+/// 发出各部分、执行本核的部分，放回借用之后再唤醒。
 // 只交回单元地址：经返回槽交回整个句柄会把调用方的另一支也拖进内存。
 #[inline(never)]
 fn submit_across(

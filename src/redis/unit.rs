@@ -6,8 +6,9 @@ use std::convert::Infallible;
 use bytes::Bytes;
 
 use super::command::{Command, Storage};
-use super::wire::{ResponseEncoder, SUPPORTED_PROTOCOL_VERSION};
-use crate::engine::{AccessSet, Elements, OperationSink, Outcomes, WrongType};
+use super::reply::{write_blocking_pop, write_hello, write_pong, write_wrong_type};
+use super::wire::ResponseEncoder;
+use crate::engine::{AccessSet, Elements, OperationSink, Outcomes};
 
 /// `RPUSH` 的元素按请求帧或事务队列的存放方式交给 engine，不拷贝。
 pub(super) trait ElementList {
@@ -52,8 +53,8 @@ pub(super) enum UnitReply<B> {
 }
 
 impl Shape<&[u8]> {
-    pub(super) fn copied(&self) -> Shape<Bytes> {
-        match *self {
+    pub(super) fn into_owned(self) -> Shape<Bytes> {
+        match self {
             Self::Get => Shape::Get,
             Self::Set => Shape::Set,
             Self::GetMany(count) => Shape::GetMany(count),
@@ -73,11 +74,11 @@ impl Shape<&[u8]> {
 }
 
 impl UnitReply<&[u8]> {
-    pub(super) fn copied(&self) -> UnitReply<Bytes> {
+    pub(super) fn into_owned(self) -> UnitReply<Bytes> {
         match self {
-            Self::Command(shape) => UnitReply::Command(shape.copied()),
+            Self::Command(shape) => UnitReply::Command(shape.into_owned()),
             Self::Transaction(shapes) => {
-                UnitReply::Transaction(shapes.iter().map(Shape::copied).collect())
+                UnitReply::Transaction(shapes.into_iter().map(Shape::into_owned).collect())
             }
         }
     }
@@ -293,55 +294,4 @@ fn write<B: AsRef<[u8]>>(
 
         Shape::Hello => write_hello(encoder, client_id),
     }
-}
-
-pub(super) fn write_pong(encoder: &mut ResponseEncoder<'_>, message: Option<&[u8]>) {
-    match message {
-        None => encoder.simple_string("PONG"),
-        Some(message) => encoder.bulk_string(message),
-    }
-}
-
-pub(super) fn write_hello(encoder: &mut ResponseEncoder<'_>, client_id: u64) {
-    encoder.map_header(7);
-    encoder.bulk_string(b"server");
-    encoder.bulk_string(b"phantasm");
-    encoder.bulk_string(b"version");
-    encoder.bulk_string(env!("CARGO_PKG_VERSION").as_bytes());
-    encoder.bulk_string(b"proto");
-    encoder.integer(SUPPORTED_PROTOCOL_VERSION);
-    encoder.bulk_string(b"id");
-    encoder.integer(client_id as i64);
-    encoder.bulk_string(b"mode");
-    encoder.bulk_string(b"standalone");
-    encoder.bulk_string(b"role");
-    encoder.bulk_string(b"master");
-    encoder.bulk_string(b"modules");
-    encoder.array_header(0);
-}
-
-/// `BLPOP` 的回复：弹出的元素随键回复；没有元素时为 null，即事务里列表为空，或者等待已取消。
-pub(super) fn write_blocking_pop(
-    encoder: &mut ResponseEncoder<'_>,
-    key: &[u8],
-    popped: Result<Option<Bytes>, WrongType>,
-) {
-    match popped {
-        Ok(Some(element)) => write_popped(encoder, key, &element),
-        Ok(None) => encoder.null(),
-        Err(_) => write_wrong_type(encoder),
-    }
-}
-
-fn write_popped(encoder: &mut ResponseEncoder<'_>, key: &[u8], element: &[u8]) {
-    encoder.array_header(2);
-    encoder.bulk_string(key);
-    encoder.bulk_string(element);
-}
-
-fn write_wrong_type(encoder: &mut ResponseEncoder<'_>) {
-    encoder.error(
-        "WRONGTYPE",
-        "Operation against a key holding the wrong kind of value",
-    );
 }

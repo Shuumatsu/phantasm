@@ -6,13 +6,13 @@
 use std::mem;
 use std::task::{Poll, Waker};
 
-use bytes::Bytes;
 use slab::Slab;
 use smallvec::{SmallVec, smallvec};
 
-use super::address::UnitAddress;
-use crate::engine::effects::DeferredWakers;
-use crate::engine::operation::{Outcome, OwnedOutcomes};
+use super::message::Report;
+use super::unit_address::UnitAddress;
+use crate::engine::deferred_wakers::DeferredWakers;
+use crate::engine::operation::{Outcome, OwnedOutcomes, popped_outcomes};
 use crate::engine::routing::Split;
 use crate::engine::shard::{PopReply, WaiterId};
 use crate::runtime::cores::CoreId;
@@ -40,7 +40,7 @@ enum Attachment {
 }
 
 /// 单元走到哪一步；待回复由阶段推出。
-pub(super) enum Phase {
+enum Phase {
     /// 等各部分的 `Executed`；待回复是结果未到的部分数。
     Gathering(Gathering),
     /// 阻塞弹出已交给 `shard`（远端时经 `PopOrWait`），等它的 `Pop`：弹出的结果，或者入队的
@@ -61,22 +61,10 @@ pub(super) enum Phase {
 }
 
 /// 有操作落在别的 shard 上的单元：拆分的方式与已收到的各部分结果。
-pub(super) struct Gathering {
+struct Gathering {
     split: Split,
     /// 各部分的结果，按部分号；`None` 表示那个部分的结果未到。
     outcomes: SmallVec<[Option<OwnedOutcomes>; 2]>,
-}
-
-/// 参与者交给协调者的报告。
-pub(super) enum Report {
-    /// 一个部分各操作的结果，按调用顺序。
-    Executed(OwnedOutcomes),
-    /// 阻塞弹出当场弹出了元素、键不是列表，或者入队了等待者。
-    Pop(PopReply),
-    /// 等待者已取消。
-    Cancelled,
-    /// 交接给等待者的元素。
-    HandedOff(Bytes),
 }
 
 /// 协调者走的一步交回的：留到借用之外处理的 waker，与要转发给等待者所在 shard 的取消。
@@ -88,7 +76,7 @@ pub(super) struct Step {
 
 impl Gathering {
     /// 各部分的结果都还没到。
-    pub(super) fn new(split: Split) -> Self {
+    fn new(split: Split) -> Self {
         let outcomes = split.shards().iter().map(|_| None).collect();
         Self { split, outcomes }
     }
@@ -159,9 +147,9 @@ impl PendingUnit {
                 match reply {
                     // 当场的弹出先于任何取消。
                     PopReply::Popped(popped) => {
-                        self.settle(smallvec![Outcome::PopFront(popped.map(Some))], &mut wakers);
+                        self.settle(popped_outcomes(popped), &mut wakers);
                     }
-                    PopReply::Waiting(id) => {
+                    PopReply::Enqueued(id) => {
                         self.phase = Phase::Waiter {
                             shard,
                             id,
@@ -274,8 +262,20 @@ impl Coordinator {
         self.here
     }
 
-    /// 插入附着于句柄的待定单元。
-    pub(super) fn insert(&mut self, phase: Phase) -> UnitAddress {
+    /// 插入附着于句柄、汇集各部分结果的待定单元；各部分的结果都还没到。
+    pub(super) fn insert_gathering(&mut self, split: Split) -> UnitAddress {
+        self.insert(Phase::Gathering(Gathering::new(split)))
+    }
+
+    /// 插入附着于句柄、阻塞弹出已交给 `shard` 的待定单元，等它的 `Pop`。
+    pub(super) fn insert_pop_requested(&mut self, shard: CoreId) -> UnitAddress {
+        self.insert(Phase::PopRequested {
+            shard,
+            cancel_requested: false,
+        })
+    }
+
+    fn insert(&mut self, phase: Phase) -> UnitAddress {
         let generation = self.next_generation;
         self.next_generation = generation.wrapping_add(1);
         let slot = self.units.insert(PendingUnit {
@@ -373,11 +373,12 @@ mod tests {
 
     use bytes::Bytes;
 
-    use super::{Coordinator, Phase, Report, Step};
-    use crate::engine::effects::DeferredWakers;
+    use super::{Coordinator, Step};
+    use crate::engine::deferred_wakers::DeferredWakers;
     use crate::engine::operation::{Outcome, OwnedOutcomes};
-    use crate::engine::shard::{PopReply, Shard, WaiterId, WaiterKey};
-    use crate::engine::site::address::UnitAddress;
+    use crate::engine::shard::{BlockingPopKey, PopReply, Shard, WaiterId};
+    use crate::engine::site::message::Report;
+    use crate::engine::site::unit_address::UnitAddress;
     use crate::engine::testing::Flag;
     use crate::runtime::cores::CoreId;
 
@@ -386,18 +387,12 @@ mod tests {
 
     fn waiter_id() -> WaiterId {
         let mut shard = Shard::new();
-        let PopReply::Waiting(id) = shard.pop_front_or_wait(WaiterKey::Borrowed(b"list"), || ())
+        let PopReply::Enqueued(id) =
+            shard.pop_front_or_wait(BlockingPopKey::Borrowed(b"list"), || ())
         else {
             panic!("空列表入队等待者")
         };
         id
-    }
-
-    fn pop_requested(coordinator: &mut Coordinator) -> UnitAddress {
-        coordinator.insert(Phase::PopRequested {
-            shard: SHARD,
-            cancel_requested: false,
-        })
     }
 
     /// 以标志 waker 轮询一次还没定下结果的单元。
@@ -405,11 +400,11 @@ mod tests {
         let flag = Arc::new(Flag::default());
         let (polled, wakers) = coordinator.poll(unit, &Waker::from(Arc::clone(&flag)));
         assert!(polled.is_pending());
-        release(wakers);
+        apply(wakers);
         flag
     }
 
-    fn release(wakers: DeferredWakers) {
+    fn apply(wakers: DeferredWakers) {
         let cell = RefCell::new(());
         wakers.apply_after_releasing(cell.borrow_mut());
     }
@@ -418,22 +413,22 @@ mod tests {
         let (Poll::Ready(outcomes), wakers) = coordinator.poll(unit, Waker::noop()) else {
             panic!("结果已定")
         };
-        release(wakers);
+        apply(wakers);
         outcomes
     }
 
     #[test]
     fn a_cancel_requested_before_the_waiter_id_is_forwarded_when_it_arrives() {
         let mut coordinator = Coordinator::new(HERE);
-        let unit = pop_requested(&mut coordinator);
+        let unit = coordinator.insert_pop_requested(SHARD);
         let flag = flagged(&mut coordinator, unit);
 
         assert_eq!(coordinator.cancel_wait(unit), None, "编号未到，只记下意图");
         let id = waiter_id();
         let Step { wakers, cancel } =
-            coordinator.accept(SHARD, unit, Report::Pop(PopReply::Waiting(id)));
+            coordinator.accept(SHARD, unit, Report::Pop(PopReply::Enqueued(id)));
         assert_eq!(cancel, Some((SHARD, id)), "编号一到就转发取消");
-        release(wakers);
+        apply(wakers);
         assert!(flag.is_set(), "单元成为等待者时唤醒句柄");
         assert!(coordinator.is_waiter(unit));
         assert_eq!(coordinator.cancel_wait(unit), None, "取消只转发一次");
@@ -441,7 +436,7 @@ mod tests {
         let flag = flagged(&mut coordinator, unit);
         let Step { wakers, cancel } = coordinator.accept(SHARD, unit, Report::Cancelled);
         assert_eq!(cancel, None);
-        release(wakers);
+        apply(wakers);
         assert!(flag.is_set(), "结果定下时唤醒句柄");
         assert!(matches!(
             taken(&mut coordinator, unit).as_slice(),
@@ -453,18 +448,18 @@ mod tests {
     #[test]
     fn a_detached_unit_never_wakes_and_is_reclaimed_once_no_replies_are_due() {
         let mut coordinator = Coordinator::new(HERE);
-        let unit = pop_requested(&mut coordinator);
+        let unit = coordinator.insert_pop_requested(SHARD);
         let flag = flagged(&mut coordinator, unit);
 
         let Step { wakers, cancel } = coordinator.abandon(unit);
         assert_eq!(cancel, None, "编号未到，只记下意图");
         assert!(!wakers.is_empty(), "句柄留下的 waker 交回析构");
-        release(wakers);
+        apply(wakers);
         assert!(!flag.is_set(), "析构句柄不唤醒");
 
         let id = waiter_id();
         let Step { wakers, cancel } =
-            coordinator.accept(SHARD, unit, Report::Pop(PopReply::Waiting(id)));
+            coordinator.accept(SHARD, unit, Report::Pop(PopReply::Enqueued(id)));
         assert_eq!(cancel, Some((SHARD, id)));
         assert!(wakers.is_empty(), "脱离句柄的待定单元不唤醒");
         assert!(!coordinator.is_empty(), "等交接或取消的回复");
@@ -478,7 +473,7 @@ mod tests {
     #[test]
     fn a_ready_unit_is_reclaimed_as_soon_as_it_is_detached() {
         let mut coordinator = Coordinator::new(HERE);
-        let unit = pop_requested(&mut coordinator);
+        let unit = coordinator.insert_pop_requested(SHARD);
         let Step { wakers, cancel } = coordinator.accept(
             SHARD,
             unit,
@@ -495,7 +490,7 @@ mod tests {
     #[test]
     fn polling_keeps_a_waker_that_will_wake_and_hands_back_a_replaced_one() {
         let mut coordinator = Coordinator::new(HERE);
-        let unit = pop_requested(&mut coordinator);
+        let unit = coordinator.insert_pop_requested(SHARD);
         let flag = Arc::new(Flag::default());
         let waker = Waker::from(Arc::clone(&flag));
 
@@ -505,11 +500,11 @@ mod tests {
         assert!(wakers.is_empty(), "同一个 waker 不换");
         let (_, wakers) = coordinator.poll(unit, Waker::noop());
         assert!(!wakers.is_empty(), "换下的 waker 交回析构");
-        release(wakers);
+        apply(wakers);
         assert!(!flag.is_set());
 
         let Step { wakers, cancel } = coordinator.abandon(unit);
         assert_eq!(cancel, None);
-        release(wakers);
+        apply(wakers);
     }
 }

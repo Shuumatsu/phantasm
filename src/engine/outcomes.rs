@@ -11,8 +11,8 @@ use super::two_field_vec::{self, TwoFieldVec};
 
 /// 单元各操作的结果，按调用顺序逐个取出；取法与操作不对应是调用方的缺陷，直接 panic。
 ///
-/// 本核单元的 `got` 读到的值借自存储，所以析构之前一直持有站点的借用。析构时单元收尾：
-/// 执行尚未取结果的操作，再把单元新建的列表交接给等待者。提交之后单元执行到底，与有没有取结果无关。
+/// 本核单元的 `got` 读到的值借自存储，所以析构之前一直持有站点的借用。析构时执行余下的操作，
+/// 再收尾：把单元新建的列表交接给等待者。提交之后单元执行到底，与有没有取结果无关。
 pub struct Outcomes<'e, 'k>(Source<'e, 'k>);
 
 enum Source<'e, 'k> {
@@ -130,17 +130,20 @@ impl Drop for Execution<'_, '_> {
         let Some(site) = self.site.take() else {
             return;
         };
-        // 结果都取了、单元也没有新建列表时，收尾只是放回借用。
+        // 结果都取了、单元也没有新建列表时，析构只是放回借用。
         if !self.operations.is_empty() || site.has_created_lists() {
-            finish(site, &mut self.operations);
+            run_remaining(site, &mut self.operations);
         }
     }
 }
 
-/// 执行没取结果的操作，交接单元新建的列表，放回借用之后再唤醒。
+/// 执行余下的操作，交接单元新建的列表，放回借用之后再唤醒。
 #[cold]
-fn finish(mut site: RefMut<'_, Site>, unread: &mut two_field_vec::IntoIter<Operation<'_>>) {
-    site.finish_local(unread).apply_after_releasing(site);
+fn run_remaining(
+    mut site: RefMut<'_, Site>,
+    remaining: &mut two_field_vec::IntoIter<Operation<'_>>,
+) {
+    site.run_remaining(remaining).apply_after_releasing(site);
 }
 
 #[cold]

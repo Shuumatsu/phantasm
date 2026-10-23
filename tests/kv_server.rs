@@ -308,15 +308,15 @@ fn a_blocked_client_that_disconnects_leaves_the_queue() {
     disconnected.expect_silence();
     drop(disconnected);
 
-    let mut waiting = Client::connect();
-    waiting.send(&[b"BLPOP", b"block:disconnected", b"0"]);
-    waiting.expect_silence();
+    let mut waiter = Client::connect();
+    waiter.send(&[b"BLPOP", b"block:disconnected", b"0"]);
+    waiter.expect_silence();
 
     let mut pusher = Client::connect();
     pusher.send(&[b"RPUSH", b"block:disconnected", b"x"]);
     pusher.expect(b":1\r\n");
 
-    waiting.expect(&encode_popped(b"block:disconnected", b"x"));
+    waiter.expect(&encode_popped(b"block:disconnected", b"x"));
 }
 
 #[test]

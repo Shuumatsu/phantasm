@@ -6,9 +6,8 @@ use std::ptr;
 use super::operation::{AccessMode, Elements, Operation, OperationSink};
 use super::two_field_vec::TwoFieldVec;
 
-/// 单元创建时给出的访问集：每个键连同访问模式，同一个键可以出现多次。操作事先已知时经由
-/// [`OperationSink`] 按操作声明，访问模式由操作得出，与单元检查时相同；否则由调用方直接声明
-/// 读或写。
+/// 单元创建时给出的访问集：经 [`OperationSink`] 按操作声明，每个键连同由操作得出的访问模式
+/// （`get` 读，其余写），与单元检查时相同；同一个键可以出现多次。
 #[derive(Debug, Default)]
 pub struct AccessSet<'k> {
     declared: TwoFieldVec<(&'k [u8], AccessMode)>,
@@ -23,18 +22,6 @@ pub enum AccessError {
 }
 
 impl<'k> AccessSet<'k> {
-    /// 声明读这个键；同一个键还声明了写时以写为准。
-    #[inline(always)]
-    pub fn read(&mut self, key: &'k [u8]) {
-        self.declared.push((key, AccessMode::Read));
-    }
-
-    /// 写：单元可以读写这个键。
-    #[inline(always)]
-    pub fn write(&mut self, key: &'k [u8]) {
-        self.declared.push((key, AccessMode::Write));
-    }
-
     /// 再声明 `additional` 项不必再分配。
     #[inline(always)]
     pub fn reserve(&mut self, additional: usize) {
@@ -47,7 +34,7 @@ impl<'k> AccessSet<'k> {
         Ok(())
     }
 
-    /// 声明的项数；访问集由操作声明时等于操作数。
+    /// 声明的项数，即声明的操作数。
     #[inline(always)]
     fn len(&self) -> usize {
         self.declared.len()
@@ -125,7 +112,7 @@ pub struct Unit<'k> {
 }
 
 impl<'k> Unit<'k> {
-    /// 记下操作的空间按访问集的项数一次备好：访问集由操作声明时两者相等。
+    /// 记下操作的空间按访问集声明的操作数一次备好。
     #[inline(always)]
     pub fn new(access: AccessSet<'k>) -> Self {
         let mut operations = TwoFieldVec::default();
@@ -185,7 +172,7 @@ mod tests {
     #[test]
     fn an_operation_on_an_undeclared_key_is_rejected() {
         let mut access = AccessSet::default();
-        access.write(b"declared");
+        access.delete(b"declared");
         let mut unit = Unit::new(access);
 
         assert_eq!(unit.get(b"other"), Err(AccessError::Undeclared));
@@ -200,23 +187,7 @@ mod tests {
     }
 
     #[test]
-    fn a_write_to_a_key_declared_for_reading_is_rejected() {
-        let mut access = AccessSet::default();
-        access.read(b"key");
-        let mut unit = Unit::new(access);
-
-        assert_eq!(unit.set(b"key", b"v"), Err(AccessError::ReadOnly));
-        assert_eq!(unit.delete(b"key"), Err(AccessError::ReadOnly));
-        assert_eq!(
-            unit.push_back(b"key", Elements::Slices(&[b"a"])),
-            Err(AccessError::ReadOnly)
-        );
-        assert_eq!(unit.pop_front(b"key"), Err(AccessError::ReadOnly));
-        assert_eq!(unit.get(b"key"), Ok(()), "声明为读的键可以读");
-    }
-
-    #[test]
-    fn an_access_set_declared_by_operations_declares_their_modes() {
+    fn an_operation_declares_its_access_mode() {
         let mut access = AccessSet::default();
         access.get(b"read");
         access.set(b"set", b"v");
@@ -235,16 +206,22 @@ mod tests {
             Err(AccessError::ReadOnly),
             "读操作只声明读"
         );
+        assert_eq!(unit.delete(b"read"), Err(AccessError::ReadOnly));
+        assert_eq!(
+            unit.push_back(b"read", Elements::Slices(&[b"a"])),
+            Err(AccessError::ReadOnly)
+        );
+        assert_eq!(unit.pop_front(b"read"), Err(AccessError::ReadOnly));
         assert_eq!(unit.get(b"popped"), Ok(()), "写操作声明写，也可以读");
     }
 
     #[test]
     fn operations_recorded_out_of_declaration_order_are_still_checked() {
         let mut access = AccessSet::default();
-        access.read(b"read");
-        access.write(b"written");
-        access.read(b"both");
-        access.write(b"both");
+        access.get(b"read");
+        access.delete(b"written");
+        access.get(b"both");
+        access.delete(b"both");
         let mut unit = Unit::new(access);
 
         assert_eq!(unit.set(b"written", b"v"), Ok(()));

@@ -257,10 +257,10 @@ fn a_handoff_crosses_cores_and_replies_once() {
 }
 
 #[test]
-fn blocking_order_holds_for_waiters_on_different_cores() {
+fn blocking_order_holds_for_clients_on_different_cores() {
     let list = key_on(1, "fairness");
     let mut waiters = Vec::new();
-    // 等待者依次落在别的核与 shard 所在的核上，阻塞先后就是入队的先后。
+    // 等待者的连接依次落在别的核与 shard 所在的核上，阻塞先后就是入队的先后。
     for core in [0, 2, 1, 3] {
         let mut waiter = Client::connect_on(core);
         waiter.send(&["BLPOP", &list, "0"]);
@@ -379,20 +379,20 @@ fn timeouts_racing_pushes_reply_exactly_once_and_conserve_elements() {
 }
 
 #[test]
-fn a_disconnected_waiter_on_another_core_leaves_the_queue() {
+fn a_disconnected_client_on_another_core_leaves_the_queue() {
     let list = key_on(1, "disconnected");
     let mut disconnected = Client::connect_on(0);
     disconnected.send(&["BLPOP", &list, "0"]);
     disconnected.expect_silence();
     drop(disconnected);
 
-    let mut waiting = Client::connect_on(2);
-    waiting.send(&["BLPOP", &list, "0"]);
-    waiting.expect_silence();
+    let mut waiter = Client::connect_on(2);
+    waiter.send(&["BLPOP", &list, "0"]);
+    waiter.expect_silence();
 
     let mut pusher = Client::connect_on(3);
     pusher.expect_reply_to(&["RPUSH", &list, "x"], Reply::Integer(1));
-    waiting.expect(Reply::popped(&list, "x"));
+    waiter.expect(Reply::popped(&list, "x"));
 }
 
 #[test]
@@ -470,7 +470,7 @@ fn a_deep_pipeline_of_remote_pops_that_find_elements_is_throttled_instead_of_dis
 }
 
 #[test]
-fn multi_shard_commands_reply_in_key_order() {
+fn multi_shard_commands_reply_in_call_order() {
     let keys: Vec<String> = (0..CORES).map(|shard| key_on(shard, "multi")).collect();
     let [k0, k1, k2, k3] = [&keys[0], &keys[1], &keys[2], &keys[3]].map(String::as_str);
     let missing = key_on(1, "multi:missing");

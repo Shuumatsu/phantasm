@@ -427,7 +427,7 @@ mod tests {
     fn unsent(outbox: &Outbox) -> Vec<u8> {
         match pin!(outbox.next_to_send()).poll(&mut Context::from_waker(Waker::noop())) {
             Poll::Ready(Some(chunk)) => chunk.to_vec(),
-            Poll::Ready(None) => panic!("outbox 不该已经收尾"),
+            Poll::Ready(None) => panic!("outbox 不该已经结束"),
             Poll::Pending => Vec::new(),
         }
     }
@@ -641,9 +641,9 @@ mod tests {
     #[test]
     fn a_remote_blocking_pop_that_pops_on_its_shard_replies_to_a_half_closed_peer() {
         let network = InProcessNetwork::new(2);
-        let shard = engine_on(&network, 1);
+        let remote = engine_on(&network, 1);
         let list = key_on(2, 1, "list");
-        push(&shard, list.as_bytes(), &[b"x"]);
+        push(&remote, list.as_bytes(), &[b"x"]);
 
         let listener = TcpListener::bind("127.0.0.1:0".parse().unwrap(), 16).unwrap();
         let address = listener.local_address();
@@ -685,7 +685,7 @@ mod tests {
                 spin_until(|| !network.is_empty() && tracked_operation_count() == 0).await;
 
                 assert_eq!(
-                    deliver(&network, 0, 1, &shard).map(|observed| observed.kind),
+                    deliver(&network, 0, 1, &remote).map(|observed| observed.kind),
                     Some(MessageKind::PopOrWait)
                 );
                 assert_eq!(

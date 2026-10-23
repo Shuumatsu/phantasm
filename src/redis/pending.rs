@@ -7,8 +7,8 @@ use std::time::Instant;
 
 use bytes::Bytes;
 
-use super::reply::ReplySink;
-use super::unit::{UnitReply, write_blocking_pop};
+use super::reply::{ReplySink, write_blocking_pop};
+use super::unit::UnitReply;
 use crate::engine::Handle;
 
 /// 挂起的单元连同它的回复形状。析构即放弃回复：阻塞弹出随之取消等待，其余结果丢弃。
@@ -27,7 +27,8 @@ pub struct Pending<'engine> {
 pub struct ReplyDropped;
 
 enum Awaiting {
-    /// 阻塞弹出等别的连接追加元素：期限到达或对端关闭写方向时取消。弹出的元素随键回复。
+    /// 阻塞弹出：列表为空时等别的连接追加元素，期限到达或对端关闭写方向时取消等待。弹出的元素
+    /// 随键回复。
     Element {
         key: Bytes,
         deadline: Option<Instant>,
@@ -35,7 +36,7 @@ enum Awaiting {
         cancelled: Option<CancelCause>,
     },
     /// 其余单元不等别的连接，结果总会到齐。
-    Results {
+    Outcomes {
         reply: UnitReply<Bytes>,
         client_id: u64,
     },
@@ -64,14 +65,14 @@ impl<'engine> Pending<'engine> {
         }
     }
 
-    pub(super) fn results(
+    pub(super) fn outcomes(
         handle: Handle<'engine>,
         reply: UnitReply<Bytes>,
         client_id: u64,
     ) -> Self {
         Self {
             handle,
-            awaiting: Awaiting::Results { reply, client_id },
+            awaiting: Awaiting::Outcomes { reply, client_id },
         }
     }
 
@@ -84,7 +85,7 @@ impl<'engine> Pending<'engine> {
     pub fn deadline(&self) -> Option<Instant> {
         match self.awaiting {
             Awaiting::Element { deadline, .. } => deadline,
-            Awaiting::Results { .. } => None,
+            Awaiting::Outcomes { .. } => None,
         }
     }
 
@@ -129,7 +130,7 @@ impl<'engine> Pending<'engine> {
                 }
                 sink.reply(|encoder| write_blocking_pop(encoder, key, popped));
             }
-            Awaiting::Results { reply, client_id } => {
+            Awaiting::Outcomes { reply, client_id } => {
                 sink.reply(|encoder| reply.write(&mut outcomes, *client_id, encoder));
             }
         }
