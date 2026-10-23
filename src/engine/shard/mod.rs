@@ -8,7 +8,7 @@ mod waiters;
 use bytes::Bytes;
 
 use super::operation::{Elements, Operation, Outcome, WrongType};
-use store::{KeyValueStore, Pushed};
+use store::KeyValueStore;
 use waiters::ListWaiters;
 pub(in crate::engine) use waiters::{Handoff, WaiterId};
 
@@ -17,9 +17,6 @@ pub(in crate::engine) use waiters::{Handoff, WaiterId};
 pub(in crate::engine) struct Shard<T> {
     store: KeyValueStore,
     waiters: ListWaiters<T>,
-    /// 上次收尾以来新建的列表。空列表即删除，等待者只会等在入队时不存在的键上，所以新建列表
-    /// 是交接的充要时机。
-    created_lists: Vec<Bytes>,
 }
 
 pub(in crate::engine) enum PopReply {
@@ -71,7 +68,6 @@ impl<T> Shard<T> {
         Self {
             store: KeyValueStore::new(),
             waiters: ListWaiters::new(),
-            created_lists: Vec::new(),
         }
     }
 
@@ -86,35 +82,31 @@ impl<T> Shard<T> {
                 Outcome::Set
             }
             Operation::Delete { key } => Outcome::Delete(self.store.delete(key)),
-            Operation::PushBack { key, elements } => {
-                let pushed = match elements {
-                    Elements::Slices(elements) => self.store.push_back(key, elements),
-                    Elements::Bytes(elements) => self.store.push_back(key, elements),
-                };
-                Outcome::PushBack(pushed.map(|Pushed { length, created }| {
-                    self.created_lists.extend(created);
-                    length
-                }))
-            }
+            Operation::PushBack { key, elements } => Outcome::PushBack(match elements {
+                Elements::Slices(elements) => self.store.push_back(key, elements),
+                Elements::Bytes(elements) => self.store.push_back(key, elements),
+            }),
             Operation::PopFront { key } => Outcome::PopFront(self.store.pop_front(key)),
         }
     }
 
     /// 单元执行过程中新建了列表：收尾时可能有交接。
     pub(in crate::engine) fn has_created_lists(&self) -> bool {
-        !self.created_lists.is_empty()
+        self.store.has_created_lists()
     }
 
     /// 单元在这个 shard 上的操作都执行完毕之后收尾：把新建的列表交接给等待者。单元先追加、
     /// 再弹出同一列表时，自己的弹出因此先拿到元素。
     pub(in crate::engine) fn finish(&mut self) -> Handoffs<T> {
         let mut handoffs = Vec::new();
+        let created = self.store.take_created_lists();
         // 同一单元里“建、删、再建”会记两次；交接幂等，无需去重。
-        for key in self.created_lists.drain(..) {
+        for key in &created {
             // 键已不是列表时其余等待者继续等待，与 Redis 一致。
-            let pop = || self.store.pop_front(&key).ok().flatten();
-            self.waiters.hand_off(&key, pop, &mut handoffs);
+            let pop = || self.store.pop_front(key).ok().flatten();
+            self.waiters.hand_off(key, pop, &mut handoffs);
         }
+        self.store.recycle_created_lists(created);
         Handoffs(handoffs)
     }
 
