@@ -11,6 +11,7 @@ phantasm-slots.workspace = true
 bytes.workspace = true
 thiserror.workspace = true
 async-task.workspace = true
+tracing.workspace = true
 io-uring.workspace = true
 libc.workspace = true
 

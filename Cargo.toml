@@ -18,6 +18,7 @@ foldhash = "0.2"
 hashbrown = { version = "0.17", default-features = false }
 thiserror = "2.0"
 async-task = "4.7"
+tracing = "0.1"
 io-uring = "0.7.15"
 slab = "0.4"
 libc = "0.2"
