@@ -459,4 +459,139 @@ impl Reactor {
             Err(error) => Err(error),
         }
     }
+
+    /// 本核的唤醒失败不进效果：暂时的重新排队，别的记进 `failed_wake`，只留第一个。
+    fn reap_one(&mut self, failed_wake: &mut Option<WakeError>) -> Option<CompletionEffects> {
+        let event = self.ring.completion().next()?;
+        let completion = Completion {
+            result: event.result(),
+            flags: event.flags(),
+        };
+        // 内核交出 buffer 的这一刻立即立约，此后无论事件交给谁、有没有人要，buffer
+        // 都随租约 drop 回到池里。
+        let mut effects = CompletionEffects {
+            unused_buffer: cqueue::buffer_select(completion.flags).map(|id| {
+                let received = u32::try_from(completion.result).unwrap_or(0);
+                self.provided_buffers.lease(id, received)
+            }),
+            ..CompletionEffects::default()
+        };
+        let id = match completer(event.user_data()) {
+            Completer::Operation(id) => id,
+            // 别的核的唤醒只为结束本核在内核里的等待，它们写下的数据由事件循环每轮轮询。
+            Completer::Wake(core) => {
+                if completion.result < 0
+                    && let Err(error) = self.wake_failed(core, completion.result)
+                {
+                    failed_wake.get_or_insert(error);
+                }
+                return Some(effects);
+            }
+            Completer::Untracked => return Some(effects),
+        };
+
+        let Some(operation) = self.operations.get(id) else {
+            debug_assert!(false, "完成事件 {id:?} 找不到登记的操作");
+            return Some(effects);
+        };
+        match &operation.target {
+            CompletionTarget::SingleShot(shared) => {
+                effects.waker = shared.complete(completion);
+                effects.retired_operation = self.operations.remove(id);
+            }
+            CompletionTarget::MultiShot(shared) => {
+                if completion.result == -libc::ENOBUFS {
+                    self.enobufs_total += 1;
+                }
+                let is_last = !cqueue::more(completion.flags);
+                match shared.deliver(completion, effects.unused_buffer.take(), is_last) {
+                    Delivered::Queued {
+                        waker,
+                        should_cancel,
+                    } => {
+                        if should_cancel {
+                            effects.retired_operation = self.request_cancel(id);
+                        }
+                        effects.waker = waker;
+                    }
+                    Delivered::Abandoned(event) => effects.rejected_event = Some(event),
+                }
+                if is_last {
+                    effects.retired_operation = self.operations.remove(id);
+                }
+            }
+        }
+        Some(effects)
+    }
+
+    /// 目标环的属主线程已经退出在这里是失败，在停机的唤醒（[`wake::wake_from_outside`]）里不是：
+    /// 运行期间同组的核消失是致命的，任何一个核退出，服务都会停下；停机时目标核已经退出，正是停机
+    /// 要达到的状态。
+    fn wake_failed(&mut self, core: CoreId, result: i32) -> Result<(), WakeError> {
+        let errno = -result;
+        match WakeFailure::of(errno) {
+            WakeFailure::Transient => {
+                self.pending_submissions
+                    .push_back(PendingSubmission::Wake(core));
+                Ok(())
+            }
+            WakeFailure::TargetExited | WakeFailure::Permanent => Err(WakeError {
+                peer: core,
+                source: io::Error::from_raw_os_error(errno),
+            }),
+        }
+    }
+
+    /// 执行环上延后的完成：`DEFER_TASKRUN` 的环只在提交者带 GETEVENTS 进入内核时执行它们，每次进入
+    /// 只执行一部分，余下的仍以 `IORING_SQ_TASKRUN` 标出。
+    fn flush_deferred_completions(&mut self) {
+        // 每次进入至少执行一项，次数以登记的操作数为界，析构不会卡在这里。
+        for _ in 0..=self.operations.len() {
+            if !self.ring.submission().taskrun() {
+                return;
+            }
+            // SAFETY: 不提交任何条目：SQ 里还没提交的条目引用着即将释放的资源。不带扩展参数。
+            let entered = unsafe {
+                self.ring.submitter().enter::<libc::sigset_t>(
+                    0,
+                    0,
+                    EnterFlags::GETEVENTS.bits(),
+                    None,
+                )
+            };
+            if let Err(error) = entered
+                && error.kind() != io::ErrorKind::Interrupted
+            {
+                return;
+            }
+        }
+    }
+}
+
+impl Drop for Reactor {
+    /// 环的 fd 可能还有别的核持有的副本，关闭本核这一份未必结束环，已经提交的请求会随环存活，
+    /// 继续引用登记表里的缓冲与 socket、描述符环与 buffer 内存。所以先同步取消全部请求，再注销
+    /// 描述符环，字段随后按声明顺序析构、释放它们。
+    fn drop(&mut self) {
+        let cancelled = self
+            .ring
+            .submitter()
+            .register_sync_cancel(None, CancelBuilder::any());
+        if let Err(error) = cancelled
+            && error.raw_os_error() != Some(libc::ENOENT)
+        {
+            // 取消不了，内核就可能仍在引用这些资源：宁可泄漏也不释放。
+            mem::forget(mem::replace(&mut self.operations, OperationTable::new()));
+            mem::forget(Rc::clone(&self.provided_buffers));
+            return;
+        }
+        // 被取消的请求在延后的完成里结束，内核这才放下它们引用的文件；不冲出来，监听与连接就
+        // 一直开着。
+        self.flush_deferred_completions();
+        // 请求都已取消，不会再有人从描述符环取 buffer，注销失败也不妨碍释放。
+        let _ = self
+            .ring
+            .submitter()
+            .unregister_buf_ring(PROVIDED_BUFFER_GROUP);
+    }
 }
