@@ -10,7 +10,7 @@ use std::time::Instant;
 use super::RunError;
 use super::connection::{self, ConnectionPermits, ServerState};
 use crate::config::ServerConfig;
-use crate::engine::{Engine, Message, MonotonicClock};
+use crate::engine::{BUCKET_BITS, Engine, Message, MonotonicClock};
 use crate::net::TcpListener;
 use crate::runtime::EventLoop;
 use crate::runtime::cores::{CoreId, Member};
@@ -60,7 +60,10 @@ pub(super) fn run(setup: CoreSetup) -> Result<Infallible, RunError> {
         Some(mailbox) => {
             let (mailbox, inbox) = mailbox.attach(&mut event_loop);
             let clock = Rc::new(MonotonicClock::new(epoch));
-            (Engine::with_mailbox(mailbox, clock), Some(inbox))
+            (
+                Engine::with_mailbox(mailbox, clock, BUCKET_BITS),
+                Some(inbox),
+            )
         }
     };
     let state = Rc::new(ServerState::new(

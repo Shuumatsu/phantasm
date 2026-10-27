@@ -6,14 +6,17 @@ use proptest::sample::Index;
 
 use super::access::Buckets;
 use super::{
-    AccessIndices, Admitted, BUCKET_BITS, Departed, Mode, NotOutstanding, Phase, RegistrationId,
-    Rejected, SortKey, Vll,
+    AccessIndices, Admitted, Departed, Mode, NotOutstanding, Phase, RegistrationId, Rejected,
+    SortKey, Vll,
 };
 
 const READ: Mode = Mode::Shared;
 const WRITE: Mode = Mode::Exclusive;
 
-/// `BUCKET_BITS` 下的 VLL；场景里的键哈希各落一个桶。
+/// 桶多到场景里的键哈希各落一个桶：2^16 个桶。
+pub(super) const BUCKET_BITS: u32 = 16;
+
+/// `BUCKET_BITS` 下的 VLL。
 fn vll_for<P>(hashes: &[u64]) -> Vll<P> {
     let vll = Vll::new(BUCKET_BITS);
     let mut buckets: Vec<u32> = hashes
@@ -644,7 +647,7 @@ proptest! {
     }
 
     #[test]
-    fn a_vll_with_the_default_bucket_count_follows_the_model(
+    fn a_many_bucket_vll_follows_the_model(
         steps in prop::collection::vec(step(), 1..256),
         order in prop::collection::vec(any::<Index>(), 1..8),
     ) {

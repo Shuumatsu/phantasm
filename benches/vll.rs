@@ -1,13 +1,14 @@
 //! VLL 单次操作的代价：由键哈希给出访问集；在队尾准入；从队首离开；探测。
 //!
-//! 访问集取 1 到 3 个随机键，读多写少；桶数取 `BUCKET_BITS`。准入与离开分阶段计时：每轮在空
-//! VLL 的队尾准入 64 个登记，再按准入次序全部离开。
+//! 访问集取 1 到 3 个随机键，读多写少；桶数取 2^16。准入与离开分阶段计时：每轮在空 VLL 的队尾
+//! 准入 64 个登记，再按准入次序全部离开。
 
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
-use phantasm::vll::{AccessIndices, BUCKET_BITS, Mode, SortKey, Vll};
+use phantasm::vll::{AccessIndices, Mode, SortKey, Vll};
 
+const BUCKET_BITS: u32 = 16;
 const OUTSTANDING: usize = 64;
 const SAMPLES: usize = 4096;
 const MEASUREMENT: Duration = Duration::from_millis(500);

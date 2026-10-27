@@ -18,19 +18,18 @@ use slab::Slab;
 use smallvec::{SmallVec, smallvec};
 
 use super::clock::Clock;
-use super::message::{OwnedOperations, Report, Request, Verdict};
+use super::message::{OwnedOperations, PopReply, Report, Request, Verdict};
 use crate::engine::deferred_wakers::DeferredWakers;
 use crate::engine::observe::Observer;
 use crate::engine::operation::{Operation, Outcome, OwnedOutcomes, popped_outcomes};
 use crate::engine::routing::Split;
-use crate::engine::shard::{PopReply, WaiterId};
+use crate::engine::shard::WaiterId;
 use crate::engine::unit::Operations;
 use crate::engine::unit_address::UnitAddress;
 use crate::runtime::cores::CoreId;
 use crate::vll::{RegistrationId, SortKey};
 
 const UNIT_OUTLIVES_HANDLE: &str = "句柄完成或析构之前，它的待定单元一直在协调者的表里";
-const REJECTION_IMPLIES_MULTI_CORE: &str = "拒绝只出现在多核部署里，站点随报告交来时钟";
 
 /// 本核的待定单元，按单元地址存取。
 pub(super) struct Coordinator {
@@ -198,7 +197,7 @@ impl Admission {
         &mut self,
         from: CoreId,
         verdict: Verdict,
-        clock: Option<&mut Clock>,
+        clock: &mut Clock,
         requests: &mut Requests,
     ) {
         let index = position(&self.split, from);
@@ -230,7 +229,6 @@ impl Admission {
                 conflict,
                 operations,
             } => {
-                let clock = clock.expect(REJECTION_IMPLIES_MULTI_CORE);
                 clock.observe(conflict);
                 if conflict > self.key {
                     self.restart(index, operations, clock, requests);
@@ -339,7 +337,7 @@ impl PendingUnit {
         matches!(self.attachment, Attachment::Detached) && self.replies_due() == 0
     }
 
-    fn accept(&mut self, from: CoreId, report: Report, clock: Option<&mut Clock>) -> Step {
+    fn accept(&mut self, from: CoreId, report: Report, clock: &mut Clock) -> Step {
         let mut step = Step::default();
         match (&mut self.phase, report) {
             (Phase::Gathering(gathering), Report::Executed(outcomes)) => {
@@ -404,7 +402,7 @@ impl PendingUnit {
             ) => {
                 self.settle(smallvec![Outcome::PopFront(Ok(None))], &mut step.wakers);
             }
-            _ => debug_assert!(false, "报告只交给阶段在等它的待定单元"),
+            _ => unreachable!("报告只交给阶段在等它的待定单元"),
         }
         step
     }
@@ -569,20 +567,17 @@ impl Coordinator {
         unit
     }
 
-    /// 参与者交来的报告，按阶段走一步；`clock` 是多核部署的时钟，拒绝开启新一轮时要用。待回复
-    /// 到齐之前待定单元不会回收，过时的授予又先于取代它的裁决到达，所以报告总能找到它。
+    /// 参与者交来的报告，按阶段走一步；拒绝开启新一轮时取 `clock` 的新排序键。待回复到齐之前
+    /// 待定单元不会回收，过时的授予又先于取代它的裁决到达，所以报告总能找到它。
     pub(super) fn accept(
         &mut self,
         from: CoreId,
         unit: UnitAddress,
         report: Report,
-        clock: Option<&mut Clock>,
+        clock: &mut Clock,
     ) -> Step {
         self.transition(unit, |pending| pending.accept(from, report, clock))
-            .unwrap_or_else(|| {
-                debug_assert!(false, "待回复到齐之前待定单元不会回收");
-                Step::default()
-            })
+            .expect("待回复到齐之前待定单元不会回收")
     }
 
     /// 结果已定时取走结果，待定单元脱离句柄；否则留下 `waker`，换下的 waker 留到借用之外析构。
@@ -663,9 +658,9 @@ mod tests {
     use crate::engine::deferred_wakers::DeferredWakers;
     use crate::engine::operation::{Outcome, OwnedOutcomes};
     use crate::engine::routing::{Split, key_on};
-    use crate::engine::shard::{BlockingPopKey, PopReply, Shard, WaiterId};
+    use crate::engine::shard::{BlockingPopKey, PopOutcome, Shard, WaiterId};
     use crate::engine::site::clock::{Clock, ManualClock};
-    use crate::engine::site::message::{OwnedOperations, Report, Request, Verdict};
+    use crate::engine::site::message::{OwnedOperations, PopReply, Report, Request, Verdict};
     use crate::engine::unit_address::UnitAddress;
     use crate::runtime::cores::CoreId;
     use crate::runtime::testing::Flag;
@@ -676,12 +671,17 @@ mod tests {
 
     fn waiter_id() -> WaiterId {
         let mut shard = Shard::new();
-        let PopReply::Enqueued(id) =
+        let PopOutcome::Enqueued(id, ()) =
             shard.pop_front_or_wait(BlockingPopKey::Borrowed(b"list"), || ())
         else {
             panic!("空列表入队等待者")
         };
         id
+    }
+
+    /// 本核的时钟：这些测试里的报告不会开启新一轮，从不取排序键。
+    fn clock() -> Clock {
+        Clock::new(HERE, 2, Rc::new(ManualClock::default()))
     }
 
     /// 这些测试里一步交回的请求至多一条，只会是取消：给出它发往的 shard 与等待者编号。
@@ -718,6 +718,7 @@ mod tests {
     #[test]
     fn a_cancel_requested_before_the_waiter_id_is_forwarded_when_it_arrives() {
         let mut coordinator = Coordinator::new(HERE);
+        let mut clock = clock();
         let unit = coordinator.insert_pop_requested(SHARD);
         let flag = flagged(&mut coordinator, unit);
 
@@ -726,7 +727,7 @@ mod tests {
         assert_eq!(cancel_of(&requests), None, "编号未到，只记下意图");
         let id = waiter_id();
         let Step { wakers, requests } =
-            coordinator.accept(SHARD, unit, Report::Pop(PopReply::Enqueued(id)), None);
+            coordinator.accept(SHARD, unit, Report::Pop(PopReply::Enqueued(id)), &mut clock);
         assert_eq!(
             cancel_of(&requests),
             Some((SHARD, id)),
@@ -740,7 +741,8 @@ mod tests {
         assert_eq!(cancel_of(&requests), None, "取消只转发一次");
 
         let flag = flagged(&mut coordinator, unit);
-        let Step { wakers, requests } = coordinator.accept(SHARD, unit, Report::Cancelled, None);
+        let Step { wakers, requests } =
+            coordinator.accept(SHARD, unit, Report::Cancelled, &mut clock);
         assert_eq!(cancel_of(&requests), None);
         apply(wakers);
         assert!(flag.is_set(), "结果定下时唤醒句柄");
@@ -754,6 +756,7 @@ mod tests {
     #[test]
     fn a_detached_unit_never_wakes_and_is_reclaimed_once_no_replies_are_due() {
         let mut coordinator = Coordinator::new(HERE);
+        let mut clock = clock();
         let unit = coordinator.insert_pop_requested(SHARD);
         let flag = flagged(&mut coordinator, unit);
 
@@ -765,7 +768,7 @@ mod tests {
 
         let id = waiter_id();
         let Step { wakers, requests } =
-            coordinator.accept(SHARD, unit, Report::Pop(PopReply::Enqueued(id)), None);
+            coordinator.accept(SHARD, unit, Report::Pop(PopReply::Enqueued(id)), &mut clock);
         assert_eq!(cancel_of(&requests), Some((SHARD, id)));
         assert!(wakers.is_empty(), "脱离句柄的待定单元不唤醒");
         assert!(!coordinator.is_empty(), "等交接或取消的回复");
@@ -774,7 +777,7 @@ mod tests {
             SHARD,
             unit,
             Report::HandedOff(Bytes::from_static(b"a")),
-            None,
+            &mut clock,
         );
         assert!(wakers.is_empty() && requests.is_empty());
         assert!(coordinator.is_empty(), "结果已定、没有待回复，随即回收");
@@ -783,12 +786,13 @@ mod tests {
     #[test]
     fn a_ready_unit_is_reclaimed_as_soon_as_it_is_detached() {
         let mut coordinator = Coordinator::new(HERE);
+        let mut clock = clock();
         let unit = coordinator.insert_pop_requested(SHARD);
         let Step { wakers, requests } = coordinator.accept(
             SHARD,
             unit,
             Report::Pop(PopReply::Popped(Ok(Bytes::from_static(b"a")))),
-            None,
+            &mut clock,
         );
         assert!(wakers.is_empty() && requests.is_empty());
         assert!(!coordinator.is_waiter(unit), "当场弹出不入队等待者");
@@ -886,12 +890,9 @@ mod tests {
         /// `shard` 交来报告，返回这一步发出的请求；结果定下时没有 waker 可唤醒。
         #[track_caller]
         fn report(&mut self, shard: usize, report: Report) -> Vec<(usize, Sent)> {
-            let Step { wakers, requests } = self.coordinator.accept(
-                CoreId::new(shard),
-                self.unit,
-                report,
-                Some(&mut self.clock),
-            );
+            let Step { wakers, requests } =
+                self.coordinator
+                    .accept(CoreId::new(shard), self.unit, report, &mut self.clock);
             apply(wakers);
             sent(&requests)
         }

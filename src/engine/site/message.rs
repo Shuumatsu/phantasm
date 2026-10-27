@@ -21,8 +21,8 @@
 use bytes::Bytes;
 use smallvec::SmallVec;
 
-use crate::engine::operation::{OwnedOperation, OwnedOutcomes};
-use crate::engine::shard::{PopReply, WaiterId};
+use crate::engine::operation::{OwnedOperation, OwnedOutcomes, WrongType};
+use crate::engine::shard::WaiterId;
 use crate::engine::unit_address::UnitAddress;
 #[cfg(test)]
 use crate::engine::unit_address::UnitTag;
@@ -87,6 +87,14 @@ pub(super) enum Report {
     Cancelled,
     /// 交接给等待者的元素，参与者在交接时送出。
     HandedOff(Bytes),
+}
+
+/// 参与者对阻塞弹出的报告：shard 上的结果去掉等待者本身，协调者只需要编号。
+pub(super) enum PopReply {
+    /// 弹出的元素，或者键不是列表；没有入队等待者。
+    Popped(Result<Bytes, WrongType>),
+    /// 入队了等待者，结果留到交接或取消。
+    Enqueued(WaiterId),
 }
 
 /// 部分准入的裁决。`reads` 只在部分只读时为 `Some`：授予时执行的全部读的结果，按调用顺序。

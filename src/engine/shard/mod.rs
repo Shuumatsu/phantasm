@@ -12,18 +12,19 @@ use store::KeyValueStore;
 use waiters::ListWaiters;
 pub(in crate::engine) use waiters::{Handoff, WaiterId};
 
-/// 等待者 `T` 对 shard 不透明，只在等待结束时交还：随交接，或作为取消的结果。
+/// 等待者 `T` 对 shard 不透明：入队时连同编号交还一份，等待结束时随交接或作为取消的结果交还。
 #[derive(Debug)]
 pub(in crate::engine) struct Shard<T> {
     store: KeyValueStore,
     waiters: ListWaiters<T>,
 }
 
-pub(in crate::engine) enum PopReply {
+/// 阻塞弹出在 shard 上的结果。
+pub(in crate::engine) enum PopOutcome<T> {
     /// 弹出的元素，或者键不是列表；没有入队等待者。
     Popped(Result<Bytes, WrongType>),
-    /// 入队了等待者，结果留到交接或取消。
-    Enqueued(WaiterId),
+    /// 入队了等待者：它的编号与等待者本身，结果留到交接或取消。
+    Enqueued(WaiterId, T),
 }
 
 /// 阻塞弹出的键：借来的键到入队等待者时才拷贝；拥有的键入队时直接移入。
@@ -111,16 +112,23 @@ impl<T> Shard<T> {
     }
 
     /// 判空与入队等待者在同一步，所以此后新建的列表交接时，这个等待者已在队列里，按入队先后得到
-    /// 元素。`waiter` 只在入队时调用，给出入队的等待者。弹出不会新建列表，所以没有交接。
+    /// 元素。`waiter` 只在入队时调用，给出入队的等待者，入队时连同编号一起交还，调用方不必另行
+    /// 记下它。弹出不会新建列表，所以没有交接。
     pub(in crate::engine) fn pop_front_or_wait(
         &mut self,
         key: BlockingPopKey<'_>,
         waiter: impl FnOnce() -> T,
-    ) -> PopReply {
+    ) -> PopOutcome<T>
+    where
+        T: Copy,
+    {
         match self.store.pop_front(key.as_bytes()) {
-            Ok(None) => PopReply::Enqueued(self.waiters.enqueue(key.into_owned(), waiter())),
-            Ok(Some(element)) => PopReply::Popped(Ok(element)),
-            Err(error) => PopReply::Popped(Err(error)),
+            Ok(None) => {
+                let waiter = waiter();
+                PopOutcome::Enqueued(self.waiters.enqueue(key.into_owned(), waiter), waiter)
+            }
+            Ok(Some(element)) => PopOutcome::Popped(Ok(element)),
+            Err(error) => PopOutcome::Popped(Err(error)),
         }
     }
 
@@ -143,7 +151,7 @@ mod tests {
     use bytes::Bytes;
     use proptest::prelude::*;
 
-    use super::{BlockingPopKey, Handoff, PopReply, Shard, WaiterId};
+    use super::{BlockingPopKey, Handoff, PopOutcome, Shard, WaiterId};
     use crate::engine::operation::{Elements, Operation, Outcome, WrongType};
 
     fn push(shard: &mut Shard<u32>, key: &[u8], elements: &[&[u8]]) {
@@ -169,7 +177,7 @@ mod tests {
         push(&mut shard, b"list", &[b"a"]);
         assert!(matches!(
             pop_or_wait(&mut shard, b"list"),
-            PopReply::Popped(Ok(element)) if element == "a"
+            PopOutcome::Popped(Ok(element)) if element == "a"
         ));
         shard.execute(Operation::Set {
             key: b"string",
@@ -177,7 +185,7 @@ mod tests {
         });
         assert!(matches!(
             pop_or_wait(&mut shard, b"string"),
-            PopReply::Popped(Err(WrongType))
+            PopOutcome::Popped(Err(WrongType))
         ));
         assert_eq!(
             calls.get(),
@@ -185,10 +193,11 @@ mod tests {
             "当场弹出或键不是列表时不入队，也就不给出等待者"
         );
 
-        let PopReply::Enqueued(id) = pop_or_wait(&mut shard, b"list") else {
+        let PopOutcome::Enqueued(id, waiter) = pop_or_wait(&mut shard, b"list") else {
             panic!("空列表入队等待者")
         };
         assert_eq!(calls.get(), 1, "入队时恰好给出一次等待者");
+        assert_eq!(waiter, 7, "入队时交还等待者");
         assert_eq!(shard.cancel(id), Some(7));
     }
 
@@ -248,14 +257,14 @@ mod tests {
                         match model.lists.entry(key).or_default().pop_front() {
                             Some(expected) => prop_assert!(matches!(
                                 reply,
-                                PopReply::Popped(Ok(element)) if element == expected
+                                PopOutcome::Popped(Ok(element)) if element == expected
                             )),
                             None => match reply {
-                                PopReply::Enqueued(id) => {
+                                PopOutcome::Enqueued(id, _) => {
                                     model.queues.entry(key).or_default().push_back(waiter);
                                     issued.push((id, key, waiter));
                                 }
-                                PopReply::Popped(_) => prop_assert!(false, "空列表上应当入队等待者"),
+                                PopOutcome::Popped(_) => prop_assert!(false, "空列表上应当入队等待者"),
                             },
                         }
                     }

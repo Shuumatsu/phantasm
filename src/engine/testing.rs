@@ -19,7 +19,7 @@ pub(crate) use super::routing::key_on;
 use super::site::ManualClock;
 pub(crate) use super::site::{MessageKind, Observed};
 pub(crate) use super::unit_address::UnitTag;
-use super::{Elements, Engine, Handle, Message, Outcomes, Submitted, Unit, WrongType};
+use super::{BUCKET_BITS, Elements, Engine, Handle, Message, Outcomes, Submitted, Unit, WrongType};
 use crate::runtime::cores::CoreId;
 use crate::runtime::mailbox::InProcessNetwork;
 use crate::runtime::testing::Flag;
@@ -32,8 +32,13 @@ pub(crate) struct Cores {
 }
 
 impl Cores {
-    /// 各核的物理时钟都从 0 起，由测试拨动。
+    /// 各核的物理时钟都从 0 起，由测试拨动；VLL 取部署的桶数。
     pub(crate) fn new(count: usize) -> Self {
+        Self::with_bucket_bits(count, BUCKET_BITS)
+    }
+
+    /// 同 [`Self::new`]，各核的 VLL 有 `2^bucket_bits` 个桶：桶少时不同的键常常落进同一个桶。
+    pub(crate) fn with_bucket_bits(count: usize, bucket_bits: u32) -> Self {
         let network = InProcessNetwork::new(count);
         let clocks: Box<[Rc<ManualClock>]> = (0..count)
             .map(|_| Rc::new(ManualClock::default()))
@@ -41,22 +46,13 @@ impl Cores {
         let engines = clocks
             .iter()
             .enumerate()
-            .map(|(core, clock)| engine_with(&network, core, Rc::clone(clock)))
+            .map(|(core, clock)| engine_with(&network, core, Rc::clone(clock), bucket_bits))
             .collect();
         Self {
             network,
             clocks,
             engines,
         }
-    }
-
-    /// 同 [`Self::new`]，各核的 VLL 有 `2^bucket_bits` 个桶：桶少时不同的键常常落进同一个桶。
-    pub(crate) fn with_bucket_bits(count: usize, bucket_bits: u32) -> Self {
-        let cores = Self::new(count);
-        for engine in &cores.engines {
-            engine.use_bucket_bits(bucket_bits);
-        }
-        cores
     }
 
     pub(crate) fn count(&self) -> usize {
@@ -131,18 +127,23 @@ impl Cores {
     }
 }
 
-/// `network` 上 `core` 号核的 engine，物理时钟从 0 起。
+/// `network` 上 `core` 号核的 engine，物理时钟从 0 起，VLL 取部署的桶数。
 pub(crate) fn engine_on(network: &Rc<InProcessNetwork<Message>>, core: usize) -> Engine {
-    engine_with(network, core, Rc::new(ManualClock::default()))
+    engine_with(network, core, Rc::new(ManualClock::default()), BUCKET_BITS)
 }
 
-/// `network` 上 `core` 号核的 engine，物理时钟取 `clock`。
+/// `network` 上 `core` 号核的 engine，物理时钟取 `clock`，VLL 有 `2^bucket_bits` 个桶。
 fn engine_with(
     network: &Rc<InProcessNetwork<Message>>,
     core: usize,
     clock: Rc<ManualClock>,
+    bucket_bits: u32,
 ) -> Engine {
-    Engine::with_mailbox(Rc::new(network.mailbox(CoreId::new(core))), clock)
+    Engine::with_mailbox(
+        Rc::new(network.mailbox(CoreId::new(core))),
+        clock,
+        bucket_bits,
+    )
 }
 
 /// 把 `from` 发往 `to` 的下一条消息交给 `to` 号核的 `engine`，再检查它的 VLL 不变量：不变量

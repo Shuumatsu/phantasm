@@ -7,13 +7,15 @@
 //! 每个入口返回之前按次序处理本核的队列，直到队列为空：处理一条消息时再发往本核的消息排在
 //! 队尾，不递归处理。所以入口之间本核的队列总是空的。
 //!
-//! 多核部署时站点持有本 shard 的 VLL 与本核的排序键时钟。单核部署不分配两者：单元的键都在本核，
-//! 也没有别的核的单元登记，所以单元都当场准入。
+//! 站点持有本 shard 的 VLL 与本核的排序键时钟。单核是核数为 1 的部署，经同一结构运行，VLL 恒空：
+//! 键都路由到本核，VLL 为空时单元都当场准入，阻塞弹出都当场弹出或入队等待者，协调者只会发出不经
+//! VLL 的取消，所以 VLL 从不出现登记。单核因此从不取排序键，消息也都发往本核，不经邮箱。
 
 mod clock;
 mod coordinator;
 mod message;
 mod participant;
+mod single_core;
 
 use std::collections::VecDeque;
 use std::rc::Rc;
@@ -23,26 +25,30 @@ use bytes::Bytes;
 
 use super::deferred_wakers::DeferredWakers;
 use super::observe::Observer;
-use super::operation::{Operation, Outcome, OwnedOutcomes, popped_outcomes};
+use super::operation::{Operation, Outcome, OwnedOutcomes};
 use super::routing::{Split, shard_of};
-use super::shard::{BlockingPopKey, PopReply, Shard};
+use super::shard::Shard;
 use super::unit::Operations;
 use super::unit_address::UnitAddress;
 use crate::runtime::cores::CoreId;
 use crate::runtime::mailbox::Mailbox;
-use crate::vll::{self, Vll};
+use crate::vll::Vll;
 use clock::Clock;
 #[cfg(test)]
 pub(in crate::engine) use clock::ManualClock;
 pub use clock::{MonotonicClock, PhysicalClock};
 use coordinator::{Coordinator, Step};
 pub use message::Message;
-use message::{Body, Report, Request};
+use message::{Body, Request};
 #[cfg(test)]
 pub(crate) use message::{MessageKind, Observed};
 use participant::{Participant, Registration, Reports, accessing, conflict, popping};
+use single_core::{NeverRead, NoPeers};
 
-/// 本核的 shard、协调者、观察者与本核的队列；多核部署时还有核数、通往别的核的邮箱、VLL 与
+/// 部署缺省的桶数：每个 shard 的 VLL 取 2^16 = 65,536 个桶，限定假冲突的概率与计数占用的内存。
+pub const BUCKET_BITS: u32 = 16;
+
+/// 本核的 shard、协调者、观察者与本核的队列，核数与通往别的核的邮箱，本 shard 的 VLL 与本核的
 /// 时钟。shard 上的等待者是单元地址。
 pub(in crate::engine) struct Site {
     shard: Shard<UnitAddress>,
@@ -50,11 +56,7 @@ pub(in crate::engine) struct Site {
     observer: Observer,
     /// 本核的队列：发往本核、还没处理的消息，按发出的次序。
     deliveries: VecDeque<Body>,
-    multi_core: Option<MultiCore>,
-}
-
-/// 多核部署：核数（含本核）把键路由到所属的 shard，发往别的核的请求与报告都经邮箱。
-struct MultiCore {
+    /// 核数（含本核），取自邮箱：键据此路由到所属的 shard。
     cores: usize,
     mailbox: Rc<dyn Mailbox<Message>>,
     /// 本 shard 在途的登记。
@@ -71,25 +73,18 @@ pub(in crate::engine) enum PopOrPending {
     Pending(UnitAddress),
 }
 
-const REMOTE_IMPLIES_MULTI_CORE: &str = "远端的部分、等待者与消息只出现在多核部署里";
-const ADMISSION_IMPLIES_MULTI_CORE: &str =
-    "单核部署的单元都当场准入，取消之外的请求只出现在多核部署里";
-
 impl Site {
+    /// 单核：只有本核，VLL 恒空，只取一个桶。
     pub(in crate::engine) fn new() -> Self {
-        Self {
-            shard: Shard::new(),
-            coordinator: Coordinator::new(CoreId::new(0)),
-            observer: Observer::new(CoreId::new(0)),
-            deliveries: VecDeque::new(),
-            multi_core: None,
-        }
+        Self::with_mailbox(Rc::new(NoPeers), Rc::new(NeverRead), 0)
     }
 
-    /// 多核部署中的一个核：核号与核数取自邮箱，排序键的物理时间取自 `physical`。
+    /// `mailbox` 所属的核：核号与核数取自邮箱，排序键的物理时间取自 `physical`，本 shard 的 VLL
+    /// 有 `2^bucket_bits` 个桶。
     pub(in crate::engine) fn with_mailbox(
         mailbox: Rc<dyn Mailbox<Message>>,
         physical: Rc<dyn PhysicalClock>,
+        bucket_bits: u32,
     ) -> Self {
         let (here, cores) = (mailbox.core(), mailbox.cores());
         Self {
@@ -97,13 +92,11 @@ impl Site {
             coordinator: Coordinator::new(here),
             observer: Observer::new(here),
             deliveries: VecDeque::new(),
-            multi_core: Some(MultiCore {
-                cores,
-                mailbox,
-                vll: Vll::new(vll::BUCKET_BITS),
-                clock: Clock::new(here, cores, physical),
-                sweep_waker: None,
-            }),
+            cores,
+            mailbox,
+            vll: Vll::new(bucket_bits),
+            clock: Clock::new(here, cores, physical),
+            sweep_waker: None,
         }
     }
 
@@ -128,29 +121,25 @@ impl Site {
         remaining: impl IntoIterator<Item = Operation<'k>>,
     ) -> DeferredWakers {
         let ((), wakers) = self.enter(|site, _| {
-            for operation in remaining {
-                site.shard.execute(operation);
-            }
-            let mut reports = Reports::new();
-            participant::finish(&mut site.shard, &site.observer, &mut reports);
+            let reports = site.participant().run_remaining(remaining);
             site.send_reports(reports);
         });
         wakers
     }
 
-    /// 单元当场准入：键都在本核，并且本 shard 的 VLL 为空或与在途的登记都不冲突。单核部署总是
-    /// 当场准入。
+    /// 单元当场准入：键都在本核，并且本 shard 的 VLL 为空或与在途的登记都不冲突。
     #[inline(always)]
     pub(in crate::engine) fn admits_locally(&self, operations: &Operations<'_>) -> bool {
-        let Some(multi_core) = &self.multi_core else {
+        // 只有一个 shard 时键都在本核，VLL 恒空（见模块文档）：不必散列键，也不必探测。
+        if self.cores == 1 {
             return true;
-        };
+        }
         let here = self.coordinator.here();
         operations
             .iter()
-            .all(|operation| shard_of(operation.key(), multi_core.cores) == here)
+            .all(|operation| shard_of(operation.key(), self.cores) == here)
             // 探测只拿到各操作的副本，拿不到 `Operations` 的地址：它才能留在寄存器里。
-            && conflict(&multi_core.vll, || operations.iter().map(accessing)).is_none()
+            && conflict(&self.vll, || operations.iter().map(accessing)).is_none()
     }
 
     /// 单元不能当场准入：拆分之后交给协调者，由协调者按部分数决定协议，发出的请求经本核的队列或
@@ -159,20 +148,12 @@ impl Site {
         &mut self,
         operations: Operations<'_>,
     ) -> (UnitAddress, DeferredWakers) {
-        let cores = self
-            .multi_core
-            .as_ref()
-            .expect(ADMISSION_IMPLIES_MULTI_CORE)
-            .cores;
         // `Split::route` 重算 `admits_locally` 算过的散列：只发生在冷路径上，开销远小于跨核往返。
-        let split = Split::route(&operations, cores);
+        let split = Split::route(&operations, self.cores);
         self.enter(|site, wakers| {
-            let clock = &mut site
-                .multi_core
-                .as_mut()
-                .expect(ADMISSION_IMPLIES_MULTI_CORE)
-                .clock;
-            let (unit, step) = site.coordinator.insert_unit(split, &operations, clock);
+            let (unit, step) = site
+                .coordinator
+                .insert_unit(split, &operations, &mut site.clock);
             site.follow(unit, step, wakers);
             unit
         })
@@ -186,35 +167,18 @@ impl Site {
     ) -> (PopOrPending, DeferredWakers) {
         self.enter(|site, wakers| {
             let here = site.coordinator.here();
-            if let Some(multi_core) = &site.multi_core {
-                let shard = shard_of(key, multi_core.cores);
-                if shard != here || conflict(&multi_core.vll, || [popping(key)]).is_some() {
-                    let key = Bytes::copy_from_slice(key);
-                    let (unit, step) = site.coordinator.request_pop(shard, key);
-                    site.follow(unit, step, wakers);
-                    return PopOrPending::Pending(unit);
-                }
+            let shard = shard_of(key, site.cores);
+            if shard != here || conflict(&site.vll, || [popping(key)]).is_some() {
+                let key = Bytes::copy_from_slice(key);
+                let (unit, step) = site.coordinator.request_pop(shard, key);
+                site.follow(unit, step, wakers);
+                return PopOrPending::Pending(unit);
             }
-            let mut inserted = None;
-            let reply = site
-                .shard
-                .pop_front_or_wait(BlockingPopKey::Borrowed(key), || {
-                    let unit = site.coordinator.insert_pop_requested(here);
-                    inserted = Some(unit);
-                    unit
-                });
-            let id = match reply {
-                PopReply::Popped(popped) => {
-                    site.observer.popped(inserted);
-                    return PopOrPending::Popped(popped_outcomes(popped));
-                }
-                PopReply::Enqueued(id) => id,
-            };
-            let unit = inserted.expect("入队等待者时插入了待定单元");
-            site.observer.enqueued(unit);
-            let report = Report::Pop(PopReply::Enqueued(id));
-            site.send(here, Body::Report { unit, report });
-            PopOrPending::Pending(unit)
+            let (participant, coordinator) = site.split();
+            let (popped_or_pending, reports) =
+                participant.pop_locally(key, || coordinator.insert_pop_requested(here));
+            site.send_reports(reports);
+            popped_or_pending
         })
     }
 
@@ -259,12 +223,8 @@ impl Site {
         wakers
     }
 
-    /// 扫描本 shard 的 VLL：授予离开之后变得可授予的排队登记，在同一步处理完。单核部署没有
-    /// VLL，什么也不做。
+    /// 扫描本 shard 的 VLL：授予离开之后变得可授予的排队登记，在同一步处理完。
     pub(in crate::engine) fn sweep(&mut self) -> DeferredWakers {
-        if self.multi_core.is_none() {
-            return DeferredWakers::default();
-        }
         let ((), wakers) = self.enter(|site, _| {
             let reports = site.participant().sweep();
             site.send_reports(reports);
@@ -273,17 +233,14 @@ impl Site {
     }
 
     /// 本 shard 需要扫描时就绪：最近一次离开之后仍有排队的登记，并且此后没有扫描过。否则留下
-    /// `waker`，入口返回之前需要扫描时唤醒它；换下的 waker 留到借用之外析构。单核部署从不就绪。
+    /// `waker`，入口返回之前需要扫描时唤醒它；换下的 waker 留到借用之外析构。
     pub(in crate::engine) fn poll_sweep_needed(
         &mut self,
         waker: &Waker,
     ) -> (Poll<()>, DeferredWakers) {
         let mut wakers = DeferredWakers::default();
-        let Some(multi_core) = &mut self.multi_core else {
-            return (Poll::Pending, wakers);
-        };
-        let registered = &mut multi_core.sweep_waker;
-        if multi_core.vll.needs_sweep() {
+        let registered = &mut self.sweep_waker;
+        if self.vll.needs_sweep() {
             wakers.drop_later(registered.take());
             return (Poll::Ready(()), wakers);
         }
@@ -315,10 +272,8 @@ impl Site {
         while let Some(body) = self.deliveries.pop_front() {
             self.handle(here, body, wakers);
         }
-        if let Some(multi_core) = &mut self.multi_core
-            && multi_core.vll.needs_sweep()
-        {
-            wakers.wake_later(multi_core.sweep_waker.take());
+        if self.vll.needs_sweep() {
+            wakers.wake_later(self.sweep_waker.take());
         }
     }
 
@@ -330,11 +285,7 @@ impl Site {
                 self.serve(unit, request);
             }
             Body::Report { unit, report } => {
-                let clock = self
-                    .multi_core
-                    .as_mut()
-                    .map(|multi_core| &mut multi_core.clock);
-                let step = self.coordinator.accept(from, unit, report, clock);
+                let step = self.coordinator.accept(from, unit, report, &mut self.clock);
                 self.follow(unit, step, wakers);
             }
         }
@@ -342,40 +293,34 @@ impl Site {
 
     /// 参与者一侧：请求经 VLL 准入，报告发回单元的协调者。取消只动等待者，不经 VLL。
     fn serve(&mut self, unit: UnitAddress, request: Request) {
+        let participant = self.participant();
         let reports = match request {
-            Request::Execute(operations) => self.participant().execute(unit, operations),
-            Request::PopOrWait { key } => self.participant().pop_or_wait(unit, key),
-            Request::Admit { key, operations } => self.participant().admit(unit, key, operations),
-            Request::Readmit { registration, key } => self.participant().readmit(registration, key),
-            Request::Proceed(registration) => self.participant().proceed(registration),
-            Request::Depart(registration) => self.participant().depart(registration),
-            Request::Cancel(id) => {
-                // 取消落空时交接的 `HandedOff` 已经先发出，不回复。
-                let Some(cancelled) = self.shard.cancel(id) else {
-                    self.observer.cancel_missed(unit);
-                    return;
-                };
-                debug_assert_eq!(cancelled, unit, "等待者编号指向发出取消的单元");
-                self.observer.cancelled(unit);
-                Reports::from_iter([(unit, Report::Cancelled)])
-            }
+            Request::Execute(operations) => participant.execute(unit, operations),
+            Request::PopOrWait { key } => participant.pop_or_wait(unit, key),
+            Request::Admit { key, operations } => participant.admit(unit, key, operations),
+            Request::Readmit { registration, key } => participant.readmit(registration, key),
+            Request::Proceed(registration) => participant.proceed(registration),
+            Request::Depart(registration) => participant.depart(registration),
+            Request::Cancel(id) => participant.cancel(unit, id),
         };
         self.send_reports(reports);
     }
 
-    /// 本核的参与者，借用 shard、观察者与 VLL、时钟。
+    /// 本核的参与者，借用 shard、VLL、时钟与观察者。
     fn participant(&mut self) -> Participant<'_> {
-        let multi_core = self
-            .multi_core
-            .as_mut()
-            .expect(ADMISSION_IMPLIES_MULTI_CORE);
-        Participant {
-            shard: &mut self.shard,
-            vll: &mut multi_core.vll,
-            clock: &mut multi_core.clock,
-            observer: &self.observer,
-            reports: Reports::new(),
-        }
+        self.split().0
+    }
+
+    /// 参与者与协调者的拆借用：本核的阻塞弹出在参与者入队等待者的同一步，向协调者插入等待者的
+    /// 待定单元。
+    fn split(&mut self) -> (Participant<'_>, &mut Coordinator) {
+        let participant = Participant::new(
+            &mut self.shard,
+            &mut self.vll,
+            &mut self.clock,
+            &self.observer,
+        );
+        (participant, &mut self.coordinator)
     }
 
     /// 参与者的报告按次序发往各自单元的协调者。
@@ -398,11 +343,7 @@ impl Site {
         if to == self.coordinator.here() {
             self.deliveries.push_back(body);
         } else {
-            self.multi_core
-                .as_ref()
-                .expect(REMOTE_IMPLIES_MULTI_CORE)
-                .mailbox
-                .send(to, Message(body));
+            self.mailbox.send(to, Message(body));
         }
     }
 
@@ -411,31 +352,16 @@ impl Site {
         self.deliveries.is_empty()
             && self.coordinator.is_empty()
             && !self.shard.has_waiters()
-            && self
-                .multi_core
-                .as_ref()
-                .is_none_or(|multi_core| multi_core.vll.is_empty())
+            && self.vll.is_empty()
     }
 
     #[cfg(test)]
     pub(in crate::engine) fn check_invariants(&self) {
-        if let Some(multi_core) = &self.multi_core {
-            multi_core.vll.check_invariant();
-        }
+        self.vll.check_invariant();
     }
 
     #[cfg(test)]
     pub(in crate::engine) fn needs_sweep(&self) -> bool {
-        self.multi_core
-            .as_ref()
-            .is_some_and(|multi_core| multi_core.vll.needs_sweep())
-    }
-
-    /// 本 shard 的 VLL 改用 `2^bucket_bits` 个桶，只在还没有登记时调用。
-    #[cfg(test)]
-    pub(in crate::engine) fn use_bucket_bits(&mut self, bucket_bits: u32) {
-        let multi_core = self.multi_core.as_mut().expect("只有多核部署有 VLL");
-        assert!(multi_core.vll.is_empty(), "换用桶数时 VLL 里还没有登记");
-        multi_core.vll = Vll::new(bucket_bits);
+        self.vll.needs_sweep()
     }
 }

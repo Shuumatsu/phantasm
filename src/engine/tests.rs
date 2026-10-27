@@ -102,6 +102,8 @@ fn sweep_around_a_queued_blocking_pop(
 mod local_unit {
     use std::task::Waker;
 
+    use rstest::rstest;
+
     use crate::engine::operation::Operation;
     use crate::engine::testing::{Cores, blocking_pop, flagged, get, poll, popped, ready, unit_of};
     use crate::engine::{Elements, Engine};
@@ -199,9 +201,11 @@ mod local_unit {
         assert_eq!(popped(&mut waiter).as_deref(), Some(&b"a"[..]));
     }
 
-    #[test]
-    fn a_unit_with_every_key_local_sends_nothing() {
-        let cores = Cores::new(2);
+    #[rstest]
+    #[case::single_core(1)]
+    #[case::two_cores(2)]
+    fn a_unit_with_every_key_local_sends_nothing(#[case] count: usize) {
+        let cores = Cores::new(count);
         let engine = cores.engine(0);
         let (key, list) = (cores.key_on(0, "key"), cores.key_on(0, "list"));
         let unit = unit_of(&[
@@ -224,6 +228,7 @@ mod local_unit {
         assert_eq!(popped(&mut waiter), None);
         assert!(cores.network().is_empty(), "键都在本核的单元不发消息");
         assert!(cores.are_quiescent());
+        assert!(!engine.needs_sweep(), "没有登记，也就不需要扫描");
     }
 }
 

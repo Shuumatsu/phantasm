@@ -4,6 +4,8 @@
 //!   排队，获得授予的那一步执行、收尾并离开。
 //! - 多 shard 单元的部分：以协调者的排序键登记，裁决报告给协调者；只读的部分在授予时执行它的读。
 //!   含写的部分在 `Proceed` 时执行、收尾、离开，只读的部分在 `Depart` 时离开。
+//! - 不经 VLL：取消等待者；本核当场准入的单元执行余下的操作并收尾；本核当场准入的阻塞弹出当场
+//!   弹出或入队等待者，入队时与远端一样以 `Pop` 报告交回站点，经本核的队列送达协调者。
 //!
 //! 每次离开可能授予排队的新队首，扫描授予离开之后变得可授予的其余登记：授予的登记按次序在同一步
 //! 处理完（级联）。参与者不发消息，报告按发出的次序以值交回站点。
@@ -14,18 +16,20 @@ use bytes::Bytes;
 use foldhash::fast::FixedState;
 use smallvec::SmallVec;
 
+use super::PopOrPending;
 use super::clock::Clock;
-use super::message::{OwnedOperations, Report, Verdict};
+use super::message::{OwnedOperations, PopReply, Report, Verdict};
 use crate::engine::observe::Observer;
-use crate::engine::operation::{AccessMode, Operation, OwnedOutcomes};
-use crate::engine::shard::{BlockingPopKey, Handoff, PopReply, Shard};
+use crate::engine::operation::{AccessMode, Operation, OwnedOutcomes, popped_outcomes};
+use crate::engine::shard::{BlockingPopKey, Handoff, PopOutcome, Shard, WaiterId};
 use crate::engine::unit_address::UnitAddress;
-use crate::vll::{
-    self, AccessIndices, Admitted, Departed, Mode, RegistrationId, Rejected, SortKey, Vll,
-};
+use crate::vll::{AccessIndices, Admitted, Departed, Mode, RegistrationId, Rejected, SortKey, Vll};
 
 /// VLL 的桶哈希散列整个键，种子与路由不同：路由只散列 hash tag，同一个 tag 下的键仍落进各自的桶。
 const BUCKETS: FixedState = FixedState::with_seed(0x766c_6c5f_6275_636b);
+
+/// 一次扫描至多检查的登记数：限定每轮扫描的代价。
+const SWEEP_BUDGET: usize = 128;
 
 const GRANTED_IS_OUTSTANDING: &str = "授予的登记在途，直到它离开";
 const PARTS_DEPART_ONCE: &str = "只有协调者让部分离开，每个登记恰好一次";
@@ -49,13 +53,14 @@ pub(super) enum Work {
 /// 等待者的协调者。
 pub(super) type Reports = SmallVec<[(UnitAddress, Report); 2]>;
 
-/// 本核的参与者：借用 shard、观察者与多核部署的 VLL、时钟，处理一个请求或一次扫描。
+/// 本核的参与者：借用 shard、VLL、时钟与观察者，处理一个请求、一次扫描或本核单元的一步，报告
+/// 以值交回。
 pub(super) struct Participant<'s> {
-    pub(super) shard: &'s mut Shard<UnitAddress>,
-    pub(super) vll: &'s mut Vll<Registration>,
-    pub(super) clock: &'s mut Clock,
-    pub(super) observer: &'s Observer,
-    pub(super) reports: Reports,
+    shard: &'s mut Shard<UnitAddress>,
+    vll: &'s mut Vll<Registration>,
+    clock: &'s mut Clock,
+    observer: &'s Observer,
+    reports: Reports,
 }
 
 /// 操作在 VLL 里的访问：键的桶哈希与访问模式，`Get` 共享，其余独占。准入以单元的操作为输入：
@@ -97,7 +102,22 @@ fn probe(
     (!vll.probe(&access)).then_some(access)
 }
 
-impl Participant<'_> {
+impl<'s> Participant<'s> {
+    pub(super) fn new(
+        shard: &'s mut Shard<UnitAddress>,
+        vll: &'s mut Vll<Registration>,
+        clock: &'s mut Clock,
+        observer: &'s Observer,
+    ) -> Self {
+        Self {
+            shard,
+            vll,
+            clock,
+            observer,
+            reports: Reports::new(),
+        }
+    }
+
     /// 单 shard 单元：当场准入时执行，否则排队。
     pub(super) fn execute(mut self, unit: UnitAddress, operations: OwnedOperations) -> Reports {
         let accesses = || {
@@ -185,7 +205,7 @@ impl Participant<'_> {
         let unit = *unit;
         let outcomes = execute_all(self.shard, operations);
         self.observer.executed(Some(unit));
-        finish(self.shard, self.observer, &mut self.reports);
+        self.finish();
         let departed = self.depart_part(registration);
         self.reports.push((unit, Report::Executed(outcomes)));
         self.cascade(departed.granted);
@@ -201,9 +221,58 @@ impl Participant<'_> {
 
     /// 扫描：授予离开之后变得可授予、却不是队首的排队登记，再级联。
     pub(super) fn sweep(mut self) -> Reports {
-        let granted = self.vll.sweep(vll::SWEEP_BUDGET);
+        let granted = self.vll.sweep(SWEEP_BUDGET);
         self.cascade(granted);
         self.reports
+    }
+
+    /// 取消等待者，只动等待者，不经 VLL。落空时不回复：交接的 `HandedOff` 已经先发出。
+    pub(super) fn cancel(mut self, unit: UnitAddress, id: WaiterId) -> Reports {
+        match self.shard.cancel(id) {
+            Some(cancelled) => {
+                debug_assert_eq!(cancelled, unit, "等待者编号指向发出取消的单元");
+                self.observer.cancelled(unit);
+                self.reports.push((unit, Report::Cancelled));
+            }
+            None => self.observer.cancel_missed(unit),
+        }
+        self.reports
+    }
+
+    /// 本核当场准入的单元执行余下的操作，再收尾。
+    pub(super) fn run_remaining<'k>(
+        mut self,
+        remaining: impl IntoIterator<Item = Operation<'k>>,
+    ) -> Reports {
+        for operation in remaining {
+            self.shard.execute(operation);
+        }
+        self.finish();
+        self.reports
+    }
+
+    /// 本核当场准入的阻塞弹出：当场弹出，或者在同一步入队等待者。`insert` 只在入队时调用，给出
+    /// 等待者的待定单元。入队的 `Pop` 与远端的报告一样交回站点送达协调者。
+    pub(super) fn pop_locally(
+        mut self,
+        key: &[u8],
+        insert: impl FnOnce() -> UnitAddress,
+    ) -> (PopOrPending, Reports) {
+        match self
+            .shard
+            .pop_front_or_wait(BlockingPopKey::Borrowed(key), insert)
+        {
+            PopOutcome::Popped(popped) => {
+                self.observer.popped(None);
+                (PopOrPending::Popped(popped_outcomes(popped)), self.reports)
+            }
+            PopOutcome::Enqueued(id, unit) => {
+                self.observer.enqueued(unit);
+                self.reports
+                    .push((unit, Report::Pop(PopReply::Enqueued(id))));
+                (PopOrPending::Pending(unit), self.reports)
+            }
+        }
     }
 
     /// 不能当场准入的单 shard 单元以本核的新排序键排队：排序键大于本 shard 见过的一切排序键，
@@ -310,29 +379,35 @@ impl Participant<'_> {
     fn run(&mut self, unit: UnitAddress, operations: &OwnedOperations) {
         let outcomes = execute_all(self.shard, operations);
         self.observer.executed(Some(unit));
-        finish(self.shard, self.observer, &mut self.reports);
+        self.finish();
         self.reports.push((unit, Report::Executed(outcomes)));
     }
 
     /// 阻塞弹出：判空与入队在同一步。弹出不会新建列表，所以没有交接。
     fn pop(&mut self, unit: UnitAddress, key: Bytes) {
-        let reply = self
+        let outcome = self
             .shard
             .pop_front_or_wait(BlockingPopKey::Owned(key), || unit);
-        match &reply {
-            PopReply::Popped(_) => self.observer.popped(Some(unit)),
-            PopReply::Enqueued(_) => self.observer.enqueued(unit),
-        }
+        let reply = match outcome {
+            PopOutcome::Popped(popped) => {
+                self.observer.popped(Some(unit));
+                PopReply::Popped(popped)
+            }
+            PopOutcome::Enqueued(id, _) => {
+                self.observer.enqueued(unit);
+                PopReply::Enqueued(id)
+            }
+        };
         self.reports.push((unit, Report::Pop(reply)));
     }
-}
 
-/// 收尾：shard 把新建的列表交接给等待者，每个交接以 `HandedOff` 报告给等待者的协调者，按交接
-/// 先后排在 `reports` 末尾，先于部分自己的报告发出。
-pub(super) fn finish(shard: &mut Shard<UnitAddress>, observer: &Observer, reports: &mut Reports) {
-    for Handoff { waiter, element } in shard.finish() {
-        observer.handed_off(waiter, &element);
-        reports.push((waiter, Report::HandedOff(element)));
+    /// 收尾：shard 把新建的列表交接给等待者，每个交接以 `HandedOff` 报告给等待者的协调者，按
+    /// 交接先后排在报告末尾，先于部分自己的报告发出。
+    fn finish(&mut self) {
+        for Handoff { waiter, element } in self.shard.finish() {
+            self.observer.handed_off(waiter, &element);
+            self.reports.push((waiter, Report::HandedOff(element)));
+        }
     }
 }
 

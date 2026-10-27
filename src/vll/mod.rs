@@ -36,12 +36,6 @@ use occupancy::{Occupancy, Scratch};
 use queue::Queue;
 pub use queue::RegistrationId;
 
-/// 每个 shard 2^16 = 65,536 个桶：桶数限定假冲突的概率与计数占用的内存。
-pub const BUCKET_BITS: u32 = 16;
-
-/// 一次扫描至多检查的登记数：限定每轮扫描的代价。
-pub const SWEEP_BUDGET: usize = 128;
-
 /// 排序键：登记在队列里的次序。由调用方分配，全局唯一。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SortKey(u64);
@@ -116,7 +110,8 @@ enum Phase {
 }
 
 impl<P> Vll<P> {
-    /// 桶数为 `2^bucket_bits`；`bucket_bits` 至多为 30，访问下标才放得进 `u32`。
+    /// 桶数为 `2^bucket_bits`，由调用方按假冲突的概率与计数占用的内存权衡；`bucket_bits` 至多
+    /// 为 30，访问下标才放得进 `u32`。
     pub fn new(bucket_bits: u32) -> Self {
         let buckets = Buckets::new(bucket_bits);
         Self {

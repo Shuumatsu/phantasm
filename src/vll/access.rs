@@ -124,7 +124,7 @@ mod tests {
     use rstest::rstest;
 
     use super::{AccessIndices, Buckets, Mode, conflict, contenders};
-    use crate::vll::BUCKET_BITS;
+    use crate::vll::tests::BUCKET_BITS;
 
     #[test]
     fn contenders_are_the_indices_that_conflict_under_the_rule() {

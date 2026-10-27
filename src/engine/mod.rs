@@ -5,8 +5,9 @@
 //! - 门面：[`Engine`] 提交单元，返回 [`Submitted`]。当场准入的单元给出 [`Outcomes`]，其余单元
 //!   给出 [`Handle`]。阻塞弹出能当场定下结果时给出结果，否则给出句柄。
 //! - 单元：调用方在 [`Unit`] 上按调用顺序记下单键操作，提交之前不触及 engine。
-//! - 站点（`Site`）：本核的协调者与参与者。两者之间只经站点收发消息：发往本核的排进本核的
-//!   队列，发往别的核的经邮箱。多核部署时站点还持有本 shard 的 VLL 与本核的排序键时钟。
+//! - 站点（`Site`）：本核的协调者与参与者，本 shard 的 VLL 与本核的排序键时钟。协调者与参与者
+//!   之间只经站点收发消息：发往本核的排进本核的队列，发往别的核的经邮箱。单核是核数为 1 的部署，
+//!   经同一结构运行。
 //! - shard：键值存储与阻塞弹出的等待者。等待者的类型是泛型参数，对 shard 不透明。
 //! - 路由：[`shard_of`] 给出键所属的 shard。`Split` 把单元拆分成各 shard 上的部分，结果到齐
 //!   之后排回调用顺序。
@@ -26,8 +27,8 @@
 //!
 //! 每个部分在一次借用之内执行完毕，其间不穿插别的单元。部分执行完毕即收尾：新建的列表交接给
 //! 等待者，之后它的登记才离开。所以单元先追加、再弹出同一列表时，自己先拿到元素。离开可能授予
-//! 排队的新队首；多核部署的扫描任务在 [`Engine::sweep_needed`] 就绪时调用 [`Engine::sweep`]，
-//! 授予其余变得可授予的登记。
+//! 排队的新队首；扫描任务在 [`Engine::sweep_needed`] 就绪时调用 [`Engine::sweep`]，授予其余
+//! 变得可授予的登记。
 //!
 //! # 借用
 //!
@@ -70,7 +71,7 @@ pub use handle::Handle;
 pub use operation::{Elements, WrongType};
 pub use outcomes::Outcomes;
 pub use routing::shard_of;
-pub use site::{Message, MonotonicClock, PhysicalClock};
+pub use site::{BUCKET_BITS, Message, MonotonicClock, PhysicalClock};
 use site::{PopOrPending, Site};
 use unit::Operations;
 pub use unit::Unit;
@@ -85,7 +86,7 @@ pub struct Engine {
 }
 
 impl Engine {
-    /// 单核部署：路由恒为本核，单元都当场准入。
+    /// 单核：核数为 1 的部署，键都在本核，单元都当场准入。
     #[expect(
         clippy::new_without_default,
         reason = "核数为 1 的部署是 `with_mailbox` 的特例，不是缺省值"
@@ -96,11 +97,16 @@ impl Engine {
         }
     }
 
-    /// 多核部署中的一个核：键按 [`shard_of`] 路由，远端 shard 的操作经邮箱往返；核号与核数
-    /// 取自邮箱。排序键的物理时间取自 `clock`，各核的 `clock` 共用一个起点。
-    pub fn with_mailbox(mailbox: Rc<dyn Mailbox<Message>>, clock: Rc<dyn PhysicalClock>) -> Self {
+    /// `mailbox` 所属的核：键按 [`shard_of`] 路由，远端 shard 的操作经邮箱往返；核号与核数
+    /// 取自邮箱。排序键的物理时间取自 `clock`，各核的 `clock` 共用一个起点。本 shard 的 VLL 有
+    /// `2^bucket_bits` 个桶：桶少时不同的键常常落进同一个桶，准入因假冲突更保守。
+    pub fn with_mailbox(
+        mailbox: Rc<dyn Mailbox<Message>>,
+        clock: Rc<dyn PhysicalClock>,
+        bucket_bits: u32,
+    ) -> Self {
         Self {
-            site: RefCell::new(Site::with_mailbox(mailbox, clock)),
+            site: RefCell::new(Site::with_mailbox(mailbox, clock, bucket_bits)),
         }
     }
 
@@ -143,13 +149,13 @@ impl Engine {
     }
 
     /// 扫描本 shard 的 VLL：授予离开之后变得可授予、却不是队首的排队登记，执行其中的单 shard
-    /// 单元。单核部署什么也不做。
+    /// 单元。
     pub fn sweep(&self) {
         deferred_wakers::transition(&self.site, |site| ((), site.sweep()));
     }
 
-    /// 本 shard 需要扫描时就绪：最近一次离开之后仍有排队的登记，并且此后没有扫描过。单核部署
-    /// 从不就绪。每次轮询各借用一次 engine，不跨越 await 持有借用。
+    /// 本 shard 需要扫描时就绪：最近一次离开之后仍有排队的登记，并且此后没有扫描过。每次轮询
+    /// 各借用一次 engine，不跨越 await 持有借用。
     pub fn sweep_needed(&self) -> impl Future<Output = ()> + '_ {
         poll_fn(|context| {
             deferred_wakers::transition(&self.site, |site| site.poll_sweep_needed(context.waker()))
@@ -171,13 +177,6 @@ impl Engine {
     #[cfg(test)]
     pub(crate) fn needs_sweep(&self) -> bool {
         self.site.borrow().needs_sweep()
-    }
-
-    /// 本 shard 的 VLL 改用 `2^bucket_bits` 个桶：桶少时不同的键常常落进同一个桶，准入因假冲突
-    /// 更保守。只在还没有登记时调用。
-    #[cfg(test)]
-    pub(crate) fn use_bucket_bits(&self, bucket_bits: u32) {
-        self.site.borrow_mut().use_bucket_bits(bucket_bits);
     }
 }
 
