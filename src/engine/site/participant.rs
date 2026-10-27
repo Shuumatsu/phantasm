@@ -16,14 +16,10 @@ use smallvec::SmallVec;
 
 use super::clock::Clock;
 use super::message::{OwnedOperations, Report, Verdict};
-use super::unit_address::UnitAddress;
+use crate::engine::observe::Observer;
 use crate::engine::operation::{AccessMode, Operation, OwnedOutcomes};
-#[cfg(test)]
-use crate::engine::shard::PopReply;
-use crate::engine::shard::{BlockingPopKey, Handoff, Shard};
-#[cfg(test)]
-use crate::engine::testing::{self, EventKind};
-use crate::runtime::cores::CoreId;
+use crate::engine::shard::{BlockingPopKey, Handoff, PopReply, Shard};
+use crate::engine::unit_address::UnitAddress;
 use crate::vll::{
     self, AccessIndices, Admitted, Departed, Mode, RegistrationId, Rejected, SortKey, Vll,
 };
@@ -53,12 +49,12 @@ pub(super) enum Work {
 /// 等待者的协调者。
 pub(super) type Reports = SmallVec<[(UnitAddress, Report); 2]>;
 
-/// 本核的参与者：借用 shard 与多核部署的 VLL、时钟，处理一个请求或一次扫描。
+/// 本核的参与者：借用 shard、观察者与多核部署的 VLL、时钟，处理一个请求或一次扫描。
 pub(super) struct Participant<'s> {
     pub(super) shard: &'s mut Shard<UnitAddress>,
     pub(super) vll: &'s mut Vll<Registration>,
     pub(super) clock: &'s mut Clock,
-    pub(super) here: CoreId,
+    pub(super) observer: &'s Observer,
     pub(super) reports: Reports,
 }
 
@@ -162,6 +158,7 @@ impl Participant<'_> {
             payload,
             access,
             granted,
+            ..
         } = self.depart_part(registration);
         self.cascade(granted);
         let Registration {
@@ -187,9 +184,8 @@ impl Participant<'_> {
         };
         let unit = *unit;
         let outcomes = execute_all(self.shard, operations);
-        #[cfg(test)]
-        testing::record(self.here, Some(unit), EventKind::Executed);
-        finish(self.shard, self.here, &mut self.reports);
+        self.observer.executed(Some(unit));
+        finish(self.shard, self.observer, &mut self.reports);
         let departed = self.depart_part(registration);
         self.reports.push((unit, Report::Executed(outcomes)));
         self.cascade(departed.granted);
@@ -259,14 +255,9 @@ impl Participant<'_> {
         let Work::Part(operations) = &registration.work else {
             unreachable!("只有部分报告授予")
         };
-        #[cfg(test)]
-        testing::record(
-            self.here,
-            Some(registration.unit),
-            EventKind::Granted {
-                key: self.vll.key(id).expect(GRANTED_IS_OUTSTANDING),
-            },
-        );
+        let unit = registration.unit;
+        self.observer
+            .granted(unit, self.vll.key(id).expect(GRANTED_IS_OUTSTANDING));
         let read_only = operations
             .iter()
             .all(|operation| operation.as_operation().mode() == AccessMode::Read);
@@ -274,24 +265,14 @@ impl Participant<'_> {
             return None;
         }
         let reads = execute_all(self.shard, operations);
-        #[cfg(test)]
-        testing::record(self.here, Some(registration.unit), EventKind::Executed);
+        self.observer.executed(Some(unit));
         Some(reads)
     }
 
     /// 部分离开，记下 `Departed`。
     fn depart_part(&mut self, registration: RegistrationId) -> Departed<Registration> {
-        #[cfg(test)]
-        let key = self.vll.key(registration);
         let departed = self.vll.depart(registration).expect(PARTS_DEPART_ONCE);
-        #[cfg(test)]
-        testing::record(
-            self.here,
-            Some(departed.payload.unit),
-            EventKind::Departed {
-                key: key.expect(PARTS_DEPART_ONCE),
-            },
-        );
+        self.observer.departed(departed.payload.unit, departed.key);
         departed
     }
 
@@ -328,9 +309,8 @@ impl Participant<'_> {
     /// 单 shard 单元：执行全部操作，收尾，再报告 `Executed`，交接先于它发出。
     fn run(&mut self, unit: UnitAddress, operations: &OwnedOperations) {
         let outcomes = execute_all(self.shard, operations);
-        #[cfg(test)]
-        testing::record(self.here, Some(unit), EventKind::Executed);
-        finish(self.shard, self.here, &mut self.reports);
+        self.observer.executed(Some(unit));
+        finish(self.shard, self.observer, &mut self.reports);
         self.reports.push((unit, Report::Executed(outcomes)));
     }
 
@@ -339,25 +319,19 @@ impl Participant<'_> {
         let reply = self
             .shard
             .pop_front_or_wait(BlockingPopKey::Owned(key), || unit);
-        #[cfg(test)]
-        testing::record(self.here, Some(unit), pop_event(&reply));
+        match &reply {
+            PopReply::Popped(_) => self.observer.popped(Some(unit)),
+            PopReply::Enqueued(_) => self.observer.enqueued(unit),
+        }
         self.reports.push((unit, Report::Pop(reply)));
     }
 }
 
-/// 收尾：`here` 号核的 shard 把新建的列表交接给等待者，每个交接以 `HandedOff` 报告给等待者的
-/// 协调者，按交接先后排在 `reports` 末尾，先于部分自己的报告发出。
-#[cfg_attr(not(test), expect(unused_variables, reason = "核号只用于测试记下事件"))]
-pub(super) fn finish(shard: &mut Shard<UnitAddress>, here: CoreId, reports: &mut Reports) {
+/// 收尾：shard 把新建的列表交接给等待者，每个交接以 `HandedOff` 报告给等待者的协调者，按交接
+/// 先后排在 `reports` 末尾，先于部分自己的报告发出。
+pub(super) fn finish(shard: &mut Shard<UnitAddress>, observer: &Observer, reports: &mut Reports) {
     for Handoff { waiter, element } in shard.finish() {
-        #[cfg(test)]
-        testing::record(
-            here,
-            Some(waiter),
-            EventKind::HandedOff {
-                element: element.clone(),
-            },
-        );
+        observer.handed_off(waiter, &element);
         reports.push((waiter, Report::HandedOff(element)));
     }
 }
@@ -373,13 +347,4 @@ fn execute_all(shard: &mut Shard<UnitAddress>, operations: &OwnedOperations) -> 
         .iter()
         .map(|operation| shard.execute(operation.as_operation()).into_owned())
         .collect()
-}
-
-/// 阻塞弹出在 shard 上的结果对应的事件。
-#[cfg(test)]
-pub(super) fn pop_event(reply: &PopReply) -> EventKind {
-    match reply {
-        PopReply::Popped(_) => EventKind::Popped,
-        PopReply::Enqueued(_) => EventKind::Enqueued,
-    }
 }

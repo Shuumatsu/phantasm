@@ -10,7 +10,7 @@ pub(in crate::engine) struct UnitAddress {
 }
 
 impl UnitAddress {
-    pub(super) fn new(coordinator: CoreId, slot: u32, generation: u32) -> Self {
+    pub(in crate::engine) fn new(coordinator: CoreId, slot: u32, generation: u32) -> Self {
         Self {
             coordinator,
             slot,
@@ -18,15 +18,15 @@ impl UnitAddress {
         }
     }
 
-    pub(super) fn coordinator(self) -> CoreId {
+    pub(in crate::engine) fn coordinator(self) -> CoreId {
         self.coordinator
     }
 
-    pub(super) fn slot(self) -> u32 {
+    pub(in crate::engine) fn slot(self) -> u32 {
         self.slot
     }
 
-    pub(super) fn generation(self) -> u32 {
+    pub(in crate::engine) fn generation(self) -> u32 {
         self.generation
     }
 

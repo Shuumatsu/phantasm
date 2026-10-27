@@ -72,10 +72,11 @@ pub struct Rejected<P> {
     pub conflict: SortKey,
 }
 
-/// 离开的登记交还载荷与访问集：以新的排序键重新准入时不必重新计算访问集。
+/// 离开的登记交还排序键、载荷与访问集：以新的排序键重新准入时不必重新计算访问集。
 #[must_use = "忽略新队首的授予会丢失唤醒"]
 #[derive(Debug)]
 pub struct Departed<P> {
+    pub key: SortKey,
     pub payload: P,
     pub access: AccessIndices,
     /// 由排队转为授予的新队首。
@@ -209,10 +210,10 @@ impl<P> Vll<P> {
     /// 登记离开才能让它变得可授予。
     pub fn depart(&mut self, id: RegistrationId) -> Result<Departed<P>, NotOutstanding> {
         let Registration {
+            key,
             access,
             phase,
             payload,
-            ..
         } = self.registrations.remove(id).ok_or(NotOutstanding)?;
         self.occupancy.release(&access);
         if phase == Phase::Waiting {
@@ -221,6 +222,7 @@ impl<P> Vll<P> {
         let granted = self.grant_waiting_head();
         self.departed_since_sweep = self.waiting > 0;
         Ok(Departed {
+            key,
             payload,
             access,
             granted,

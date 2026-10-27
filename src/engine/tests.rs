@@ -16,18 +16,6 @@ fn remote_list(cores: &Cores) -> String {
     cores.key_on(1, "list")
 }
 
-/// 投递 `from` 发往 `to` 的全部消息，按投递次序返回它们的种类；每次投递之后各核的 VLL 不变量
-/// 都成立。
-#[track_caller]
-fn deliver_kinds(cores: &Cores, from: usize, to: usize) -> Vec<MessageKind> {
-    std::iter::from_fn(|| {
-        let observed = cores.deliver(from, to)?;
-        cores.check_invariants();
-        Some(observed.kind)
-    })
-    .collect()
-}
-
 /// 三个核，扫描任务以 `sweeper` 等待 0 号核需要扫描时，在 0 号核上依次：
 /// 1. 只读的多 shard 单元在锁点定下结果，本核的部分随即离开，离开之后没有排队的登记；
 /// 2. 队首的多 shard 单元锁住 `held`，远端部分在 2 号 shard 上，测试推迟它的锁点；
@@ -87,8 +75,8 @@ fn sweep_around_a_queued_blocking_pop(
     let mut queued = pending(engine.submit(unit_of(&[Operation::Get {
         key: behind.as_bytes(),
     }])));
-    assert_eq!(deliver_kinds(cores, 0, 1), [MessageKind::Admit]);
-    assert_eq!(deliver_kinds(cores, 1, 0), [MessageKind::AdmissionGranted]);
+    assert_eq!(cores.deliver_kinds(0, 1), [MessageKind::Admit]);
+    assert_eq!(cores.deliver_kinds(1, 0), [MessageKind::AdmissionGranted]);
     after_departure();
 
     engine.sweep();
@@ -361,7 +349,6 @@ mod local_blocking_pop {
 mod unit_across_shards {
     use std::task::{Poll, Waker};
 
-    use super::deliver_kinds;
     use crate::engine::operation::Operation;
     use crate::engine::testing::{
         Cores, EventKind, MessageKind, Recorder, flagged, get, pending, poll, ready, unit_of,
@@ -378,13 +365,13 @@ mod unit_across_shards {
         let mut handle = pending(cores.engine(0).submit(unit));
         let flag = flagged(&mut handle);
 
-        assert_eq!(deliver_kinds(&cores, 0, 1), [MessageKind::Execute]);
+        assert_eq!(cores.deliver_kinds(0, 1), [MessageKind::Execute]);
         assert!(!flag.is_set(), "结果随 Executed 回到协调者");
         assert_eq!(
             get(cores.engine(1), key.as_bytes()).as_deref(),
             Some(&b"value"[..])
         );
-        assert_eq!(deliver_kinds(&cores, 1, 0), [MessageKind::Executed]);
+        assert_eq!(cores.deliver_kinds(1, 0), [MessageKind::Executed]);
         assert!(flag.is_set());
         let Poll::Ready(mut outcomes) = poll(&mut handle, Waker::noop()) else {
             panic!("Executed 到达之后句柄完成")
@@ -437,13 +424,13 @@ mod unit_across_shards {
             cores.deliver(0, 1).is_none() && cores.deliver(0, 2).is_none(),
             "每个 shard 的操作合成一条 Admit"
         );
-        assert_eq!(deliver_kinds(&cores, 1, 0), [MessageKind::AdmissionGranted]);
+        assert_eq!(cores.deliver_kinds(1, 0), [MessageKind::AdmissionGranted]);
         assert!(executed_shards().is_empty(), "还差 2 号 shard 的授予");
-        assert_eq!(deliver_kinds(&cores, 2, 0), [MessageKind::AdmissionGranted]);
+        assert_eq!(cores.deliver_kinds(2, 0), [MessageKind::AdmissionGranted]);
         assert_eq!(executed_shards(), [0], "锁点之后本核的部分随 Proceed 执行");
 
-        assert_eq!(deliver_kinds(&cores, 0, 1), [MessageKind::Proceed]);
-        assert_eq!(deliver_kinds(&cores, 0, 2), [MessageKind::Proceed]);
+        assert_eq!(cores.deliver_kinds(0, 1), [MessageKind::Proceed]);
+        assert_eq!(cores.deliver_kinds(0, 2), [MessageKind::Proceed]);
         assert_eq!(executed_shards(), [1, 2]);
         cores.deliver_all();
         let Poll::Ready(mut outcomes) = poll(&mut handle, Waker::noop()) else {
@@ -486,18 +473,18 @@ mod unit_across_shards {
         let mut handle = pending(cores.engine(0).submit(unit));
         let flag = flagged(&mut handle);
 
-        assert_eq!(deliver_kinds(&cores, 0, 2), [MessageKind::Admit]);
-        assert_eq!(deliver_kinds(&cores, 2, 0), [MessageKind::AdmissionGranted]);
-        assert_eq!(deliver_kinds(&cores, 0, 1), [MessageKind::Admit]);
-        assert_eq!(deliver_kinds(&cores, 1, 0), [MessageKind::AdmissionGranted]);
+        assert_eq!(cores.deliver_kinds(0, 2), [MessageKind::Admit]);
+        assert_eq!(cores.deliver_kinds(2, 0), [MessageKind::AdmissionGranted]);
+        assert_eq!(cores.deliver_kinds(0, 1), [MessageKind::Admit]);
+        assert_eq!(cores.deliver_kinds(1, 0), [MessageKind::AdmissionGranted]);
         assert!(!flag.is_set(), "1 号 shard 的部分含写，锁点之后才执行");
-        assert_eq!(deliver_kinds(&cores, 0, 1), [MessageKind::Proceed]);
+        assert_eq!(cores.deliver_kinds(0, 1), [MessageKind::Proceed]);
         assert_eq!(
-            deliver_kinds(&cores, 0, 2),
+            cores.deliver_kinds(0, 2),
             [MessageKind::Depart],
             "只读的部分单向离开"
         );
-        assert_eq!(deliver_kinds(&cores, 1, 0), [MessageKind::Executed]);
+        assert_eq!(cores.deliver_kinds(1, 0), [MessageKind::Executed]);
         assert!(flag.is_set());
 
         let Poll::Ready(mut outcomes) = poll(&mut handle, Waker::noop()) else {
@@ -518,7 +505,7 @@ mod unit_across_shards {
 mod remote_blocking_pop {
     use std::task::{Poll, Waker};
 
-    use super::{deliver_kinds, remote_list};
+    use super::remote_list;
     use crate::engine::Elements;
     use crate::engine::operation::Operation;
     use crate::engine::testing::{
@@ -533,8 +520,8 @@ mod remote_blocking_pop {
 
         let mut handle = blocking_pop(cores.engine(0), list.as_bytes());
         handle.cancel_wait();
-        assert_eq!(deliver_kinds(&cores, 0, 1), [MessageKind::PopOrWait]);
-        assert_eq!(deliver_kinds(&cores, 1, 0), [MessageKind::Pop]);
+        assert_eq!(cores.deliver_kinds(0, 1), [MessageKind::PopOrWait]);
+        assert_eq!(cores.deliver_kinds(1, 0), [MessageKind::Pop]);
         assert_eq!(
             popped(&mut handle).as_deref(),
             Some(&b"a"[..]),
@@ -577,7 +564,7 @@ mod remote_blocking_pop {
 
         push(cores.engine(1), list.as_bytes(), &[b"a", b"b"]);
         assert!(!flag.is_set(), "交接经消息送到等待者的协调者");
-        assert_eq!(deliver_kinds(&cores, 1, 0), [MessageKind::HandedOff]);
+        assert_eq!(cores.deliver_kinds(1, 0), [MessageKind::HandedOff]);
         assert!(flag.is_set());
         assert_eq!(popped(&mut waiter).as_deref(), Some(&b"a"[..]));
         assert_eq!(pop(cores.engine(1), list.as_bytes()), Ok(Some("b".into())));
@@ -589,9 +576,9 @@ mod remote_blocking_pop {
             elements: Elements::Slices(&[b"c"]),
         }]);
         let mut pusher = pending(cores.engine(0).submit(unit));
-        assert_eq!(deliver_kinds(&cores, 0, 1), [MessageKind::Execute]);
+        assert_eq!(cores.deliver_kinds(0, 1), [MessageKind::Execute]);
         assert_eq!(
-            deliver_kinds(&cores, 1, 0),
+            cores.deliver_kinds(1, 0),
             [MessageKind::HandedOff, MessageKind::Executed],
             "shard 先交接，再回复追加的结果"
         );
@@ -613,19 +600,19 @@ mod remote_blocking_pop {
 
         waiter.cancel_wait();
         assert_eq!(
-            deliver_kinds(&cores, 0, 1),
+            cores.deliver_kinds(0, 1),
             [MessageKind::PopOrWait],
             "编号未到，取消只记下意图"
         );
-        assert_eq!(deliver_kinds(&cores, 1, 0), [MessageKind::Pop]);
+        assert_eq!(cores.deliver_kinds(1, 0), [MessageKind::Pop]);
         assert!(flag.take(), "入队等待者时唤醒句柄");
         let flag = flagged(&mut waiter);
         assert_eq!(
-            deliver_kinds(&cores, 0, 1),
+            cores.deliver_kinds(0, 1),
             [MessageKind::Cancel],
             "编号一到就发出取消"
         );
-        assert_eq!(deliver_kinds(&cores, 1, 0), [MessageKind::Cancelled]);
+        assert_eq!(cores.deliver_kinds(1, 0), [MessageKind::Cancelled]);
         assert!(flag.is_set());
         assert_eq!(popped(&mut waiter), None);
         assert!(cores.are_quiescent());
@@ -647,9 +634,9 @@ mod remote_blocking_pop {
 
         waiter.cancel_wait();
         push(cores.engine(1), list.as_bytes(), &[b"a"]);
-        assert_eq!(deliver_kinds(&cores, 0, 1), [MessageKind::Cancel]);
+        assert_eq!(cores.deliver_kinds(0, 1), [MessageKind::Cancel]);
         assert_eq!(
-            deliver_kinds(&cores, 1, 0),
+            cores.deliver_kinds(1, 0),
             [MessageKind::HandedOff],
             "取消落空不回复，只有交接的 HandedOff"
         );
@@ -672,7 +659,7 @@ mod remote_blocking_pop {
         waiter.cancel_wait();
         push(cores.engine(1), list.as_bytes(), &[b"a"]);
         assert_eq!(
-            deliver_kinds(&cores, 1, 0),
+            cores.deliver_kinds(1, 0),
             [MessageKind::HandedOff],
             "交接的 HandedOff 在 Cancel 到达 shard 之前就已到达"
         );
@@ -686,7 +673,7 @@ mod remote_blocking_pop {
             cores.engine(0).is_quiescent(),
             "Cancel 还在路上，待定单元已经回收"
         );
-        assert_eq!(deliver_kinds(&cores, 0, 1), [MessageKind::Cancel]);
+        assert_eq!(cores.deliver_kinds(0, 1), [MessageKind::Cancel]);
         assert!(cores.are_quiescent(), "取消落空不回复");
     }
 
@@ -700,12 +687,12 @@ mod remote_blocking_pop {
         waiter.cancel_wait();
         push(cores.engine(1), list.as_bytes(), &[b"a"]);
         drop(waiter);
-        assert_eq!(deliver_kinds(&cores, 0, 1), [MessageKind::Cancel]);
+        assert_eq!(cores.deliver_kinds(0, 1), [MessageKind::Cancel]);
         assert!(
             !cores.engine(0).is_quiescent(),
             "脱离句柄的待定单元等交接的 HandedOff"
         );
-        assert_eq!(deliver_kinds(&cores, 1, 0), [MessageKind::HandedOff]);
+        assert_eq!(cores.deliver_kinds(1, 0), [MessageKind::HandedOff]);
         assert!(
             cores.are_quiescent(),
             "HandedOff 到达即回收，落空的取消没有回复"
@@ -726,7 +713,7 @@ mod remote_blocking_pop {
 
         waiter.cancel_wait();
         push(cores.engine(1), list.as_bytes(), &[b"a"]);
-        assert_eq!(deliver_kinds(&cores, 0, 1), [MessageKind::Cancel]);
+        assert_eq!(cores.deliver_kinds(0, 1), [MessageKind::Cancel]);
         assert_eq!(
             cores.deliver(1, 0).map(|observed| observed.kind),
             Some(MessageKind::HandedOff)
@@ -751,9 +738,9 @@ mod remote_blocking_pop {
         cores.deliver_all();
 
         waiter.cancel_wait();
-        assert_eq!(deliver_kinds(&cores, 0, 1), [MessageKind::Cancel]);
+        assert_eq!(cores.deliver_kinds(0, 1), [MessageKind::Cancel]);
         push(cores.engine(1), list.as_bytes(), &[b"a"]);
-        assert_eq!(deliver_kinds(&cores, 1, 0), [MessageKind::Cancelled]);
+        assert_eq!(cores.deliver_kinds(1, 0), [MessageKind::Cancelled]);
         assert_eq!(popped(&mut waiter), None);
         assert_eq!(
             pop(cores.engine(1), list.as_bytes()),
@@ -772,13 +759,12 @@ mod admission {
     use std::sync::Arc;
     use std::task::{Context, Waker};
 
-    use super::deliver_kinds;
     use crate::engine::operation::Operation;
     use crate::engine::testing::{
-        Cores, Flag, MessageKind, completed, flagged, get, pending, pop, ready, set_operation,
-        unit_of,
+        Cores, MessageKind, completed, flagged, get, pending, pop, ready, set_operation, unit_of,
     };
     use crate::engine::{Elements, Engine, Handle};
+    use crate::runtime::testing::Flag;
 
     #[test]
     fn a_local_unit_runs_at_once_beside_a_registration_and_queues_behind_a_conflicting_one() {
@@ -805,11 +791,11 @@ mod admission {
         }])));
         let flag = flagged(&mut queued);
         assert_eq!(
-            deliver_kinds(&cores, 0, 1),
+            cores.deliver_kinds(0, 1),
             [MessageKind::Admit],
             "排队的本核单元不发消息"
         );
-        assert_eq!(deliver_kinds(&cores, 1, 0), [MessageKind::AdmissionGranted]);
+        assert_eq!(cores.deliver_kinds(1, 0), [MessageKind::AdmissionGranted]);
         assert!(
             flag.is_set(),
             "本核的部分随 Proceed 执行并离开，级联完成排队的单元"
@@ -836,22 +822,22 @@ mod admission {
             set_operation(&local, b"across"),
             set_operation(&remote, b"across"),
         ])));
-        assert_eq!(deliver_kinds(&cores, 0, 1), [MessageKind::Admit]);
+        assert_eq!(cores.deliver_kinds(0, 1), [MessageKind::Admit]);
 
         let mut queued = pending(cores.engine(0).submit(unit_of(&[Operation::Get {
             key: remote.as_bytes(),
         }])));
         assert_eq!(
-            deliver_kinds(&cores, 0, 1),
+            cores.deliver_kinds(0, 1),
             [MessageKind::Execute],
             "单 shard 单元仍以 Execute 交给所属的 shard"
         );
         assert_eq!(
-            deliver_kinds(&cores, 1, 0),
+            cores.deliver_kinds(1, 0),
             [MessageKind::AdmissionGranted],
             "与登记冲突的 Execute 排队，不回复"
         );
-        assert_eq!(deliver_kinds(&cores, 0, 1), [MessageKind::Proceed]);
+        assert_eq!(cores.deliver_kinds(0, 1), [MessageKind::Proceed]);
         let replies: Vec<_> = std::iter::from_fn(|| cores.deliver(1, 0))
             .map(|observed| (observed.kind, observed.unit))
             .collect();
@@ -937,16 +923,16 @@ mod admission {
         let mut context = Context::from_waker(&waker);
         assert!(sweep_needed.as_mut().poll(&mut context).is_pending());
 
-        assert_eq!(deliver_kinds(&cores, 0, 1), [MessageKind::Admit]);
-        assert_eq!(deliver_kinds(&cores, 1, 0), [MessageKind::AdmissionGranted]);
+        assert_eq!(cores.deliver_kinds(0, 1), [MessageKind::Admit]);
+        assert_eq!(cores.deliver_kinds(1, 0), [MessageKind::AdmissionGranted]);
         assert!(
             !flag.is_set(),
             "离开的登记不在队首，队首已获授予，离开不授予排队的登记"
         );
         assert!(sweeper.is_set(), "离开之后需要扫描，唤醒扫描任务");
         assert!(sweep_needed.as_mut().poll(&mut context).is_ready());
-        assert_eq!(deliver_kinds(&cores, 0, 1), [MessageKind::Proceed]);
-        assert_eq!(deliver_kinds(&cores, 1, 0), [MessageKind::Executed]);
+        assert_eq!(cores.deliver_kinds(0, 1), [MessageKind::Proceed]);
+        assert_eq!(cores.deliver_kinds(1, 0), [MessageKind::Executed]);
         let mut outcomes = completed(&mut second);
         outcomes.stored();
         outcomes.stored();
@@ -1004,7 +990,6 @@ mod admission {
 
 /// 锁点：各部分都获得授予之后，只读的部分离开，含写的部分执行、收尾、离开。
 mod lock_point {
-    use super::deliver_kinds;
     use crate::engine::Elements;
     use crate::engine::operation::Operation;
     use crate::engine::testing::{
@@ -1027,8 +1012,8 @@ mod lock_point {
         ])));
         let flag = flagged(&mut handle);
 
-        assert_eq!(deliver_kinds(&cores, 0, 1), [MessageKind::Admit]);
-        assert_eq!(deliver_kinds(&cores, 1, 0), [MessageKind::AdmissionGranted]);
+        assert_eq!(cores.deliver_kinds(0, 1), [MessageKind::Admit]);
+        assert_eq!(cores.deliver_kinds(1, 0), [MessageKind::AdmissionGranted]);
         assert!(flag.is_set(), "读随授予带回，一个往返之后在锁点定下结果");
         let mut outcomes = completed(&mut handle);
         assert!(outcomes.got().is_err(), "远端的键是列表");
@@ -1038,7 +1023,7 @@ mod lock_point {
             !cores.are_quiescent(),
             "单向的 Depart 还没送达，远端的登记还在"
         );
-        assert_eq!(deliver_kinds(&cores, 0, 1), [MessageKind::Depart]);
+        assert_eq!(cores.deliver_kinds(0, 1), [MessageKind::Depart]);
         assert!(cores.network().is_empty(), "Depart 不回复");
         assert!(cores.are_quiescent());
     }
@@ -1063,7 +1048,7 @@ mod lock_point {
         ])));
         recorder.take();
 
-        assert_eq!(deliver_kinds(&cores, 0, 1), [MessageKind::Admit]);
+        assert_eq!(cores.deliver_kinds(0, 1), [MessageKind::Admit]);
         let granted = recorder.take();
         let [
             Event {
@@ -1074,9 +1059,9 @@ mod lock_point {
         else {
             panic!("1 号 shard 上的部分获得授予：{granted:?}")
         };
-        assert_eq!(deliver_kinds(&cores, 1, 0), [MessageKind::AdmissionGranted]);
+        assert_eq!(cores.deliver_kinds(1, 0), [MessageKind::AdmissionGranted]);
         recorder.take();
-        assert_eq!(deliver_kinds(&cores, 0, 1), [MessageKind::Proceed]);
+        assert_eq!(cores.deliver_kinds(0, 1), [MessageKind::Proceed]);
         let events = recorder.take();
         let [executed, handed_off, departed] = events.as_slice() else {
             panic!("执行、交接、离开各一件：{events:?}")
@@ -1096,7 +1081,7 @@ mod lock_point {
             "交接之后登记才离开"
         );
         assert_eq!(
-            deliver_kinds(&cores, 1, 0),
+            cores.deliver_kinds(1, 0),
             [MessageKind::HandedOff, MessageKind::Executed],
             "交接的 HandedOff 先于部分的 Executed"
         );
@@ -1111,7 +1096,6 @@ mod lock_point {
 
 /// 拒绝与新一轮：排序键乱序到达，遇到排序键更大、已授予并且冲突的登记时遭到拒绝。
 mod rounds {
-    use super::deliver_kinds;
     use crate::engine::testing::{
         Cores, MessageKind, completed, get, pending, set_operation, unit_of,
     };
@@ -1140,27 +1124,27 @@ mod rounds {
         );
 
         assert_eq!(
-            deliver_kinds(&cores, 0, 2),
+            cores.deliver_kinds(0, 2),
             [MessageKind::Admit, MessageKind::Admit]
         );
-        assert_eq!(deliver_kinds(&cores, 0, 1), [MessageKind::Admit]);
+        assert_eq!(cores.deliver_kinds(0, 1), [MessageKind::Admit]);
         assert_eq!(
-            deliver_kinds(&cores, 2, 0),
+            cores.deliver_kinds(2, 0),
             [MessageKind::AdmissionGranted, MessageKind::AdmissionWaiting],
             "A 在 2 号 shard 上排在排序键更小的 C 之后"
         );
         assert_eq!(
-            deliver_kinds(&cores, 1, 0),
+            cores.deliver_kinds(1, 0),
             [MessageKind::Admit, MessageKind::AdmissionRejected],
             "1 号 shard 上已授予、冲突的 B 排序键更大，A 遭到拒绝"
         );
         assert_eq!(
-            deliver_kinds(&cores, 0, 2),
+            cores.deliver_kinds(0, 2),
             [MessageKind::Proceed, MessageKind::Readmit],
             "C 越过锁点；A 开新一轮，排队的部分 Readmit"
         );
         assert_eq!(
-            deliver_kinds(&cores, 2, 0),
+            cores.deliver_kinds(2, 0),
             [
                 MessageKind::Executed,
                 MessageKind::Granted,
@@ -1169,7 +1153,7 @@ mod rounds {
             "C 离开授予 A 排队的登记，那条 Granted 先于 Readmit 的裁决到达，A 丢弃它"
         );
         assert_eq!(
-            deliver_kinds(&cores, 0, 1),
+            cores.deliver_kinds(0, 1),
             [MessageKind::AdmissionGranted, MessageKind::Admit],
             "遭到拒绝的部分以新一轮的排序键重新准入"
         );
@@ -1211,33 +1195,33 @@ mod rounds {
                 .submit(unit_of(&[set_operation(&x, b"a"), set_operation(&y, b"a")])),
         );
 
-        assert_eq!(deliver_kinds(&cores, 0, 1), [MessageKind::Admit]);
+        assert_eq!(cores.deliver_kinds(0, 1), [MessageKind::Admit]);
         assert_eq!(
-            deliver_kinds(&cores, 1, 0),
+            cores.deliver_kinds(1, 0),
             [MessageKind::Admit, MessageKind::AdmissionRejected],
             "A 在 1 号 shard 上遭到拒绝，以大于 B 的排序键开第二轮"
         );
-        assert_eq!(deliver_kinds(&cores, 0, 2), [MessageKind::Admit]);
+        assert_eq!(cores.deliver_kinds(0, 2), [MessageKind::Admit]);
         assert_eq!(
-            deliver_kinds(&cores, 2, 0),
+            cores.deliver_kinds(2, 0),
             [MessageKind::Admit, MessageKind::AdmissionRejected],
             "首轮的拒绝到达时已经过时，冲突的 D 排序键却大于第二轮的排序键"
         );
         assert_eq!(
-            deliver_kinds(&cores, 0, 2),
+            cores.deliver_kinds(0, 2),
             [MessageKind::AdmissionGranted, MessageKind::Admit],
             "过时的拒绝开第三轮：遭到拒绝的部分以大于 D 的排序键重新准入"
         );
         assert_eq!(
-            deliver_kinds(&cores, 0, 1),
+            cores.deliver_kinds(0, 1),
             [MessageKind::AdmissionGranted, MessageKind::Admit]
         );
         assert_eq!(
-            deliver_kinds(&cores, 1, 0),
+            cores.deliver_kinds(1, 0),
             [MessageKind::Proceed, MessageKind::AdmissionGranted]
         );
         assert_eq!(
-            deliver_kinds(&cores, 0, 1),
+            cores.deliver_kinds(0, 1),
             [MessageKind::Executed, MessageKind::Readmit],
             "1 号 shard 上以第二轮排序键获得的授予已经过时，以第三轮的排序键 Readmit"
         );
@@ -1275,26 +1259,26 @@ mod rounds {
                 .engine(0)
                 .submit(unit_of(&[set_operation(&x, b"a"), set_operation(&y, b"a")])),
         );
-        assert_eq!(deliver_kinds(&cores, 0, 1), [MessageKind::Admit]);
+        assert_eq!(cores.deliver_kinds(0, 1), [MessageKind::Admit]);
         let mut queued = pending(
             cores
                 .engine(1)
                 .submit(unit_of(&[set_operation(&x, b"queued")])),
         );
 
-        assert_eq!(deliver_kinds(&cores, 0, 2), [MessageKind::Admit]);
+        assert_eq!(cores.deliver_kinds(0, 2), [MessageKind::Admit]);
         assert_eq!(
-            deliver_kinds(&cores, 2, 0),
+            cores.deliver_kinds(2, 0),
             [MessageKind::Admit, MessageKind::AdmissionRejected]
         );
         assert_eq!(
-            deliver_kinds(&cores, 1, 0),
+            cores.deliver_kinds(1, 0),
             [MessageKind::AdmissionGranted],
             "首轮的授予到达时已经过时"
         );
-        assert_eq!(deliver_kinds(&cores, 0, 1), [MessageKind::Readmit]);
+        assert_eq!(cores.deliver_kinds(0, 1), [MessageKind::Readmit]);
         assert_eq!(
-            deliver_kinds(&cores, 1, 0),
+            cores.deliver_kinds(1, 0),
             [MessageKind::AdmissionGranted],
             "部分离开时先级联执行排在它后面的单 shard 单元，重新准入的登记随即获得授予"
         );
@@ -1333,9 +1317,10 @@ mod admitted_blocking_pop {
                 EventKind::HandedOff { .. } => Some("HandedOff"),
                 EventKind::Cancelled => Some("Cancelled"),
                 EventKind::CancelMissed => Some("CancelMissed"),
-                EventKind::Executed | EventKind::Granted { .. } | EventKind::Departed { .. } => {
-                    None
-                }
+                EventKind::Executed
+                | EventKind::Granted { .. }
+                | EventKind::Departed { .. }
+                | EventKind::Pending => None,
             })
             .collect()
     }
@@ -1453,7 +1438,7 @@ mod admitted_blocking_pop {
 
 /// 句柄在完成之前析构：待定单元在每个阶段脱离句柄，待回复到齐时回收。
 mod abandon {
-    use super::{deliver_kinds, remote_list};
+    use super::remote_list;
     use crate::engine::operation::Operation;
     use crate::engine::testing::{
         Cores, MessageKind, blocking_pop, get, pending, pop, push, unit_of,
@@ -1473,19 +1458,19 @@ mod abandon {
         drop(pending(cores.engine(0).submit(unit_of(&operations))));
 
         assert!(!cores.engine(0).is_quiescent(), "两个远端部分的裁决还没到");
-        assert_eq!(deliver_kinds(&cores, 0, 1), [MessageKind::Admit]);
-        assert_eq!(deliver_kinds(&cores, 1, 0), [MessageKind::AdmissionGranted]);
+        assert_eq!(cores.deliver_kinds(0, 1), [MessageKind::Admit]);
+        assert_eq!(cores.deliver_kinds(1, 0), [MessageKind::AdmissionGranted]);
         assert!(!cores.engine(0).is_quiescent(), "还差一个部分的裁决");
-        assert_eq!(deliver_kinds(&cores, 0, 2), [MessageKind::Admit]);
-        assert_eq!(deliver_kinds(&cores, 2, 0), [MessageKind::AdmissionGranted]);
+        assert_eq!(cores.deliver_kinds(0, 2), [MessageKind::Admit]);
+        assert_eq!(cores.deliver_kinds(2, 0), [MessageKind::AdmissionGranted]);
         assert!(
             !cores.engine(0).is_quiescent(),
             "句柄析构不放弃准入：越过锁点，等两个远端部分的 Executed"
         );
-        assert_eq!(deliver_kinds(&cores, 0, 1), [MessageKind::Proceed]);
-        assert_eq!(deliver_kinds(&cores, 1, 0), [MessageKind::Executed]);
-        assert_eq!(deliver_kinds(&cores, 0, 2), [MessageKind::Proceed]);
-        assert_eq!(deliver_kinds(&cores, 2, 0), [MessageKind::Executed]);
+        assert_eq!(cores.deliver_kinds(0, 1), [MessageKind::Proceed]);
+        assert_eq!(cores.deliver_kinds(1, 0), [MessageKind::Executed]);
+        assert_eq!(cores.deliver_kinds(0, 2), [MessageKind::Proceed]);
+        assert_eq!(cores.deliver_kinds(2, 0), [MessageKind::Executed]);
         assert!(cores.are_quiescent());
         for (shard, key) in keys.iter().enumerate() {
             assert_eq!(
@@ -1502,15 +1487,15 @@ mod abandon {
         let list = remote_list(&cores);
         drop(blocking_pop(cores.engine(0), list.as_bytes()));
 
-        assert_eq!(deliver_kinds(&cores, 0, 1), [MessageKind::PopOrWait]);
-        assert_eq!(deliver_kinds(&cores, 1, 0), [MessageKind::Pop]);
+        assert_eq!(cores.deliver_kinds(0, 1), [MessageKind::PopOrWait]);
+        assert_eq!(cores.deliver_kinds(1, 0), [MessageKind::Pop]);
         assert_eq!(
-            deliver_kinds(&cores, 0, 1),
+            cores.deliver_kinds(0, 1),
             [MessageKind::Cancel],
             "等待者编号一到就发出取消"
         );
         assert!(!cores.engine(0).is_quiescent(), "等取消的回复");
-        assert_eq!(deliver_kinds(&cores, 1, 0), [MessageKind::Cancelled]);
+        assert_eq!(cores.deliver_kinds(1, 0), [MessageKind::Cancelled]);
         assert!(cores.are_quiescent());
     }
 
@@ -1521,9 +1506,9 @@ mod abandon {
         push(cores.engine(1), list.as_bytes(), &[b"a"]);
         drop(blocking_pop(cores.engine(0), list.as_bytes()));
 
-        assert_eq!(deliver_kinds(&cores, 0, 1), [MessageKind::PopOrWait]);
+        assert_eq!(cores.deliver_kinds(0, 1), [MessageKind::PopOrWait]);
         assert!(!cores.engine(0).is_quiescent(), "等 Pop");
-        assert_eq!(deliver_kinds(&cores, 1, 0), [MessageKind::Pop]);
+        assert_eq!(cores.deliver_kinds(1, 0), [MessageKind::Pop]);
         assert!(
             cores.are_quiescent(),
             "当场弹出定下了结果，没有等待者可取消"
@@ -1553,9 +1538,9 @@ mod abandon {
         cores.deliver_all();
 
         drop(waiter);
-        assert_eq!(deliver_kinds(&cores, 0, 1), [MessageKind::Cancel]);
+        assert_eq!(cores.deliver_kinds(0, 1), [MessageKind::Cancel]);
         assert!(!cores.engine(0).is_quiescent(), "等取消的回复");
-        assert_eq!(deliver_kinds(&cores, 1, 0), [MessageKind::Cancelled]);
+        assert_eq!(cores.deliver_kinds(1, 0), [MessageKind::Cancelled]);
         assert!(cores.are_quiescent());
     }
 
@@ -1569,12 +1554,12 @@ mod abandon {
         waiter.cancel_wait();
         drop(waiter);
         assert_eq!(
-            deliver_kinds(&cores, 0, 1),
+            cores.deliver_kinds(0, 1),
             [MessageKind::Cancel],
             "取消只发一次"
         );
         assert!(!cores.engine(0).is_quiescent(), "等取消的回复");
-        assert_eq!(deliver_kinds(&cores, 1, 0), [MessageKind::Cancelled]);
+        assert_eq!(cores.deliver_kinds(1, 0), [MessageKind::Cancelled]);
         assert!(cores.are_quiescent());
     }
 }
@@ -1584,7 +1569,7 @@ mod wakers {
     use std::rc::Rc;
     use std::task::{Poll, Waker};
 
-    use super::{deliver_kinds, remote_list};
+    use super::remote_list;
     use crate::engine::operation::Operation;
     use crate::engine::testing::{
         Cores, MessageKind, Reentry, blocking_pop, completed, pending, poll, popped, push,
@@ -1648,9 +1633,9 @@ mod wakers {
         let mut handle = pending(cores.engine(0).submit(unit));
         assert!(poll(&mut handle, &reentering()).is_pending());
 
-        assert_eq!(deliver_kinds(&cores, 0, 1), [MessageKind::Execute]);
+        assert_eq!(cores.deliver_kinds(0, 1), [MessageKind::Execute]);
         assert_eq!(reentry.count(), 0);
-        assert_eq!(deliver_kinds(&cores, 1, 0), [MessageKind::Executed]);
+        assert_eq!(cores.deliver_kinds(1, 0), [MessageKind::Executed]);
         assert_eq!(
             reentry.count(),
             2,
@@ -1675,7 +1660,7 @@ mod wakers {
 
         waiter.cancel_wait();
         push(cores.engine(1), list.as_bytes(), &[b"a"]);
-        assert_eq!(deliver_kinds(&cores, 0, 1), [MessageKind::Cancel]);
+        assert_eq!(cores.deliver_kinds(0, 1), [MessageKind::Cancel]);
         assert_eq!(
             cores.deliver(1, 0).map(|observed| observed.kind),
             Some(MessageKind::HandedOff)
@@ -1706,8 +1691,8 @@ mod wakers {
         ]);
         let mut pusher = pending(cores.engine(0).submit(unit));
         assert_eq!(reentry.count(), 0, "锁点之前本核的部分不执行");
-        assert_eq!(deliver_kinds(&cores, 0, 1), [MessageKind::Admit]);
-        assert_eq!(deliver_kinds(&cores, 1, 0), [MessageKind::AdmissionGranted]);
+        assert_eq!(cores.deliver_kinds(0, 1), [MessageKind::Admit]);
+        assert_eq!(cores.deliver_kinds(1, 0), [MessageKind::AdmissionGranted]);
         assert_eq!(
             reentry.count(),
             2,
@@ -1738,7 +1723,7 @@ mod wakers {
             elements: Elements::Slices(&[b"a"]),
         }]);
         let mut pusher = pending(cores.engine(0).submit(unit));
-        assert_eq!(deliver_kinds(&cores, 0, 1), [MessageKind::Execute]);
+        assert_eq!(cores.deliver_kinds(0, 1), [MessageKind::Execute]);
         assert_eq!(
             reentry.count(),
             2,
@@ -1746,7 +1731,7 @@ mod wakers {
         );
         assert_eq!(popped(&mut waiter).as_deref(), Some(&b"a"[..]));
 
-        assert_eq!(deliver_kinds(&cores, 1, 0), [MessageKind::Executed]);
+        assert_eq!(cores.deliver_kinds(1, 0), [MessageKind::Executed]);
         let Poll::Ready(mut outcomes) = poll(&mut pusher, Waker::noop()) else {
             panic!("Executed 已经到达")
         };
@@ -1766,8 +1751,8 @@ mod wakers {
 
         drop(waiter);
         assert_eq!(reentry.count(), 1, "句柄析构时留下的 waker 在借用之外析构");
-        assert_eq!(deliver_kinds(&cores, 0, 1), [MessageKind::Cancel]);
-        assert_eq!(deliver_kinds(&cores, 1, 0), [MessageKind::Cancelled]);
+        assert_eq!(cores.deliver_kinds(0, 1), [MessageKind::Cancel]);
+        assert_eq!(cores.deliver_kinds(1, 0), [MessageKind::Cancelled]);
         assert!(
             cores.are_quiescent(),
             "取消的回复到达时回收脱离句柄的待定单元"
@@ -1795,9 +1780,9 @@ mod wakers {
         }])));
         assert!(poll(&mut queued, &reentering()).is_pending());
 
-        assert_eq!(deliver_kinds(&cores, 0, 1), [MessageKind::Admit]);
+        assert_eq!(cores.deliver_kinds(0, 1), [MessageKind::Admit]);
         assert_eq!(reentry.count(), 0);
-        assert_eq!(deliver_kinds(&cores, 1, 0), [MessageKind::AdmissionGranted]);
+        assert_eq!(cores.deliver_kinds(1, 0), [MessageKind::AdmissionGranted]);
         assert_eq!(
             reentry.count(),
             2,
@@ -1827,9 +1812,9 @@ mod wakers {
         ])));
         assert!(poll(&mut handle, &reentering()).is_pending());
 
-        assert_eq!(deliver_kinds(&cores, 0, 1), [MessageKind::Admit]);
+        assert_eq!(cores.deliver_kinds(0, 1), [MessageKind::Admit]);
         assert_eq!(reentry.count(), 0);
-        assert_eq!(deliver_kinds(&cores, 1, 0), [MessageKind::AdmissionGranted]);
+        assert_eq!(cores.deliver_kinds(1, 0), [MessageKind::AdmissionGranted]);
         assert_eq!(
             reentry.count(),
             2,
@@ -1839,7 +1824,7 @@ mod wakers {
         assert_eq!(outcomes.got(), Ok(None));
         assert_eq!(outcomes.got(), Ok(None));
         drop(outcomes);
-        assert_eq!(deliver_kinds(&cores, 0, 1), [MessageKind::Depart]);
+        assert_eq!(cores.deliver_kinds(0, 1), [MessageKind::Depart]);
         assert!(cores.are_quiescent());
     }
 
@@ -1854,5 +1839,111 @@ mod wakers {
             || assert_eq!(reentry.count(), 1, "扫描任务的 waker 在借用之外唤醒"),
         );
         assert_eq!(reentry.count(), 2, "最后一份 waker 在借用之外析构");
+    }
+}
+
+/// 记录器收下的事件：本核当场完成的单元没有待定单元，事件的单元为 `None`；协调者插入待定单元时
+/// 在本核记下 `Pending`，先于这个单元一切带地址的事件。模拟凭此从事件学到待定单元的地址。
+mod observe {
+    use crate::engine::testing::{
+        Cores, Event, EventKind, Recorder, blocking_pop, completed, pending, popped, push, ready,
+        set_operation, unit_of,
+    };
+
+    #[test]
+    fn units_completing_at_once_record_their_events_without_a_unit() {
+        let cores = Cores::new(2);
+        let engine = cores.engine(0);
+        let recorder = Recorder::install();
+        let (key, list) = (cores.key_on(0, "key"), cores.key_on(0, "list"));
+
+        ready(engine.submit(unit_of(&[set_operation(&key, b"value")]))).stored();
+        let events = recorder.take();
+        assert!(
+            matches!(
+                events.as_slice(),
+                [Event { shard, unit: None, kind: EventKind::Executed }] if shard.index() == 0
+            ),
+            "本核当场执行的单元只记下执行：{events:?}"
+        );
+
+        push(engine, list.as_bytes(), &[b"a"]);
+        recorder.take();
+        let element = ready(engine.pop_front_or_wait(list.as_bytes())).popped();
+        assert_eq!(element.unwrap().as_deref(), Some(&b"a"[..]));
+        let events = recorder.take();
+        assert!(
+            matches!(
+                events.as_slice(),
+                [Event { shard, unit: None, kind: EventKind::Popped }] if shard.index() == 0
+            ),
+            "本核当场弹出不插入待定单元：{events:?}"
+        );
+        assert!(cores.are_quiescent());
+    }
+
+    #[test]
+    fn a_pending_unit_records_pending_on_its_coordinator_before_its_other_events() {
+        let cores = Cores::new(2);
+        let recorder = Recorder::install();
+        let (list, local, remote) = (
+            cores.key_on(0, "list"),
+            cores.key_on(0, "local"),
+            cores.key_on(1, "remote"),
+        );
+
+        let mut waiter = blocking_pop(cores.engine(0), list.as_bytes());
+        let events = recorder.take();
+        let [
+            Event {
+                shard,
+                unit: inserted,
+                kind: EventKind::Pending,
+            },
+            Event {
+                unit: enqueued,
+                kind: EventKind::Enqueued,
+                ..
+            },
+        ] = events.as_slice()
+        else {
+            panic!("本核入队等待者之前插入待定单元：{events:?}")
+        };
+        assert_eq!(shard.index(), 0);
+        assert_eq!(*inserted, Some(waiter.unit_tag()));
+        assert_eq!(*enqueued, Some(waiter.unit_tag()));
+
+        let mut across = pending(cores.engine(0).submit(unit_of(&[
+            set_operation(&local, b"value"),
+            set_operation(&remote, b"value"),
+        ])));
+        let events = recorder.take();
+        let [
+            Event {
+                shard,
+                unit: inserted,
+                kind: EventKind::Pending,
+            },
+            Event {
+                unit: granted,
+                kind: EventKind::Granted { .. },
+                ..
+            },
+        ] = events.as_slice()
+        else {
+            panic!("本核的部分获得授予之前插入待定单元：{events:?}")
+        };
+        assert_eq!(shard.index(), 0, "待定单元在协调者的核上插入");
+        assert_eq!(*inserted, Some(across.unit_tag()));
+        assert_eq!(*granted, Some(across.unit_tag()));
+
+        cores.settle();
+        let mut outcomes = completed(&mut across);
+        outcomes.stored();
+        outcomes.stored();
+        drop(outcomes);
+        waiter.cancel_wait();
+        assert_eq!(popped(&mut waiter), None);
+        assert!(cores.are_quiescent());
     }
 }

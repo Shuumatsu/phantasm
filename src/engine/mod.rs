@@ -12,6 +12,9 @@
 //!   之后排回调用顺序。
 //! - 延后的 waker：状态转移把 waker 收进 `DeferredWakers` 交回，放回借用之后再处理：经
 //!   `deferred_wakers::transition`，或者由已经持有借用的一方调用 `apply_after_releasing`。
+//! - 观察：站点在状态转移的关键位置调用 `observe::Observer`，测试构建把事件写进记录器，生产构建
+//!   是空操作。事件只经观察者记下：新增事件在 `observe` 的两个 impl 块里各加一个方法，并加一个
+//!   `EventKind` 变体。
 //!
 //! # 执行
 //!
@@ -45,6 +48,7 @@
 
 mod deferred_wakers;
 mod handle;
+mod observe;
 mod operation;
 mod outcomes;
 mod routing;
@@ -55,6 +59,7 @@ pub(crate) mod testing;
 #[cfg(test)]
 mod tests;
 mod unit;
+mod unit_address;
 
 use std::cell::{RefCell, RefMut};
 use std::future::{Future, poll_fn};
@@ -66,9 +71,10 @@ pub use operation::{Elements, WrongType};
 pub use outcomes::Outcomes;
 pub use routing::shard_of;
 pub use site::{Message, MonotonicClock, PhysicalClock};
-use site::{PopOrPending, Site, UnitAddress};
+use site::{PopOrPending, Site};
 use unit::Operations;
 pub use unit::Unit;
+use unit_address::UnitAddress;
 
 use crate::runtime::cores::CoreId;
 use crate::runtime::mailbox::Mailbox;
@@ -110,8 +116,7 @@ impl Engine {
             return Submitted::Pending(Handle::new(&self.site, coordinate(site, operations)));
         }
         // 操作在取结果时才执行，但借用一直持有到结果析构，其间不穿插别的事件。
-        #[cfg(test)]
-        testing::record(site.here(), None, testing::EventKind::Executed);
+        site.observer().executed(None);
         Submitted::Ready(Outcomes::executing(site, operations))
     }
 

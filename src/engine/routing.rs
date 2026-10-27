@@ -35,6 +35,15 @@ fn hash_tag(key: &[u8]) -> &[u8] {
     }
 }
 
+/// 核数为 `cores` 时落在 `shard` 号 shard 上的键：`name` 后面接编号，取第一个落点相符的。
+#[cfg(test)]
+pub(crate) fn key_on(cores: usize, shard: usize, name: &str) -> String {
+    (0u32..)
+        .map(|index| format!("{name}:{index}"))
+        .find(|key| shard_of(key.as_bytes(), cores).index() == shard)
+        .expect("编号足够多时每个 shard 都有键")
+}
+
 /// 单元按操作的 shard 拆分成的部分：部分是单元落在一个 shard 上的操作。提交时按它取出各部分
 /// 的操作，各部分的结果到齐之后按它排回调用顺序。
 pub(in crate::engine) struct Split {
@@ -121,10 +130,9 @@ impl Split {
 mod tests {
     use rstest::rstest;
 
-    use super::{Split, hash_tag, shard_of};
+    use super::{Split, hash_tag, key_on, shard_of};
     use crate::engine::Unit;
     use crate::engine::operation::{Operation, Outcome};
-    use crate::engine::testing::key_on;
     use crate::engine::unit::Operations;
     use crate::runtime::cores::CoreId;
 

@@ -8,9 +8,10 @@ use std::task::{Context, Poll, ready};
 
 use super::deferred_wakers;
 use super::outcomes::Outcomes;
+use super::site::Site;
+use super::unit_address::UnitAddress;
 #[cfg(test)]
-use super::site::UnitTag;
-use super::site::{Site, UnitAddress};
+use super::unit_address::UnitTag;
 
 /// 没有当场完成的单元。完成时给出结果；析构即放弃结果：阻塞弹出随之取消等待，其余单元的
 /// 结果丢弃。
@@ -48,7 +49,7 @@ impl<'e> Handle<'e> {
     }
 
     #[cfg(test)]
-    pub(crate) fn unit_tag(&self) -> UnitTag {
+    pub(in crate::engine) fn unit_tag(&self) -> UnitTag {
         self.unit.tag()
     }
 }

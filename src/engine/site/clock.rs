@@ -1,5 +1,7 @@
 //! 排序键的时钟：每核一个混合逻辑时钟（HLC），物理时间由部署注入。
 
+#[cfg(test)]
+use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -66,14 +68,36 @@ impl Clock {
     }
 }
 
+/// 测试拨动的物理时钟：读数只随 `set` 与 `advance` 改变。
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct ManualClock(Cell<u64>);
+
+#[cfg(test)]
+impl ManualClock {
+    pub(crate) fn set(&self, micros: u64) {
+        self.0.set(micros);
+    }
+
+    pub(crate) fn advance(&self, micros: u64) {
+        self.0.set(self.0.get() + micros);
+    }
+}
+
+#[cfg(test)]
+impl PhysicalClock for ManualClock {
+    fn micros(&self) -> u64 {
+        self.0.get()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::rc::Rc;
 
     use rstest::rstest;
 
-    use super::Clock;
-    use crate::engine::testing::ManualClock;
+    use super::{Clock, ManualClock};
     use crate::runtime::cores::CoreId;
 
     fn clock(here: usize, cores: usize, physical: &Rc<ManualClock>) -> Clock {

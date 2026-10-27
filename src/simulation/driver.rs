@@ -13,9 +13,10 @@ use proptest::sample::Index;
 use super::model::{CancelCause, Key, Model, Planned, UnitId};
 use super::{Command, Deployment, Drain, DrainOrder, KEYS, Step, Unit, show};
 use crate::config::Limits;
-use crate::engine::testing::{Cores, Flag, Recorder};
+use crate::engine::testing::{Cores, Recorder};
 use crate::redis::wire::RequestAssembler;
 use crate::redis::{Handled, Pending, Replies, ReplyDropped, Session, handle_request};
+use crate::runtime::testing::Flag;
 
 /// 排空的轮数上限：到上限仍有进展时判定活锁。
 const DRAIN_ROUNDS: usize = 100_000;
@@ -357,9 +358,6 @@ impl<'e> Simulation<'e> {
                             Some(unit)
                         }
                     };
-                    if let Handled::Pending(pending) = &handled {
-                        model.learn(pending.unit_tag(), submitted.expect("挂起的是刚提交的单元"));
-                    }
                     model.replay(recorder.take(), submitted.map(|unit| (core, unit)));
                     cores.check_invariants();
                     match handled {

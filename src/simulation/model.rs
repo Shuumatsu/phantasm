@@ -1,6 +1,7 @@
 //! 回复与存储的模型：每个 shard 的键值与等待者，每个单元的操作、结果与回复的形状。engine 按执行
-//! 的次序记下各 shard 上执行的部分、阻塞弹出的弹出与入队、交接与取消，模型按这个次序在自己的
-//! 存储上重放，结果由模型自己算出，交接与 engine 记下的逐一对照；回复的字节也由模型自己编码。
+//! 的次序记下待定单元的插入、各 shard 上执行的部分、阻塞弹出的弹出与入队、交接与取消，模型按
+//! 这个次序在自己的存储上重放，结果由模型自己算出，交接与 engine 记下的逐一对照；回复的字节也由
+//! 模型自己编码。
 //! 与准入有关的事件同时交给 [`Admission`]。
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -304,7 +305,7 @@ pub(super) struct Model {
     cores: usize,
     shards: Vec<ShardModel>,
     units: Vec<UnitModel>,
-    /// 挂起的单元在协调者上的地址，提交时从挂起的单元取得。
+    /// 待定单元在协调者上的地址，由 engine 记下的 `Pending` 事件给出。
     tags: HashMap<UnitTag, UnitId>,
     admission: Admission,
 }
@@ -356,14 +357,15 @@ impl Model {
         unit
     }
 
-    /// 挂起的单元在协调者上的地址：此后的事件凭它找到单元。
-    pub(super) fn learn(&mut self, tag: UnitTag, unit: UnitId) {
+    /// engine 为单元插入了待定单元：此后的事件凭它的地址找到单元。
+    fn learn(&mut self, tag: UnitTag, unit: UnitId) {
         let known = self.tags.insert(tag, unit);
         assert!(known.is_none(), "单元之间的地址互不相同");
     }
 
     /// 按执行的次序重放 engine 记下的事件，与准入有关的同时交给准入检查。`submitted` 给出提交
-    /// 单元的核与刚提交的单元：单元地址缺省的事件属于这个单元，每次提交至多一个。
+    /// 单元的核与刚提交的单元：`Pending` 事件与单元地址缺省的事件都属于这个单元，两者每次提交
+    /// 合起来至多一个。
     pub(super) fn replay(&mut self, events: Vec<Event>, mut submitted: Option<(usize, UnitId)>) {
         // 刚重放的部分在模型里引起、还没与 engine 记下的对照的交接，以及这个部分的单元：交接
         // 是它执行的一部分。
@@ -371,9 +373,17 @@ impl Model {
         let mut creator = None;
         for Event { shard, unit, kind } in events {
             let shard = shard.index();
-            let unit = match unit {
-                Some(tag) => *self.tags.get(&tag).expect("事件带着的地址属于挂起过的单元"),
-                None => {
+            let unit = match (unit, &kind) {
+                (Some(tag), EventKind::Pending) => {
+                    let (core, unit) = submitted
+                        .take()
+                        .expect("待定单元只为刚提交的单元插入，每次提交至多一个");
+                    assert_eq!(shard, core, "待定单元在提交单元的核上插入");
+                    self.learn(tag, unit);
+                    continue;
+                }
+                (Some(tag), _) => *self.tags.get(&tag).expect("事件带着的地址属于挂起过的单元"),
+                (None, _) => {
                     let (core, unit) = submitted
                         .take()
                         .expect("单元地址缺省的事件只来自刚提交的单元，每次提交至多一个");
@@ -414,6 +424,7 @@ impl Model {
                 }
                 EventKind::Cancelled => self.cancel(shard, unit),
                 EventKind::CancelMissed => self.cancel_missed(unit),
+                EventKind::Pending => unreachable!("待定单元的插入已在解析单元时处理"),
             }
         }
         assert!(handoffs.is_empty(), "模型里引起的交接 engine 都已记下");

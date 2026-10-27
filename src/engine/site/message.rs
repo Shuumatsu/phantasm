@@ -21,11 +21,11 @@
 use bytes::Bytes;
 use smallvec::SmallVec;
 
-use super::unit_address::UnitAddress;
-#[cfg(test)]
-use super::unit_address::UnitTag;
 use crate::engine::operation::{OwnedOperation, OwnedOutcomes};
 use crate::engine::shard::{PopReply, WaiterId};
+use crate::engine::unit_address::UnitAddress;
+#[cfg(test)]
+use crate::engine::unit_address::UnitTag;
 use crate::vll::{RegistrationId, SortKey};
 
 /// 核间消息，内容只由 engine 解读，只含拥有的数据。

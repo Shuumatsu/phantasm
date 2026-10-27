@@ -160,9 +160,10 @@ mod tests {
 
     use super::{Handled, Pending, handle_request};
     use crate::engine::Engine;
-    use crate::engine::testing::{Cores, Flag};
+    use crate::engine::testing::Cores;
     use crate::redis::wire::RequestAssembler;
     use crate::redis::{Replies, ReplyDropped, Session, TransactionQueueLimits};
+    use crate::runtime::testing::Flag;
 
     struct Peer<'engine> {
         engine: &'engine Engine,

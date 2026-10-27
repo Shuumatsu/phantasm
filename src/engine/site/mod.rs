@@ -14,7 +14,6 @@ mod clock;
 mod coordinator;
 mod message;
 mod participant;
-mod unit_address;
 
 use std::collections::VecDeque;
 use std::rc::Rc;
@@ -23,16 +22,18 @@ use std::task::{Poll, Waker};
 use bytes::Bytes;
 
 use super::deferred_wakers::DeferredWakers;
+use super::observe::Observer;
 use super::operation::{Operation, Outcome, OwnedOutcomes, popped_outcomes};
 use super::routing::{Split, shard_of};
 use super::shard::{BlockingPopKey, PopReply, Shard};
 use super::unit::Operations;
-#[cfg(test)]
-use crate::engine::testing::{self, EventKind};
+use super::unit_address::UnitAddress;
 use crate::runtime::cores::CoreId;
 use crate::runtime::mailbox::Mailbox;
 use crate::vll::{self, Vll};
 use clock::Clock;
+#[cfg(test)]
+pub(in crate::engine) use clock::ManualClock;
 pub use clock::{MonotonicClock, PhysicalClock};
 use coordinator::{Coordinator, Step};
 pub use message::Message;
@@ -40,15 +41,13 @@ use message::{Body, Report, Request};
 #[cfg(test)]
 pub(crate) use message::{MessageKind, Observed};
 use participant::{Participant, Registration, Reports, accessing, conflict, popping};
-pub(in crate::engine) use unit_address::UnitAddress;
-#[cfg(test)]
-pub(crate) use unit_address::UnitTag;
 
-/// 本核的 shard、协调者与本核的队列；多核部署时还有核数、通往别的核的邮箱、VLL 与时钟。shard
-/// 上的等待者是单元地址。
+/// 本核的 shard、协调者、观察者与本核的队列；多核部署时还有核数、通往别的核的邮箱、VLL 与
+/// 时钟。shard 上的等待者是单元地址。
 pub(in crate::engine) struct Site {
     shard: Shard<UnitAddress>,
     coordinator: Coordinator,
+    observer: Observer,
     /// 本核的队列：发往本核、还没处理的消息，按发出的次序。
     deliveries: VecDeque<Body>,
     multi_core: Option<MultiCore>,
@@ -81,6 +80,7 @@ impl Site {
         Self {
             shard: Shard::new(),
             coordinator: Coordinator::new(CoreId::new(0)),
+            observer: Observer::new(CoreId::new(0)),
             deliveries: VecDeque::new(),
             multi_core: None,
         }
@@ -95,6 +95,7 @@ impl Site {
         Self {
             shard: Shard::new(),
             coordinator: Coordinator::new(here),
+            observer: Observer::new(here),
             deliveries: VecDeque::new(),
             multi_core: Some(MultiCore {
                 cores,
@@ -104,6 +105,11 @@ impl Site {
                 sweep_waker: None,
             }),
         }
+    }
+
+    #[inline(always)]
+    pub(in crate::engine) fn observer(&self) -> &Observer {
+        &self.observer
     }
 
     /// 本核单元的一个操作。[`Self::run_remaining`] 执行余下的操作并收尾。
@@ -126,7 +132,7 @@ impl Site {
                 site.shard.execute(operation);
             }
             let mut reports = Reports::new();
-            participant::finish(&mut site.shard, site.coordinator.here(), &mut reports);
+            participant::finish(&mut site.shard, &site.observer, &mut reports);
             site.send_reports(reports);
         });
         wakers
@@ -197,13 +203,15 @@ impl Site {
                     inserted = Some(unit);
                     unit
                 });
-            #[cfg(test)]
-            testing::record(here, inserted, participant::pop_event(&reply));
             let id = match reply {
-                PopReply::Popped(popped) => return PopOrPending::Popped(popped_outcomes(popped)),
+                PopReply::Popped(popped) => {
+                    site.observer.popped(inserted);
+                    return PopOrPending::Popped(popped_outcomes(popped));
+                }
                 PopReply::Enqueued(id) => id,
             };
             let unit = inserted.expect("入队等待者时插入了待定单元");
+            site.observer.enqueued(unit);
             let report = Report::Pop(PopReply::Enqueued(id));
             site.send(here, Body::Report { unit, report });
             PopOrPending::Pending(unit)
@@ -344,20 +352,18 @@ impl Site {
             Request::Cancel(id) => {
                 // 取消落空时交接的 `HandedOff` 已经先发出，不回复。
                 let Some(cancelled) = self.shard.cancel(id) else {
-                    #[cfg(test)]
-                    testing::record(self.coordinator.here(), Some(unit), EventKind::CancelMissed);
+                    self.observer.cancel_missed(unit);
                     return;
                 };
                 debug_assert_eq!(cancelled, unit, "等待者编号指向发出取消的单元");
-                #[cfg(test)]
-                testing::record(self.coordinator.here(), Some(unit), EventKind::Cancelled);
+                self.observer.cancelled(unit);
                 Reports::from_iter([(unit, Report::Cancelled)])
             }
         };
         self.send_reports(reports);
     }
 
-    /// 本核的参与者，借用 shard 与 VLL、时钟。
+    /// 本核的参与者，借用 shard、观察者与 VLL、时钟。
     fn participant(&mut self) -> Participant<'_> {
         let multi_core = self
             .multi_core
@@ -367,7 +373,7 @@ impl Site {
             shard: &mut self.shard,
             vll: &mut multi_core.vll,
             clock: &mut multi_core.clock,
-            here: self.coordinator.here(),
+            observer: &self.observer,
             reports: Reports::new(),
         }
     }
@@ -398,11 +404,6 @@ impl Site {
                 .mailbox
                 .send(to, Message(body));
         }
-    }
-
-    #[cfg(test)]
-    pub(in crate::engine) fn here(&self) -> CoreId {
-        self.coordinator.here()
     }
 
     #[cfg(test)]

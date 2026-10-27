@@ -13,6 +13,8 @@ pub mod timers;
 pub mod watermark_gate;
 
 mod event_loop;
+#[cfg(test)]
+pub(crate) mod testing;
 pub mod uring;
 
 pub(crate) use event_loop::Poller;

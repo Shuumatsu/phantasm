@@ -19,12 +19,13 @@ use smallvec::{SmallVec, smallvec};
 
 use super::clock::Clock;
 use super::message::{OwnedOperations, Report, Request, Verdict};
-use super::unit_address::UnitAddress;
 use crate::engine::deferred_wakers::DeferredWakers;
+use crate::engine::observe::Observer;
 use crate::engine::operation::{Operation, Outcome, OwnedOutcomes, popped_outcomes};
 use crate::engine::routing::Split;
 use crate::engine::shard::{PopReply, WaiterId};
 use crate::engine::unit::Operations;
+use crate::engine::unit_address::UnitAddress;
 use crate::runtime::cores::CoreId;
 use crate::vll::{RegistrationId, SortKey};
 
@@ -549,6 +550,7 @@ impl Coordinator {
         })
     }
 
+    /// 插入待定单元，随即记下 `Pending`：先于这个单元一切带地址的事件。
     fn insert(&mut self, phase: Phase) -> UnitAddress {
         let generation = self.next_generation;
         self.next_generation = generation.wrapping_add(1);
@@ -557,11 +559,14 @@ impl Coordinator {
             attachment: Attachment::Attached(None),
             phase,
         });
-        UnitAddress::new(
+        let unit = UnitAddress::new(
             self.here,
             u32::try_from(slot).expect("待定单元数超出 u32"),
             generation,
-        )
+        );
+        // 观察者只是核号，与 here 同源：就地构造，不让协调者另持一份。
+        Observer::new(self.here).pending(unit);
+        unit
     }
 
     /// 参与者交来的报告，按阶段走一步；`clock` 是多核部署的时钟，拒绝开启新一轮时要用。待回复
@@ -657,13 +662,13 @@ mod tests {
     use crate::engine::Unit;
     use crate::engine::deferred_wakers::DeferredWakers;
     use crate::engine::operation::{Outcome, OwnedOutcomes};
-    use crate::engine::routing::Split;
+    use crate::engine::routing::{Split, key_on};
     use crate::engine::shard::{BlockingPopKey, PopReply, Shard, WaiterId};
-    use crate::engine::site::clock::Clock;
+    use crate::engine::site::clock::{Clock, ManualClock};
     use crate::engine::site::message::{OwnedOperations, Report, Request, Verdict};
-    use crate::engine::site::unit_address::UnitAddress;
-    use crate::engine::testing::{Flag, ManualClock, key_on};
+    use crate::engine::unit_address::UnitAddress;
     use crate::runtime::cores::CoreId;
+    use crate::runtime::testing::Flag;
     use crate::vll::{RegistrationId, SortKey, Vll};
 
     const HERE: CoreId = CoreId::new(0);

@@ -10,8 +10,6 @@ use bytes::Bytes;
 use super::reply::{ReplySink, write_blocking_pop};
 use super::unit::UnitReply;
 use crate::engine::Handle;
-#[cfg(test)]
-use crate::engine::testing::UnitTag;
 
 /// 挂起的单元连同它的回复形状。析构即放弃回复：阻塞弹出随之取消等待，其余结果丢弃。
 ///
@@ -81,11 +79,6 @@ impl<'engine> Pending<'engine> {
     /// 单元在等别的连接，可能一直等下去：阻塞弹出入队了等待者。其余单元的结果总会到齐。
     pub fn waits_for_other_connections(&self) -> bool {
         self.handle.is_waiter()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn unit_tag(&self) -> UnitTag {
-        self.handle.unit_tag()
     }
 
     /// `None` 表示一直等；只有阻塞弹出带期限。
