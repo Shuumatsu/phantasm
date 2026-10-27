@@ -10,6 +10,7 @@ rust-version = "1.98"
 [workspace.dependencies]
 phantasm-cores = { path = "crates/phantasm-cores" }
 phantasm-slots = { path = "crates/phantasm-slots" }
+phantasm-spsc = { path = "crates/phantasm-spsc" }
 bytes = "1.12"
 smallvec = { version = "1.16", features = ["union"] }
 memchr = "2.8"

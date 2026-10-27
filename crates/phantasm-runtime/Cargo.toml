@@ -8,6 +8,7 @@ description = "每核一线程的 io_uring runtime：事件循环、核组、核
 [dependencies]
 phantasm-cores.workspace = true
 phantasm-slots.workspace = true
+phantasm-spsc.workspace = true
 bytes.workspace = true
 thiserror.workspace = true
 async-task.workspace = true
