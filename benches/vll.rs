@@ -1,4 +1,4 @@
-//! VLL 单次操作的代价：由键哈希给出访问集；在队尾准入；从队首离开；探测。
+//! VLL 单次操作的代价：由键哈希给出访问集；在队尾准入；从队首离开；判定队尾能否授予。
 //!
 //! 访问集取 1 到 3 个随机键，读多写少；桶数取 2^16。准入与离开分阶段计时：每轮在空 VLL 的队尾
 //! 准入 64 个登记，再按准入次序全部离开。
@@ -38,9 +38,9 @@ fn main() {
             .expect("追加到队尾从不遭到拒绝");
     }
     report(
-        "probe, 64 outstanding",
+        "grants_at_tail, 64 outstanding",
         nanos_per_operation(|step| {
-            black_box(vll.probe(black_box(&accesses[step % SAMPLES])));
+            black_box(vll.grants_at_tail(black_box(&accesses[step % SAMPLES])));
         }),
     );
 }

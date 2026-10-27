@@ -16,7 +16,7 @@ const EXCLUSIVE: u32 = 1;
 const MAX_BUCKET_BITS: u32 = 30;
 
 /// 键哈希到桶的映射，桶数为 2 的幂。
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub(super) struct Buckets {
     bits: u32,
 }

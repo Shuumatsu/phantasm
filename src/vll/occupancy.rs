@@ -1,5 +1,3 @@
-use std::fmt;
-
 use super::access::{AccessIndices, contenders};
 
 /// 每个访问下标一个计数，即论文的 C_S 与 C_X：在途的登记从准入到离开一直占用。
@@ -79,19 +77,6 @@ impl Occupancy {
     }
 }
 
-impl fmt::Debug for Occupancy {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_map()
-            .entries(
-                self.counts
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, count)| **count != 0),
-            )
-            .finish()
-    }
-}
-
 /// 扫描用的临时标记，即论文的 D_S 与 D_X：每个访问下标一位。标记不计数，清除一个登记的标记
 /// 会连带清除同一下标上别的登记的标记，所以一次扫描结束时整批清除。
 pub(super) struct Scratch {
@@ -136,13 +121,6 @@ impl Scratch {
         self.words
             .chunks(CLEAR.len())
             .all(|chunk| *chunk == CLEAR[..chunk.len()])
-    }
-}
-
-impl fmt::Debug for Scratch {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let marked: u32 = self.words.iter().map(|word| word.count_ones()).sum();
-        f.debug_struct("Scratch").field("marked", &marked).finish()
     }
 }
 

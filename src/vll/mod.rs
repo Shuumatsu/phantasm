@@ -20,7 +20,8 @@
 //!
 //! # 边界
 //!
-//! VLL 只认识键哈希、排序键与不透明的载荷，不感知存储与执行。排序键由调用方分配，全局唯一。
+//! VLL 只认识键哈希、排序键与不透明的载荷，不感知存储与执行。排序键由调用方分配，在途的登记
+//! 之间互不相同。
 
 mod access;
 mod occupancy;
@@ -28,15 +29,13 @@ mod queue;
 #[cfg(test)]
 mod tests;
 
-use smallvec::SmallVec;
-
 use access::Buckets;
 pub use access::{AccessIndices, Mode};
 use occupancy::{Occupancy, Scratch};
 use queue::Queue;
 pub use queue::RegistrationId;
 
-/// 排序键：登记在队列里的次序。由调用方分配，全局唯一。
+/// 排序键：登记在队列里的次序。由调用方分配，在途的登记之间互不相同。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SortKey(u64);
 
@@ -67,7 +66,7 @@ pub struct Rejected<P> {
 }
 
 /// 离开的登记交还排序键、载荷与访问集：以新的排序键重新准入时不必重新计算访问集。
-#[must_use = "忽略新队首的授予会丢失唤醒"]
+#[must_use = "新队首的授予只随这次离开交回一次"]
 #[derive(Debug)]
 pub struct Departed<P> {
     pub key: SortKey,
@@ -83,7 +82,6 @@ pub struct Departed<P> {
 pub struct NotOutstanding;
 
 /// 一个 shard 的 VLL。载荷对 VLL 不透明，登记离开时交还。
-#[derive(Debug)]
 pub struct Vll<P> {
     buckets: Buckets,
     registrations: Queue<Registration<P>>,
@@ -91,11 +89,10 @@ pub struct Vll<P> {
     scratch: Scratch,
     /// 排队的登记数：离开据此置位待扫描标记，扫描据此提前结束，都不必遍历队列。
     waiting: usize,
-    /// 待扫描标记：最近一次离开之后仍有排队的登记，并且此后没有扫描过。
+    /// 见 [`Self::needs_sweep`]。
     departed_since_sweep: bool,
 }
 
-#[derive(Debug)]
 struct Registration<P> {
     key: SortKey,
     access: AccessIndices,
@@ -107,6 +104,13 @@ struct Registration<P> {
 enum Phase {
     Waiting,
     Granted,
+}
+
+/// 排队的登记转为授予。不取 `&mut Vll`：调用方正借着队列里的这个登记。
+fn grant<P>(registration: &mut Registration<P>, waiting: &mut usize) {
+    debug_assert_eq!(registration.phase, Phase::Waiting);
+    registration.phase = Phase::Granted;
+    *waiting -= 1;
 }
 
 impl<P> Vll<P> {
@@ -135,7 +139,7 @@ impl<P> Vll<P> {
 
     /// 以 `access` 追加到队尾时能否随即获得授予，即与在途的登记都不冲突。排队的登记也算在内：
     /// 读者因此不会让排队的写者饿死。
-    pub fn probe(&self, access: &AccessIndices) -> bool {
+    pub fn grants_at_tail(&self, access: &AccessIndices) -> bool {
         !self.occupancy.conflicts(access)
     }
 
@@ -149,13 +153,12 @@ impl<P> Vll<P> {
         payload: P,
     ) -> Result<Admitted, Rejected<P>> {
         // 从队尾向前越过后缀；与它冲突的已授予登记里，最先遇到的排序键最大。
-        let suffix = self
-            .registrations
-            .iter_rev()
-            .inspect(|(_, later)| debug_assert_ne!(later.key, key, "排序键全局唯一"))
-            .take_while(|(_, later)| later.key > key);
         let mut successor = None;
-        for (id, later) in suffix {
+        for (id, later) in self.registrations.iter_rev() {
+            if later.key <= key {
+                debug_assert_ne!(later.key, key, "在途登记的排序键互不相同");
+                break;
+            }
             if later.phase == Phase::Granted && later.access.conflicts(&access) {
                 return Err(Rejected {
                     payload,
@@ -229,48 +232,42 @@ impl<P> Vll<P> {
         if head.phase == Phase::Granted {
             return None;
         }
-        head.phase = Phase::Granted;
-        self.waiting -= 1;
+        grant(head, &mut self.waiting);
         Some(id)
     }
 
     /// 选择性竞争分析（SCA）：从队首起扫描至多 `budget` 个登记，授予与扫描过的整个前缀都不冲突
-    /// 的排队登记，按排序键升序返回。临时标记累积每个扫描过的登记，已授予的与仍在排队的都算。
+    /// 的排队登记，按排序键升序交给 `granted`。临时标记累积每个扫描过的登记，已授予的与仍在排队的
+    /// 都算。
     ///
     /// 待扫描标记在扫描之前清除，这里授予的登记随后离开、仍有排队的登记时重新置位。预算截断时
     /// 同样清除：以同样的预算重新扫描没有变化的队列不会授予新的登记；预算之外的登记等下一次
     /// 离开，活性由离开时对队首的授予保证。
-    #[must_use = "授予的登记要由调用方执行"]
-    pub fn sweep(&mut self, budget: usize) -> SmallVec<[RegistrationId; 4]> {
+    pub fn sweep(&mut self, budget: usize, granted: &mut impl Extend<RegistrationId>) {
         self.departed_since_sweep = false;
-        let mut granted = SmallVec::new();
         let mut scanned = 0;
         // 最后一个排队的登记之后都已授予，扫描到那里为止。
         let mut waiting_ahead = self.waiting;
-        for (id, registration) in self.registrations.iter().take(budget) {
-            if waiting_ahead == 0 {
+        let mut cursor = self.registrations.head();
+        while let Some(id) = cursor {
+            if scanned == budget || waiting_ahead == 0 {
                 break;
             }
             scanned += 1;
+            let registration = self.registrations.get_mut(id).expect("游标指向在途的登记");
             let contended = self.scratch.mark(&registration.access);
             if registration.phase == Phase::Waiting {
                 waiting_ahead -= 1;
                 if !contended {
-                    granted.push(id);
+                    grant(registration, &mut self.waiting);
+                    granted.extend([id]);
                 }
             }
+            cursor = self.registrations.next(id);
         }
         for (_, registration) in self.registrations.iter().take(scanned) {
             self.scratch.clear(&registration.access);
         }
-        for &id in &granted {
-            self.registrations
-                .get_mut(id)
-                .expect("刚扫描过的登记在途")
-                .phase = Phase::Granted;
-        }
-        self.waiting -= granted.len();
-        granted
     }
 
     /// 待扫描标记：最近一次离开之后仍有排队的登记，并且此后没有扫描过。只有离开会让排队的登记
@@ -292,19 +289,8 @@ impl<P> Vll<P> {
             .map(|registration| &registration.payload)
     }
 
-    pub fn payload_mut(&mut self, id: RegistrationId) -> Option<&mut P> {
-        self.registrations
-            .get_mut(id)
-            .map(|registration| &mut registration.payload)
-    }
-
-    /// 在途的登记数。
-    pub fn len(&self) -> usize {
-        self.registrations.len()
-    }
-
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.registrations.is_empty()
     }
 
     /// 不变量 I 与队首已授予；排序键沿队列严格递增；计数、排队数与临时标记都与队列一致。

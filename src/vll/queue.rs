@@ -12,7 +12,6 @@ pub struct RegistrationId {
 
 /// 在途登记的队列：穿过槽位的双向链表，任意位置的插入与摘除都是常数时间。次序只由插入位置
 /// 决定。
-#[derive(Debug)]
 pub(super) struct Queue<T> {
     nodes: Slab<Node<T>>,
     head: Option<u32>,
@@ -20,12 +19,20 @@ pub(super) struct Queue<T> {
     next_generation: u32,
 }
 
-#[derive(Debug)]
 struct Node<T> {
     generation: u32,
     previous: Option<u32>,
     next: Option<u32>,
     entry: T,
+}
+
+impl<T> Node<T> {
+    fn id(&self, slot: u32) -> RegistrationId {
+        RegistrationId {
+            slot,
+            generation: self.generation,
+        }
+    }
 }
 
 impl<T> Queue<T> {
@@ -38,8 +45,8 @@ impl<T> Queue<T> {
         }
     }
 
-    pub(super) fn len(&self) -> usize {
-        self.nodes.len()
+    pub(super) fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
     }
 
     pub(super) fn get(&self, id: RegistrationId) -> Option<&T> {
@@ -56,14 +63,22 @@ impl<T> Queue<T> {
             .map(|node| &mut node.entry)
     }
 
+    pub(super) fn head(&self) -> Option<RegistrationId> {
+        self.head.map(|slot| self.nodes[slot as usize].id(slot))
+    }
+
     pub(super) fn head_mut(&mut self) -> Option<(RegistrationId, &mut T)> {
         let slot = self.head?;
         let node = &mut self.nodes[slot as usize];
-        let id = RegistrationId {
-            slot,
-            generation: node.generation,
-        };
-        Some((id, &mut node.entry))
+        Some((node.id(slot), &mut node.entry))
+    }
+
+    /// `id` 之后的登记；`id` 在队列里。
+    pub(super) fn next(&self, id: RegistrationId) -> Option<RegistrationId> {
+        debug_assert!(self.get(id).is_some(), "起点在队列里");
+        self.nodes[id.slot as usize]
+            .next
+            .map(|slot| self.nodes[slot as usize].id(slot))
     }
 
     /// 从队首到队尾。
@@ -148,11 +163,7 @@ impl<T> Queue<T> {
             let slot = cursor?;
             let node = &self.nodes[slot as usize];
             cursor = step(node);
-            let id = RegistrationId {
-                slot,
-                generation: node.generation,
-            };
-            Some((id, &node.entry))
+            Some((node.id(slot), &node.entry))
         })
     }
 

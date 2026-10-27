@@ -53,6 +53,9 @@ pub(super) enum Work {
 /// 等待者的协调者。
 pub(super) type Reports = SmallVec<[(UnitAddress, Report); 2]>;
 
+/// 级联处理的授予登记，按授予的次序。
+type Granted = SmallVec<[RegistrationId; 4]>;
+
 /// 本核的参与者：借用 shard、VLL、时钟与观察者，处理一个请求、一次扫描或本核单元的一步，报告
 /// 以值交回。
 pub(super) struct Participant<'s> {
@@ -89,17 +92,17 @@ pub(super) fn conflict<I: IntoIterator<Item = (u64, Mode)>>(
     if vll.is_empty() {
         return None;
     }
-    probe(vll, accesses())
+    conflicting_access(vll, accesses())
 }
 
-// 不内联：VLL 非空时探测才在热路径上，访问集的计算不必展开进提交单元的调用方。
+// 不内联：VLL 非空时冲突判定才在热路径上，访问集的计算不必展开进提交单元的调用方。
 #[inline(never)]
-fn probe(
+fn conflicting_access(
     vll: &Vll<Registration>,
     accesses: impl IntoIterator<Item = (u64, Mode)>,
 ) -> Option<AccessIndices> {
     let access = vll.access(accesses);
-    (!vll.probe(&access)).then_some(access)
+    (!vll.grants_at_tail(&access)).then_some(access)
 }
 
 impl<'s> Participant<'s> {
@@ -180,7 +183,7 @@ impl<'s> Participant<'s> {
             granted,
             ..
         } = self.depart_part(registration);
-        self.cascade(granted);
+        self.cascade(granted.into_iter().collect());
         let Registration {
             unit,
             work: Work::Part(operations),
@@ -208,20 +211,21 @@ impl<'s> Participant<'s> {
         self.finish();
         let departed = self.depart_part(registration);
         self.reports.push((unit, Report::Executed(outcomes)));
-        self.cascade(departed.granted);
+        self.cascade(departed.granted.into_iter().collect());
         self.reports
     }
 
     /// 锁点之后只读的部分离开，再级联。
     pub(super) fn depart(mut self, registration: RegistrationId) -> Reports {
         let departed = self.depart_part(registration);
-        self.cascade(departed.granted);
+        self.cascade(departed.granted.into_iter().collect());
         self.reports
     }
 
     /// 扫描：授予离开之后变得可授予、却不是队首的排队登记，再级联。
     pub(super) fn sweep(mut self) -> Reports {
-        let granted = self.vll.sweep(SWEEP_BUDGET);
+        let mut granted = Granted::new();
+        self.vll.sweep(SWEEP_BUDGET, &mut granted);
         self.cascade(granted);
         self.reports
     }
@@ -347,8 +351,7 @@ impl<'s> Participant<'s> {
 
     /// 授予的登记按次序处理。单 shard 单元与阻塞弹出在授予的这一步执行完毕并离开，离开授予的新队首
     /// 排到最后；部分报告授予，留在 VLL 里。
-    fn cascade(&mut self, granted: impl IntoIterator<Item = RegistrationId>) {
-        let mut granted: SmallVec<[RegistrationId; 4]> = granted.into_iter().collect();
+    fn cascade(&mut self, mut granted: Granted) {
         let mut next = 0;
         while let Some(&id) = granted.get(next) {
             next += 1;

@@ -130,7 +130,7 @@ impl Site {
     /// 单元当场准入：键都在本核，并且本 shard 的 VLL 为空或与在途的登记都不冲突。
     #[inline(always)]
     pub(in crate::engine) fn admits_locally(&self, operations: &Operations<'_>) -> bool {
-        // 只有一个 shard 时键都在本核，VLL 恒空（见模块文档）：不必散列键，也不必探测。
+        // 只有一个 shard 时键都在本核，VLL 恒空（见模块文档）：不必散列键，也不必判定冲突。
         if self.cores == 1 {
             return true;
         }
@@ -138,7 +138,7 @@ impl Site {
         operations
             .iter()
             .all(|operation| shard_of(operation.key(), self.cores) == here)
-            // 探测只拿到各操作的副本，拿不到 `Operations` 的地址：它才能留在寄存器里。
+            // 冲突判定只拿到各操作的副本，拿不到 `Operations` 的地址：它才能留在寄存器里。
             && conflict(&self.vll, || operations.iter().map(accessing)).is_none()
     }
 

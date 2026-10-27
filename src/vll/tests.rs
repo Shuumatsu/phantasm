@@ -62,7 +62,8 @@ fn depart<P>(vll: &mut Vll<P>, id: RegistrationId) -> Departed<P> {
 }
 
 fn sweep<P>(vll: &mut Vll<P>, budget: usize) -> Vec<RegistrationId> {
-    let granted = vll.sweep(budget).into_vec();
+    let mut granted = Vec::new();
+    vll.sweep(budget, &mut granted);
     vll.check_invariant();
     granted
 }
@@ -238,15 +239,18 @@ fn a_truncated_sweep_clears_the_flag_and_departures_rearm_it() {
 }
 
 #[test]
-fn a_probe_counts_waiting_registrations_too() {
+fn granting_at_the_tail_counts_waiting_registrations_too() {
     let (x, y) = (1, 2);
     let mut vll = vll_for(&[x, y]);
-    assert!(vll.probe(&vll.access([(x, WRITE)])));
+    assert!(vll.grants_at_tail(&vll.access([(x, WRITE)])));
     granted(admit(&mut vll, 1, &[(x, READ)], 1));
     waiting(admit(&mut vll, 2, &[(x, WRITE)], 2));
 
-    assert!(!vll.probe(&vll.access([(x, READ)])), "读者不越过排队的写者");
-    assert!(vll.probe(&vll.access([(y, WRITE)])));
+    assert!(
+        !vll.grants_at_tail(&vll.access([(x, READ)])),
+        "读者不越过排队的写者"
+    );
+    assert!(vll.grants_at_tail(&vll.access([(y, WRITE)])));
 }
 
 #[test]
@@ -263,12 +267,11 @@ fn only_the_current_id_of_a_slot_reaches_its_registration() {
         None,
         "过时的编号匹配不到复用槽位的登记"
     );
-    assert!(vll.payload_mut(departed).is_none());
     assert!(matches!(vll.depart(departed), Err(NotOutstanding)));
     vll.check_invariant();
 
-    *vll.payload_mut(reusing).expect("登记在途") += 40;
-    assert_eq!(depart(&mut vll, reusing).payload, 42);
+    assert_eq!(vll.payload(reusing), Some(&2));
+    assert_eq!(depart(&mut vll, reusing).payload, 2);
 }
 
 /// 生成的访问只用这几个键哈希，同一个键常常重复出现；桶少时不同的键也互相碰撞。
@@ -308,7 +311,7 @@ enum Step {
     Sweep {
         budget: usize,
     },
-    Probe {
+    GrantsAtTail {
         accesses: Vec<(u64, Mode)>,
     },
 }
@@ -322,7 +325,7 @@ fn step() -> impl Strategy<Value = Step> {
         1 => any::<Index>().prop_map(|which| Step::DepartDeparted { which }),
         1 => (0..16u32).prop_map(|slot| Step::DepartForged { slot }),
         2 => budget.prop_map(|budget| Step::Sweep { budget }),
-        1 => accesses().prop_map(|accesses| Step::Probe { accesses }),
+        1 => accesses().prop_map(|accesses| Step::GrantsAtTail { accesses }),
     ]
 }
 
@@ -403,12 +406,14 @@ impl Harness {
                 }
             }
             Step::AdmitAtTail { accesses } => {
-                let probed = self.vll.probe(&self.vll.access(accesses.iter().copied()));
+                let grantable = self
+                    .vll
+                    .grants_at_tail(&self.vll.access(accesses.iter().copied()));
                 let granted = self.admit(self.ceiling, accesses)?;
                 prop_assert_eq!(
                     granted,
-                    Some(probed),
-                    "追加到队尾从不遭到拒绝，随即授予当且仅当探测不冲突"
+                    Some(grantable),
+                    "追加到队尾从不遭到拒绝，随即授予当且仅当事先判定队尾可授予"
                 );
             }
             Step::Depart { which } => {
@@ -426,12 +431,16 @@ impl Harness {
                 generation: u32::MAX,
             })?,
             Step::Sweep { budget } => self.sweep(budget)?,
-            Step::Probe { accesses } => {
+            Step::GrantsAtTail { accesses } => {
                 let expected = !self
                     .model
                     .conflicts_with_any(&self.model.entries, &accesses);
                 let access = self.vll.access(accesses.iter().copied());
-                prop_assert_eq!(self.vll.probe(&access), expected, "探测与所有在途登记比较");
+                prop_assert_eq!(
+                    self.vll.grants_at_tail(&access),
+                    expected,
+                    "判定与所有在途登记比较"
+                );
             }
         }
         self.check()
@@ -539,8 +548,10 @@ impl Harness {
                 entry.id
             })
             .collect();
+        let mut granted = Vec::new();
+        self.vll.sweep(budget, &mut granted);
         prop_assert_eq!(
-            self.vll.sweep(budget).into_vec(),
+            granted,
             expected,
             "扫描按排序键升序授予与此前所有登记都不冲突的排队登记"
         );
@@ -589,7 +600,6 @@ impl Harness {
             })
             .collect();
         prop_assert_eq!(actual, expected, "队列与模型一致");
-        prop_assert_eq!(self.vll.len(), self.model.entries.len());
         prop_assert_eq!(self.vll.is_empty(), self.model.entries.is_empty());
         prop_assert_eq!(
             self.vll.needs_sweep(),
