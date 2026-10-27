@@ -95,8 +95,8 @@ fn control_transaction<'engine>(
     sink: &impl ReplySink,
 ) -> Handled<'engine> {
     match control {
-        TransactionControl::Begin => report(sink, session.begin_transaction()),
-        TransactionControl::Discard => report(sink, session.discard_transaction()),
+        TransactionControl::Begin => write_ok_or_error(sink, session.begin_transaction()),
+        TransactionControl::Discard => write_ok_or_error(sink, session.discard_transaction()),
         TransactionControl::Commit => match session.commit_transaction() {
             Ok(queued) => return commit(&queued, session.client_id(), engine, sink),
             Err(error) => write_error(sink, &error),
@@ -145,7 +145,7 @@ fn reply_or_pend<'engine>(
     }
 }
 
-fn report(sink: &impl ReplySink, result: Result<(), TransactionError>) {
+fn write_ok_or_error(sink: &impl ReplySink, result: Result<(), TransactionError>) {
     match result {
         Ok(()) => sink.reply(|encoder| encoder.simple_string("OK")),
         Err(error) => write_error(sink, &error),

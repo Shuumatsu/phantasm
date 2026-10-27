@@ -854,7 +854,7 @@ mod tests {
 
                 assert_eq!(
                     deliver(&network, 0, 1, &remote).map(|observed| observed.kind),
-                    Some(MessageKind::PopOrWait)
+                    Some(MessageKind::PopFrontOrWait)
                 );
                 assert_eq!(
                     deliver(&network, 1, 0, &state.engine).map(|observed| observed.kind),

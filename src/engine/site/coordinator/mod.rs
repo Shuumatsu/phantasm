@@ -1,7 +1,7 @@
 //! 协调者：本核提交、没有当场完成的单元各有一个待定单元，随参与者的报告与句柄的轮询、取消、
 //! 析构走状态转移。
 //!
-//! 协调者只做状态转移，不发消息：要发出的请求随 [`Step`] 交回站点，由站点路由。协议由部分数
+//! 协调者只做状态转移，不发消息：要发出的请求随 [`Effects`] 交回站点，由站点路由。协议由部分数
 //! 决定：只有一个部分的单元发出一条 `Execute`；有多个部分的单元先以同一个排序键在各部分上准入，
 //! 各部分都获得授予即到达锁点，此后只读的部分 `Depart`，含写的部分 `Proceed`。
 //!
@@ -62,9 +62,9 @@ enum Phase {
     Gathering(Gathering),
     /// 有多个部分的单元在锁点之前；待回复是还没获得授予的部分数。
     Admitting(AdmissionRound),
-    /// 阻塞弹出已交给 `shard`（`PopOrWait`），等它的 `Pop`：弹出的结果，或者入队的等待者的编号。
+    /// `PopFrontOrWait` 已交给 `shard`，等它的 `Pop`：弹出的结果，或者入队的等待者的编号。
     /// `cancel_requested` 是编号未到时记下的取消意图。
-    PopRequested {
+    PopFrontOrWait {
         shard: CoreId,
         cancel_requested: bool,
     },
@@ -79,16 +79,16 @@ enum Phase {
     Ready(OwnedOutcomes),
 }
 
-/// 协调者走的一步交回的：留到借用之外处理的 waker，与按次序发出的请求及其目的 shard。
+/// 协调者一次状态转移的效果：留到借用之外处理的 waker，与按次序发出的请求及其目的 shard。
 #[must_use = "waker 要在借用之外处理，请求要由站点发出"]
 #[derive(Default)]
-pub(super) struct Step {
+pub(super) struct Effects {
     pub(super) wakers: DeferredWakers,
     pub(super) requests: Requests,
 }
 
-impl Step {
-    /// 只发出请求、没有 waker 的一步。
+impl Effects {
+    /// 只发出请求、没有 waker 的效果。
     fn requesting(requests: impl IntoIterator<Item = (CoreId, Request)>) -> Self {
         Self {
             wakers: DeferredWakers::default(),
@@ -103,7 +103,7 @@ impl PendingUnit {
         match &self.phase {
             Phase::Gathering(gathering) => gathering.missing(),
             Phase::Admitting(round) => round.ungranted(),
-            Phase::PopRequested { .. } | Phase::Waiter { .. } => 1,
+            Phase::PopFrontOrWait { .. } | Phase::Waiter { .. } => 1,
             Phase::Ready(_) => 0,
         }
     }
@@ -112,32 +112,26 @@ impl PendingUnit {
         matches!(self.attachment, Attachment::Detached) && self.replies_due() == 0
     }
 
-    fn accept(&mut self, from: CoreId, report: Report, clock: &mut Clock) -> Step {
-        let mut step = Step::default();
+    fn accept(&mut self, from: CoreId, report: Report, clock: &mut Clock) -> Effects {
+        let mut effects = Effects::default();
         match (&mut self.phase, report) {
             (Phase::Gathering(gathering), Report::Executed(outcomes)) => {
                 gathering.fill(from, outcomes);
                 if gathering.missing() == 0 {
                     let outcomes = gathering.reassemble();
-                    self.settle(outcomes, &mut step.wakers);
+                    self.settle(outcomes, &mut effects.wakers);
                 }
             }
-            (Phase::Admitting(round), Report::Admission(verdict)) => {
-                round.decide(from, verdict, clock, &mut step.requests);
-                self.pass_lock_point(&mut step);
+            (Phase::Admitting(round), Report::Verdict(verdict)) => {
+                round.decide(from, verdict, clock, &mut effects.requests);
+                self.pass_lock_point(&mut effects);
+            }
+            (Phase::Admitting(round), Report::Granted(grant)) => {
+                round.grant(from, grant);
+                self.pass_lock_point(&mut effects);
             }
             (
-                Phase::Admitting(round),
-                Report::Granted {
-                    registration,
-                    reads,
-                },
-            ) => {
-                round.grant(from, registration, reads);
-                self.pass_lock_point(&mut step);
-            }
-            (
-                &mut Phase::PopRequested {
+                &mut Phase::PopFrontOrWait {
                     shard,
                     cancel_requested,
                 },
@@ -147,7 +141,7 @@ impl PendingUnit {
                 match reply {
                     // 当场的弹出先于任何取消。
                     PopReply::Popped(popped) => {
-                        self.settle(blocking_pop_outcomes(popped.map(Some)), &mut step.wakers);
+                        self.settle(blocking_pop_outcomes(popped.map(Some)), &mut effects.wakers);
                     }
                     PopReply::Enqueued(id) => {
                         self.phase = Phase::Waiter {
@@ -156,15 +150,18 @@ impl PendingUnit {
                             cancel_sent: false,
                         };
                         if cancel_requested {
-                            step.requests.extend(self.cancel_wait());
+                            effects.requests.extend(self.cancel_wait());
                         }
                         // 单元成为等待者：唤醒句柄，让持有者重新判断 `is_waiter`。
-                        self.wake(&mut step.wakers);
+                        self.wake(&mut effects.wakers);
                     }
                 }
             }
             (Phase::Waiter { .. }, Report::HandedOff(element)) => {
-                self.settle(blocking_pop_outcomes(Ok(Some(element))), &mut step.wakers);
+                self.settle(
+                    blocking_pop_outcomes(Ok(Some(element))),
+                    &mut effects.wakers,
+                );
             }
             (
                 Phase::Waiter {
@@ -172,21 +169,21 @@ impl PendingUnit {
                 },
                 Report::Cancelled,
             ) => {
-                self.settle(blocking_pop_outcomes(Ok(None)), &mut step.wakers);
+                self.settle(blocking_pop_outcomes(Ok(None)), &mut effects.wakers);
             }
             _ => unreachable!("报告只交给阶段在等它的待定单元"),
         }
-        step
+        effects
     }
 
     /// 准入中的单元各部分都获得授予时越过锁点，转去汇集含写部分的结果；只读的单元随即定下结果。
-    fn pass_lock_point(&mut self, step: &mut Step) {
+    fn pass_lock_point(&mut self, effects: &mut Effects) {
         match mem::replace(&mut self.phase, Phase::Ready(OwnedOutcomes::new())) {
             Phase::Admitting(round) if round.ungranted() == 0 => {
-                let mut gathering = round.lock(&mut step.requests);
+                let mut gathering = round.lock(&mut effects.requests);
                 if gathering.missing() == 0 {
                     let outcomes = gathering.reassemble();
-                    self.settle(outcomes, &mut step.wakers);
+                    self.settle(outcomes, &mut effects.wakers);
                 } else {
                     self.phase = Phase::Gathering(gathering);
                 }
@@ -217,7 +214,7 @@ impl PendingUnit {
     /// 发往等待者所在 shard 的 `Cancel`，每个等待者至多一条；编号未到时只记下意图。
     fn cancel_wait(&mut self) -> Option<(CoreId, Request)> {
         match &mut self.phase {
-            Phase::PopRequested {
+            Phase::PopFrontOrWait {
                 cancel_requested, ..
             } => {
                 *cancel_requested = true;
@@ -241,11 +238,11 @@ impl PendingUnit {
     }
 
     /// 句柄析构：单元照样执行到底，阻塞弹出随之取消等待。
-    fn abandon(&mut self) -> Step {
-        let mut step = Step::default();
-        self.detach(&mut step.wakers);
-        step.requests.extend(self.cancel_wait());
-        step
+    fn abandon(&mut self) -> Effects {
+        let mut effects = Effects::default();
+        self.detach(&mut effects.wakers);
+        effects.requests.extend(self.cancel_wait());
+        effects
     }
 
     /// 结果已定：附着时唤醒句柄来取；脱离时随即回收。
@@ -291,7 +288,7 @@ impl Coordinator {
         operations: &Operations<'_>,
         cores: usize,
         clock: &mut Clock,
-    ) -> (UnitAddress, Step) {
+    ) -> (UnitAddress, Effects) {
         // 拆分重算站点判定当场准入时算过的散列：只发生在冷路径上，开销远小于跨核往返。
         let split = Split::route(operations, cores);
         if let &[shard] = split.shards() {
@@ -300,23 +297,27 @@ impl Coordinator {
                 .map(BorrowedOperation::into_owned)
                 .collect();
             let unit = self.insert(Phase::Gathering(Gathering::new(split)));
-            return (unit, Step::requesting([(shard, Request::Execute(part))]));
+            return (unit, Effects::requesting([(shard, Request::Execute(part))]));
         }
         let (round, requests) = AdmissionRound::new(split, clock.next(), operations);
         let unit = self.insert(Phase::Admitting(round));
-        (unit, Step::requesting(requests))
+        (unit, Effects::requesting(requests))
     }
 
-    /// 插入附着于句柄、阻塞弹出交给 `shard` 的待定单元，交回发往它的 `PopOrWait`。
-    pub(super) fn request_pop(&mut self, shard: CoreId, key: Bytes) -> (UnitAddress, Step) {
-        let unit = self.insert_pop_requested(shard);
-        let step = Step::requesting([(shard, Request::PopOrWait { key })]);
-        (unit, step)
+    /// 插入附着于句柄、阻塞弹出交给 `shard` 的待定单元，交回发往它的 `PopFrontOrWait`。
+    pub(super) fn request_pop_front_or_wait(
+        &mut self,
+        shard: CoreId,
+        key: Bytes,
+    ) -> (UnitAddress, Effects) {
+        let unit = self.insert_pop_front_or_wait(shard);
+        let effects = Effects::requesting([(shard, Request::PopFrontOrWait { key })]);
+        (unit, effects)
     }
 
     /// 插入附着于句柄、阻塞弹出已交给 `shard` 的待定单元，等它的 `Pop`。
-    pub(super) fn insert_pop_requested(&mut self, shard: CoreId) -> UnitAddress {
-        self.insert(Phase::PopRequested {
+    pub(super) fn insert_pop_front_or_wait(&mut self, shard: CoreId) -> UnitAddress {
+        self.insert(Phase::PopFrontOrWait {
             shard,
             cancel_requested: false,
         })
@@ -349,7 +350,7 @@ impl Coordinator {
         unit: UnitAddress,
         report: Report,
         clock: &mut Clock,
-    ) -> Step {
+    ) -> Effects {
         self.transition(unit, |pending| pending.accept(from, report, clock))
             .expect("待回复到齐之前待定单元不会回收")
     }
@@ -371,13 +372,13 @@ impl Coordinator {
 
     /// 取消阻塞弹出的等待：交回发往等待者所在 shard 的 `Cancel`；编号未到时只记下意图，`Pop`
     /// 带着编号到达的那一步再交回。其余单元没有等待可取消。
-    pub(super) fn cancel_wait(&mut self, unit: UnitAddress) -> Step {
-        self.transition(unit, |pending| Step::requesting(pending.cancel_wait()))
+    pub(super) fn cancel_wait(&mut self, unit: UnitAddress) -> Effects {
+        self.transition(unit, |pending| Effects::requesting(pending.cancel_wait()))
             .expect(UNIT_OUTLIVES_HANDLE)
     }
 
     /// 句柄在完成之前析构：待定单元脱离句柄，单元照样执行到底，阻塞弹出随之取消等待。
-    pub(super) fn abandon(&mut self, unit: UnitAddress) -> Step {
+    pub(super) fn abandon(&mut self, unit: UnitAddress) -> Effects {
         self.transition(unit, PendingUnit::abandon)
             .expect(UNIT_OUTLIVES_HANDLE)
     }

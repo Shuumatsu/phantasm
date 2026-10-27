@@ -4,10 +4,17 @@
 //!
 //! - 门面：[`Engine`] 提交单元，返回 [`Submitted`]。当场准入的单元给出 [`Outcomes`]，其余单元
 //!   给出 [`Handle`]。阻塞弹出能当场定下结果时给出结果，否则给出句柄。
-//! - 单元：调用方在 [`Unit`] 上按调用顺序记下单键操作，提交之前不触及 engine。
-//! - 站点（`Site`）：本核的协调者与参与者，本 shard 的 VLL 与本核的排序键时钟。协调者与参与者
-//!   之间只经站点收发消息：发往本核的排进本核的队列，发往别的核的经邮箱。单核是核数为 1 的部署，
-//!   经同一结构运行。
+//! - 单元：调用方在 [`Unit`] 上按调用顺序记下单键操作，提交之前不触及 engine；提交时交出
+//!   `Operations`，前两个操作各占一个字段，更多的放在堆上。
+//! - 操作（`operation`）：单键操作、拥有的操作与结果，engine 各层共用的底层词汇。
+//! - 句柄与结果（`handle`、`outcomes`）：没有当场完成的单元经 [`Handle`] 给出结果；本核单元的
+//!   [`Outcomes`] 持有站点的借用，取结果时逐个执行操作。
+//! - 站点（`Site`）：本核的协调者（`coordinator`）与参与者（`participant`），本 shard 的 VLL 与
+//!   本核的排序键时钟（`clock`）。协调者与参与者之间只经站点收发消息：发往本核的排进本核的队列，
+//!   发往别的核的经邮箱；请求、报告、裁决与授予见 `message`。单核是核数为 1 的部署，经同一结构
+//!   运行，VLL 恒空。
+//! - 单元地址（`unit_address`）：待定单元在协调者表里的位置，即协调者的核号、槽位与代数。消息与
+//!   shard 上的等待者都以它指向待定单元。
 //! - shard：键值存储与阻塞弹出的等待者。等待者的类型是泛型参数，对 shard 不透明。
 //! - 路由：[`shard_of`] 给出键所属的 shard；协调者据此把单元拆分成各 shard 上的部分，结果到齐
 //!   之后排回调用顺序。
@@ -16,25 +23,52 @@
 //! - 观察：站点在状态转移的关键位置调用 `observe::Observer`，测试构建把事件写进记录器，生产构建
 //!   是空操作。事件只经观察者记下：新增事件在 `observe` 的两个 impl 块里各加一个方法，并加一个
 //!   `EventKind` 变体。
+//! - 测试支持（`testing`，只在测试构建里）：同一线程上的多核部署、手动的物理时钟、标志 waker 与
+//!   重入 waker；消息的种类由 `Message::observe` 给出。
 //!
 //! # 执行
 //!
 //! 单元当场准入时同步执行，读到的值借自存储：键都在本核，并且本 shard 的 VLL 为空或与在途的
 //! 登记都不冲突。其余单元交给协调者。只有一个部分的单元以一条 `Execute` 交给所属的 shard：shard
-//! 当场准入时执行，否则以本核的排序键排队，获得授予的那一步执行。有多个部分的单元先在各部分上
-//! 准入，各部分都获得授予即到达锁点：只读的部分在授予时读，含写的部分在锁点之后执行。登记从授予
-//! 持有到离开，所以多 shard 单元原子并且可串行化。
+//! 当场准入时执行，否则以 shard 所在核的排序键排队。有多个部分的单元先在各部分上准入，各部分都
+//! 获得授予即到达锁点：只读的部分在授予时读，含写的部分在锁点之后执行。登记从授予持有到离开，
+//! 所以多 shard 单元原子并且可串行化。
 //!
-//! 每个部分在一次借用之内执行完毕，其间不穿插别的单元。部分执行完毕即收尾：新建的列表交接给
-//! 等待者，之后它的登记才离开。所以单元先追加、再弹出同一列表时，自己先拿到元素。离开可能授予
-//! 排队的新队首；扫描任务在 [`Engine::sweep_needed`] 就绪时调用 [`Engine::sweep`]，授予其余
-//! 变得可授予的登记。
+//! 每个部分的执行与收尾在一次借用之内完成，其间不穿插别的单元：新建的列表交接给等待者，所以
+//! 单元先追加、再弹出同一列表时，自己先拿到元素。多 shard 单元的部分收尾之后登记才离开；单 shard
+//! 单元与阻塞弹出在获得授予的那一步内执行、收尾并离开，这一步内的先后不可观察。离开可能授予
+//! 排队的新队首；扫描任务在 [`Engine::until_sweep_needed`] 就绪时调用 [`Engine::sweep`]，授予
+//! 其余变得可授予的登记。
 //!
 //! # 借用
 //!
 //! 每次状态转移都在站点的一次借用之内完成。本核单元的借用随 [`Outcomes`] 交给调用方：取结果
 //! 时逐个执行操作，析构时执行余下的操作并收尾。所以 [`Submitted`] 与 [`Outcomes`] 都不能跨越
 //! await 持有。waker 的析构与唤醒可能重新进入 engine，所以都在借用放回之后进行。
+//!
+//! # 内联
+//!
+//! 热路径是本核单元的提交与取结果。承重的内联注解有三组：
+//!
+//! 1. [`Engine::submit`] 的 `inline(always)` 与 `cold_path`，[`Engine::pop_front_or_wait`] 与
+//!    `coordinate` 的 `inline(never)`：当场准入的一支就地构造结果，交给协调者的一支与阻塞弹出
+//!    不拖进调用方的栈帧。
+//! 2. [`Unit`] 与 `Operations`（含它的 `IntoIter`）在生产构建里的全部方法，[`Outcomes`] 取结果的
+//!    `next` 与 `execute`，`Shard::execute`、`Site::execute` 与 `admits_locally` 的
+//!    `inline(always)`：操作留在寄存器里，原因见 `Operations` 的文档。
+//! 3. protocol 层 `redis::unit::issue` 与 `redis::execute::reply_or_pend` 的 `inline(always)`：
+//!    单元与它的结果在命令的处理里就地取用。
+//!
+//! 它们守住的数字：`benches/kv_load.rs`，单核，随机键，一条连接，三轮取中位数。
+//!
+//! | 负载 | 流水线深度 | ops/s | 批次往返 p50 |
+//! |---|---|---|---|
+//! | SET | 1 | 381,290 | 2.5 µs |
+//! | SET | 32 | 3,594,880 | 8.3 µs |
+//! | GET | 1 | 376,650 | 2.5 µs |
+//! | GET | 32 | 3,984,117 | 7.6 µs |
+//!
+//! 其余 `#[inline]` 只是提示。单次运行的波动可达数成，对照时交错运行、取中位数。
 //!
 //! # 协议
 //!
@@ -45,7 +79,8 @@
 //! # 边界
 //!
 //! engine 只认识键、值与其上的操作。期限由上层判断，到期时经句柄取消等待。engine 自己不读取
-//! 时钟：只读注入的物理时钟（[`PhysicalClock`]），并且只用于排序键。
+//! 时钟：只读注入的物理时钟（[`PhysicalClock`]），并且只用于排序键。serving 层以各核共用的起点
+//! 构造单调时钟注入，测试注入手动时钟。
 
 mod deferred_wakers;
 mod handle;
@@ -148,17 +183,20 @@ impl Engine {
         deferred_wakers::transition(&self.site, |site| ((), site.receive(from, message)));
     }
 
-    /// 扫描本 shard 的 VLL：授予离开之后变得可授予、却不是队首的排队登记，执行其中的单 shard
-    /// 单元。
+    /// 扫描本 shard 的 VLL：授予离开之后变得可授予、却不是队首的排队登记，并在同一步级联处理完：
+    /// 单 shard 单元执行，阻塞弹出弹出或入队等待者，多 shard 单元的部分向协调者报告授予。单核
+    /// 部署的 VLL 恒空，扫描什么也不做。
     pub fn sweep(&self) {
         deferred_wakers::transition(&self.site, |site| ((), site.sweep()));
     }
 
     /// 本 shard 需要扫描时就绪：最近一次离开之后仍有排队的登记，并且此后没有扫描过。每次轮询
     /// 各借用一次 engine，不跨越 await 持有借用。
-    pub fn sweep_needed(&self) -> impl Future<Output = ()> + '_ {
+    pub fn until_sweep_needed(&self) -> impl Future<Output = ()> + '_ {
         poll_fn(|context| {
-            deferred_wakers::transition(&self.site, |site| site.poll_sweep_needed(context.waker()))
+            deferred_wakers::transition(&self.site, |site| {
+                site.poll_until_sweep_needed(context.waker())
+            })
         })
     }
 

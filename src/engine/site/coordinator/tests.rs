@@ -6,14 +6,14 @@ use std::task::{Poll, Waker};
 use bytes::Bytes;
 use smallvec::smallvec;
 
-use super::{Coordinator, Step};
+use super::{Coordinator, Effects};
 use crate::engine::Unit;
 use crate::engine::deferred_wakers::DeferredWakers;
 use crate::engine::operation::{Outcome, OwnedOutcomes};
 use crate::engine::routing::key_on;
 use crate::engine::shard::{BlockingPopKey, PopOutcome, Shard, WaiterId};
 use crate::engine::site::clock::{Clock, ManualClock};
-use crate::engine::site::message::{OwnedOperations, PopReply, Report, Request, Verdict};
+use crate::engine::site::message::{Grant, OwnedOperations, PopReply, Report, Request, Verdict};
 use crate::engine::unit_address::UnitAddress;
 use crate::runtime::cores::CoreId;
 use crate::runtime::testing::Flag;
@@ -72,14 +72,14 @@ fn taken(coordinator: &mut Coordinator, unit: UnitAddress) -> OwnedOutcomes {
 fn a_cancel_requested_before_the_waiter_id_is_forwarded_when_it_arrives() {
     let mut coordinator = Coordinator::new(HERE);
     let mut clock = clock();
-    let unit = coordinator.insert_pop_requested(SHARD);
+    let unit = coordinator.insert_pop_front_or_wait(SHARD);
     let flag = flagged(&mut coordinator, unit);
 
-    let Step { wakers, requests } = coordinator.cancel_wait(unit);
+    let Effects { wakers, requests } = coordinator.cancel_wait(unit);
     assert!(wakers.is_empty());
     assert_eq!(cancel_of(&requests), None, "编号未到，只记下意图");
     let id = waiter_id();
-    let Step { wakers, requests } =
+    let Effects { wakers, requests } =
         coordinator.accept(SHARD, unit, Report::Pop(PopReply::Enqueued(id)), &mut clock);
     assert_eq!(
         cancel_of(&requests),
@@ -89,12 +89,13 @@ fn a_cancel_requested_before_the_waiter_id_is_forwarded_when_it_arrives() {
     apply(wakers);
     assert!(flag.is_set(), "单元成为等待者时唤醒句柄");
     assert!(coordinator.is_waiter(unit));
-    let Step { wakers, requests } = coordinator.cancel_wait(unit);
+    let Effects { wakers, requests } = coordinator.cancel_wait(unit);
     assert!(wakers.is_empty());
     assert_eq!(cancel_of(&requests), None, "取消只转发一次");
 
     let flag = flagged(&mut coordinator, unit);
-    let Step { wakers, requests } = coordinator.accept(SHARD, unit, Report::Cancelled, &mut clock);
+    let Effects { wakers, requests } =
+        coordinator.accept(SHARD, unit, Report::Cancelled, &mut clock);
     assert_eq!(cancel_of(&requests), None);
     apply(wakers);
     assert!(flag.is_set(), "结果定下时唤醒句柄");
@@ -109,23 +110,23 @@ fn a_cancel_requested_before_the_waiter_id_is_forwarded_when_it_arrives() {
 fn a_detached_unit_never_wakes_and_is_reclaimed_once_no_replies_are_due() {
     let mut coordinator = Coordinator::new(HERE);
     let mut clock = clock();
-    let unit = coordinator.insert_pop_requested(SHARD);
+    let unit = coordinator.insert_pop_front_or_wait(SHARD);
     let flag = flagged(&mut coordinator, unit);
 
-    let Step { wakers, requests } = coordinator.abandon(unit);
+    let Effects { wakers, requests } = coordinator.abandon(unit);
     assert_eq!(cancel_of(&requests), None, "编号未到，只记下意图");
     assert!(!wakers.is_empty(), "句柄留下的 waker 交回析构");
     apply(wakers);
     assert!(!flag.is_set(), "析构句柄不唤醒");
 
     let id = waiter_id();
-    let Step { wakers, requests } =
+    let Effects { wakers, requests } =
         coordinator.accept(SHARD, unit, Report::Pop(PopReply::Enqueued(id)), &mut clock);
     assert_eq!(cancel_of(&requests), Some((SHARD, id)));
     assert!(wakers.is_empty(), "脱离句柄的待定单元不唤醒");
     assert!(!coordinator.is_empty(), "等交接或取消的回复");
 
-    let Step { wakers, requests } = coordinator.accept(
+    let Effects { wakers, requests } = coordinator.accept(
         SHARD,
         unit,
         Report::HandedOff(Bytes::from_static(b"a")),
@@ -139,8 +140,8 @@ fn a_detached_unit_never_wakes_and_is_reclaimed_once_no_replies_are_due() {
 fn a_ready_unit_is_reclaimed_as_soon_as_it_is_detached() {
     let mut coordinator = Coordinator::new(HERE);
     let mut clock = clock();
-    let unit = coordinator.insert_pop_requested(SHARD);
-    let Step { wakers, requests } = coordinator.accept(
+    let unit = coordinator.insert_pop_front_or_wait(SHARD);
+    let Effects { wakers, requests } = coordinator.accept(
         SHARD,
         unit,
         Report::Pop(PopReply::Popped(Ok(Bytes::from_static(b"a")))),
@@ -149,7 +150,7 @@ fn a_ready_unit_is_reclaimed_as_soon_as_it_is_detached() {
     assert!(wakers.is_empty() && requests.is_empty());
     assert!(!coordinator.is_waiter(unit), "当场弹出不入队等待者");
 
-    let Step { wakers, requests } = coordinator.abandon(unit);
+    let Effects { wakers, requests } = coordinator.abandon(unit);
     assert!(wakers.is_empty() && requests.is_empty());
     assert!(coordinator.is_empty(), "结果随脱离句柄的待定单元丢弃");
 }
@@ -157,7 +158,7 @@ fn a_ready_unit_is_reclaimed_as_soon_as_it_is_detached() {
 #[test]
 fn polling_keeps_a_waker_that_will_wake_and_hands_back_a_replaced_one() {
     let mut coordinator = Coordinator::new(HERE);
-    let unit = coordinator.insert_pop_requested(SHARD);
+    let unit = coordinator.insert_pop_front_or_wait(SHARD);
     let flag = Arc::new(Flag::default());
     let waker = Waker::from(Arc::clone(&flag));
 
@@ -170,7 +171,7 @@ fn polling_keeps_a_waker_that_will_wake_and_hands_back_a_replaced_one() {
     apply(wakers);
     assert!(!flag.is_set());
 
-    let Step { wakers, requests } = coordinator.abandon(unit);
+    let Effects { wakers, requests } = coordinator.abandon(unit);
     assert_eq!(cancel_of(&requests), None);
     apply(wakers);
 }
@@ -222,7 +223,7 @@ impl Scenario {
         let operations = unit.into_operations();
         let mut coordinator = Coordinator::new(HERE);
         let mut clock = Clock::new(HERE, cores, Rc::new(ManualClock::default()));
-        let (unit, Step { wakers, requests }) =
+        let (unit, Effects { wakers, requests }) =
             coordinator.insert_unit(&operations, cores, &mut clock);
         assert!(wakers.is_empty());
         let admits = sent(&requests);
@@ -241,7 +242,7 @@ impl Scenario {
     /// `shard` 交来报告，返回这一步发出的请求；结果定下时没有 waker 可唤醒。
     #[track_caller]
     fn report(&mut self, shard: usize, report: Report) -> Vec<(usize, Sent)> {
-        let Step { wakers, requests } =
+        let Effects { wakers, requests } =
             self.coordinator
                 .accept(CoreId::new(shard), self.unit, report, &mut self.clock);
         apply(wakers);
@@ -266,14 +267,14 @@ fn registrations<const N: usize>() -> [RegistrationId; N] {
 }
 
 fn admitted(registration: RegistrationId) -> Report {
-    Report::Admission(Verdict::Granted {
+    Report::Verdict(Verdict::Granted(Grant {
         registration,
         reads: None,
-    })
+    }))
 }
 
 fn rejected(conflict: SortKey) -> Report {
-    Report::Admission(Verdict::Rejected {
+    Report::Verdict(Verdict::Rejected {
         conflict,
         operations: OwnedOperations::new(),
     })
@@ -287,11 +288,11 @@ fn stored() -> Report {
 fn a_follow_up_grant_superseded_by_a_readmit_is_dropped() {
     let (mut scenario, admits, first) = Scenario::new(3, &[1, 2]);
     assert_eq!(admits, [(1, Sent::Admit(first)), (2, Sent::Admit(first))]);
-    let [waiting, readmitted, granted] = registrations();
+    let [queued, readmitted, granted] = registrations();
 
     assert!(
         scenario
-            .report(1, Report::Admission(Verdict::Waiting(waiting)))
+            .report(1, Report::Verdict(Verdict::Queued(queued)))
             .is_empty()
     );
     let conflict = SortKey::new(first.get() + 100);
@@ -304,16 +305,16 @@ fn a_follow_up_grant_superseded_by_a_readmit_is_dropped() {
         panic!("新一轮：遭到拒绝的部分重新准入，排队的登记重新准入：{restarted:?}")
     };
     assert!(*second > conflict, "新一轮的排序键大于冲突的排序键");
-    assert_eq!((*registration, readmit_key), (waiting, second));
+    assert_eq!((*registration, readmit_key), (queued, second));
 
     assert!(
         scenario
             .report(
                 1,
-                Report::Granted {
-                    registration: waiting,
+                Report::Granted(Grant {
+                    registration: queued,
                     reads: None,
-                },
+                }),
             )
             .is_empty(),
         "被 Readmit 取代的登记的授予丢弃"
@@ -334,7 +335,7 @@ fn a_follow_up_grant_superseded_by_a_readmit_is_dropped() {
 #[test]
 fn outdated_verdicts_are_requested_again_at_the_current_key() {
     let (mut scenario, _, first) = Scenario::new(4, &[1, 2, 3]);
-    let [waiting, granted, readmitted, admitted_again] = registrations();
+    let [queued, granted, readmitted, admitted_again] = registrations();
 
     let restarted = scenario.report(1, rejected(SortKey::new(first.get() + 100)));
     let [(1, Sent::Admit(second))] = restarted.as_slice() else {
@@ -342,8 +343,8 @@ fn outdated_verdicts_are_requested_again_at_the_current_key() {
     };
     let second = *second;
     assert_eq!(
-        scenario.report(2, Report::Admission(Verdict::Waiting(waiting))),
-        [(2, Sent::Readmit(waiting, second))],
+        scenario.report(2, Report::Verdict(Verdict::Queued(queued))),
+        [(2, Sent::Readmit(queued, second))],
         "过时的排队登记以本轮的排序键重新准入"
     );
     let behind = SortKey::new(first.get() + 1);
@@ -403,10 +404,10 @@ fn the_lock_point_departs_read_only_parts_and_proceeds_the_rest() {
     };
 
     let read_only = |registration, value| {
-        Report::Admission(Verdict::Granted {
+        Report::Verdict(Verdict::Granted(Grant {
             registration,
             reads: reads(value),
-        })
+        }))
     };
     assert!(scenario.report(1, read_only(one, b"1")).is_empty());
     assert!(scenario.report(2, admitted(two)).is_empty());
@@ -442,10 +443,10 @@ fn a_read_only_unit_settles_at_the_lock_point_and_wakes_its_handle() {
     let flag = flagged(&mut scenario.coordinator, scenario.unit);
     let [one, two] = registrations();
     let read = |registration| {
-        Report::Admission(Verdict::Granted {
+        Report::Verdict(Verdict::Granted(Grant {
             registration,
             reads: Some(smallvec![Outcome::Get(Ok(None))]),
-        })
+        }))
     };
     assert!(scenario.report(1, read(one)).is_empty());
     assert!(!flag.is_set());
@@ -462,7 +463,7 @@ fn a_read_only_unit_settles_at_the_lock_point_and_wakes_its_handle() {
 fn a_detached_unit_runs_through_a_new_round_to_completion() {
     let (mut scenario, _, first) = Scenario::new(3, &[1, 2]);
     let [granted, readmitted, other] = registrations();
-    let Step { wakers, requests } = scenario.coordinator.abandon(scenario.unit);
+    let Effects { wakers, requests } = scenario.coordinator.abandon(scenario.unit);
     assert!(
         wakers.is_empty() && requests.is_empty(),
         "句柄析构不放弃准入"

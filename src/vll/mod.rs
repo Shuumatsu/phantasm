@@ -88,7 +88,7 @@ pub struct Vll<P> {
     occupancy: Occupancy,
     scratch: Scratch,
     /// 排队的登记数：离开据此置位待扫描标记，扫描据此提前结束，都不必遍历队列。
-    waiting: usize,
+    queued: usize,
     /// 见 [`Self::needs_sweep`]。
     departed_since_sweep: bool,
 }
@@ -102,15 +102,15 @@ struct Registration<P> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
-    Waiting,
+    Queued,
     Granted,
 }
 
 /// 排队的登记转为授予。不取 `&mut Vll`：调用方正借着队列里的这个登记。
-fn grant<P>(registration: &mut Registration<P>, waiting: &mut usize) {
-    debug_assert_eq!(registration.phase, Phase::Waiting);
+fn grant<P>(registration: &mut Registration<P>, queued: &mut usize) {
+    debug_assert_eq!(registration.phase, Phase::Queued);
     registration.phase = Phase::Granted;
-    *waiting -= 1;
+    *queued -= 1;
 }
 
 impl<P> Vll<P> {
@@ -123,7 +123,7 @@ impl<P> Vll<P> {
             registrations: Queue::new(),
             occupancy: Occupancy::new(buckets.index_count()),
             scratch: Scratch::new(buckets.index_count()),
-            waiting: 0,
+            queued: 0,
             departed_since_sweep: false,
         }
     }
@@ -169,12 +169,12 @@ impl<P> Vll<P> {
         }
 
         let phase = if self.conflicts_before(successor, &access) {
-            Phase::Waiting
+            Phase::Queued
         } else {
             Phase::Granted
         };
         self.occupancy.occupy(&access);
-        self.waiting += usize::from(phase == Phase::Waiting);
+        self.queued += usize::from(phase == Phase::Queued);
         let registration = Registration {
             key,
             access,
@@ -214,11 +214,11 @@ impl<P> Vll<P> {
             payload,
         } = self.registrations.remove(id).ok_or(NotOutstanding)?;
         self.occupancy.release(&access);
-        if phase == Phase::Waiting {
-            self.waiting -= 1;
+        if phase == Phase::Queued {
+            self.queued -= 1;
         }
-        let granted = self.grant_waiting_head();
-        self.departed_since_sweep = self.waiting > 0;
+        let granted = self.grant_queued_head();
+        self.departed_since_sweep = self.queued > 0;
         Ok(Departed {
             key,
             payload,
@@ -227,12 +227,12 @@ impl<P> Vll<P> {
         })
     }
 
-    fn grant_waiting_head(&mut self) -> Option<RegistrationId> {
+    fn grant_queued_head(&mut self) -> Option<RegistrationId> {
         let (id, head) = self.registrations.head_mut()?;
         if head.phase == Phase::Granted {
             return None;
         }
-        grant(head, &mut self.waiting);
+        grant(head, &mut self.queued);
         Some(id)
     }
 
@@ -247,19 +247,19 @@ impl<P> Vll<P> {
         self.departed_since_sweep = false;
         let mut scanned = 0;
         // 最后一个排队的登记之后都已授予，扫描到那里为止。
-        let mut waiting_ahead = self.waiting;
+        let mut queued_ahead = self.queued;
         let mut cursor = self.registrations.head();
         while let Some(id) = cursor {
-            if scanned == budget || waiting_ahead == 0 {
+            if scanned == budget || queued_ahead == 0 {
                 break;
             }
             scanned += 1;
             let registration = self.registrations.get_mut(id).expect("游标指向在途的登记");
             let contended = self.scratch.mark(&registration.access);
-            if registration.phase == Phase::Waiting {
-                waiting_ahead -= 1;
+            if registration.phase == Phase::Queued {
+                queued_ahead -= 1;
                 if !contended {
-                    grant(registration, &mut self.waiting);
+                    grant(registration, &mut self.queued);
                     granted.extend([id]);
                 }
             }
@@ -327,15 +327,15 @@ impl<P> Vll<P> {
             }
         }
         assert_eq!(
-            self.waiting,
+            self.queued,
             registrations
                 .iter()
-                .filter(|registration| registration.phase == Phase::Waiting)
+                .filter(|registration| registration.phase == Phase::Queued)
                 .count(),
             "排队数与队列一致"
         );
         assert!(
-            !self.departed_since_sweep || self.waiting > 0,
+            !self.departed_since_sweep || self.queued > 0,
             "待扫描标记只在仍有排队的登记时置位"
         );
         self.occupancy.check(

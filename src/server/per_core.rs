@@ -116,7 +116,7 @@ async fn deliver_messages(state: Rc<ServerState>, mut inbox: Inbox<Message>) {
 /// 扫描任务：本 shard 需要扫描时，等这一轮其余的任务跑完再扫描一次，每轮至多一次。
 async fn sweep_registrations(state: Rc<ServerState>) {
     loop {
-        state.engine().sweep_needed().await;
+        state.engine().until_sweep_needed().await;
         yield_now().await;
         state.engine().sweep();
     }

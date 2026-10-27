@@ -57,9 +57,9 @@ fn sweep_around_a_queued_blocking_pop(
         },
         set_operation(&far, b"first"),
     ])));
-    let mut sweep_needed = pin!(engine.sweep_needed());
+    let mut until_sweep_needed = pin!(engine.until_sweep_needed());
     assert!(
-        sweep_needed
+        until_sweep_needed
             .as_mut()
             .poll(&mut Context::from_waker(sweeper))
             .is_pending()
@@ -76,7 +76,7 @@ fn sweep_around_a_queued_blocking_pop(
         key: behind.as_bytes(),
     }])));
     assert_eq!(cores.deliver_kinds(0, 1), [MessageKind::Admit]);
-    assert_eq!(cores.deliver_kinds(1, 0), [MessageKind::AdmissionGranted]);
+    assert_eq!(cores.deliver_kinds(1, 0), [MessageKind::VerdictGranted]);
     after_departure();
 
     engine.sweep();
@@ -429,9 +429,9 @@ mod unit_across_shards {
             cores.deliver(0, 1).is_none() && cores.deliver(0, 2).is_none(),
             "每个 shard 的操作合成一条 Admit"
         );
-        assert_eq!(cores.deliver_kinds(1, 0), [MessageKind::AdmissionGranted]);
+        assert_eq!(cores.deliver_kinds(1, 0), [MessageKind::VerdictGranted]);
         assert!(executed_shards().is_empty(), "还差 2 号 shard 的授予");
-        assert_eq!(cores.deliver_kinds(2, 0), [MessageKind::AdmissionGranted]);
+        assert_eq!(cores.deliver_kinds(2, 0), [MessageKind::VerdictGranted]);
         assert_eq!(executed_shards(), [0], "锁点之后本核的部分随 Proceed 执行");
 
         assert_eq!(cores.deliver_kinds(0, 1), [MessageKind::Proceed]);
@@ -479,9 +479,9 @@ mod unit_across_shards {
         let flag = flagged(&mut handle);
 
         assert_eq!(cores.deliver_kinds(0, 2), [MessageKind::Admit]);
-        assert_eq!(cores.deliver_kinds(2, 0), [MessageKind::AdmissionGranted]);
+        assert_eq!(cores.deliver_kinds(2, 0), [MessageKind::VerdictGranted]);
         assert_eq!(cores.deliver_kinds(0, 1), [MessageKind::Admit]);
-        assert_eq!(cores.deliver_kinds(1, 0), [MessageKind::AdmissionGranted]);
+        assert_eq!(cores.deliver_kinds(1, 0), [MessageKind::VerdictGranted]);
         assert!(!flag.is_set(), "1 号 shard 的部分含写，锁点之后才执行");
         assert_eq!(cores.deliver_kinds(0, 1), [MessageKind::Proceed]);
         assert_eq!(
@@ -525,7 +525,7 @@ mod remote_blocking_pop {
 
         let mut handle = blocking_pop(cores.engine(0), list.as_bytes());
         handle.cancel_wait();
-        assert_eq!(cores.deliver_kinds(0, 1), [MessageKind::PopOrWait]);
+        assert_eq!(cores.deliver_kinds(0, 1), [MessageKind::PopFrontOrWait]);
         assert_eq!(cores.deliver_kinds(1, 0), [MessageKind::Pop]);
         assert_eq!(
             popped(&mut handle).as_deref(),
@@ -606,7 +606,7 @@ mod remote_blocking_pop {
         waiter.cancel_wait();
         assert_eq!(
             cores.deliver_kinds(0, 1),
-            [MessageKind::PopOrWait],
+            [MessageKind::PopFrontOrWait],
             "编号未到，取消只记下意图"
         );
         assert_eq!(cores.deliver_kinds(1, 0), [MessageKind::Pop]);
@@ -800,7 +800,7 @@ mod admission {
             [MessageKind::Admit],
             "排队的本核单元不发消息"
         );
-        assert_eq!(cores.deliver_kinds(1, 0), [MessageKind::AdmissionGranted]);
+        assert_eq!(cores.deliver_kinds(1, 0), [MessageKind::VerdictGranted]);
         assert!(
             flag.is_set(),
             "本核的部分随 Proceed 执行并离开，级联完成排队的单元"
@@ -839,7 +839,7 @@ mod admission {
         );
         assert_eq!(
             cores.deliver_kinds(1, 0),
-            [MessageKind::AdmissionGranted],
+            [MessageKind::VerdictGranted],
             "与登记冲突的 Execute 排队，不回复"
         );
         assert_eq!(cores.deliver_kinds(0, 1), [MessageKind::Proceed]);
@@ -904,7 +904,7 @@ mod admission {
     }
 
     #[test]
-    fn a_sweep_grants_a_waiting_registration_that_a_departure_behind_the_head_unblocked() {
+    fn a_sweep_grants_a_queued_registration_that_a_departure_behind_the_head_unblocked() {
         let cores = Cores::new(3);
         let engine = cores.engine(0);
         let (head, behind) = (cores.key_on(0, "head"), cores.key_on(0, "behind"));
@@ -918,24 +918,24 @@ mod admission {
             set_operation(&behind, b"second"),
             set_operation(&near, b"second"),
         ])));
-        let mut waiting = pending(engine.submit(unit_of(&[Operation::Get {
+        let mut queued = pending(engine.submit(unit_of(&[Operation::Get {
             key: behind.as_bytes(),
         }])));
-        let flag = flagged(&mut waiting);
+        let flag = flagged(&mut queued);
         let sweeper = Arc::new(Flag::default());
-        let mut sweep_needed = pin!(engine.sweep_needed());
+        let mut until_sweep_needed = pin!(engine.until_sweep_needed());
         let waker = Waker::from(Arc::clone(&sweeper));
         let mut context = Context::from_waker(&waker);
-        assert!(sweep_needed.as_mut().poll(&mut context).is_pending());
+        assert!(until_sweep_needed.as_mut().poll(&mut context).is_pending());
 
         assert_eq!(cores.deliver_kinds(0, 1), [MessageKind::Admit]);
-        assert_eq!(cores.deliver_kinds(1, 0), [MessageKind::AdmissionGranted]);
+        assert_eq!(cores.deliver_kinds(1, 0), [MessageKind::VerdictGranted]);
         assert!(
             !flag.is_set(),
             "离开的登记不在队首，队首已获授予，离开不授予排队的登记"
         );
         assert!(sweeper.is_set(), "离开之后需要扫描，唤醒扫描任务");
-        assert!(sweep_needed.as_mut().poll(&mut context).is_ready());
+        assert!(until_sweep_needed.as_mut().poll(&mut context).is_ready());
         assert_eq!(cores.deliver_kinds(0, 1), [MessageKind::Proceed]);
         assert_eq!(cores.deliver_kinds(1, 0), [MessageKind::Executed]);
         let mut outcomes = completed(&mut second);
@@ -947,7 +947,7 @@ mod admission {
         engine.sweep();
         assert!(flag.is_set(), "扫描授予排队的登记，在同一步执行");
         assert!(!engine.needs_sweep());
-        assert_eq!(completed(&mut waiting).got(), Ok(Some(&b"second"[..])));
+        assert_eq!(completed(&mut queued).got(), Ok(Some(&b"second"[..])));
         cores.settle();
         let mut outcomes = completed(&mut first);
         outcomes.stored();
@@ -957,7 +957,8 @@ mod admission {
     }
 
     #[test]
-    fn a_blocking_pop_queued_after_a_departure_that_left_no_waiter_keeps_the_sweeper_waiting() {
+    fn a_blocking_pop_queued_after_a_departure_that_left_nothing_queued_keeps_the_sweeper_waiting()
+    {
         let cores = Cores::new(3);
         let flag = Arc::new(Flag::default());
         super::sweep_around_a_queued_blocking_pop(
@@ -981,9 +982,9 @@ mod admission {
     #[test]
     fn a_single_core_never_needs_a_sweep_and_sweeping_does_nothing() {
         let engine = Engine::new();
-        let mut sweep_needed = pin!(engine.sweep_needed());
+        let mut until_sweep_needed = pin!(engine.until_sweep_needed());
         assert!(
-            sweep_needed
+            until_sweep_needed
                 .as_mut()
                 .poll(&mut Context::from_waker(Waker::noop()))
                 .is_pending()
@@ -1018,7 +1019,7 @@ mod lock_point {
         let flag = flagged(&mut handle);
 
         assert_eq!(cores.deliver_kinds(0, 1), [MessageKind::Admit]);
-        assert_eq!(cores.deliver_kinds(1, 0), [MessageKind::AdmissionGranted]);
+        assert_eq!(cores.deliver_kinds(1, 0), [MessageKind::VerdictGranted]);
         assert!(flag.is_set(), "读随授予带回，一个往返之后在锁点定下结果");
         let mut outcomes = completed(&mut handle);
         assert!(outcomes.got().is_err(), "远端的键是列表");
@@ -1064,7 +1065,7 @@ mod lock_point {
         else {
             panic!("1 号 shard 上的部分获得授予：{granted:?}")
         };
-        assert_eq!(cores.deliver_kinds(1, 0), [MessageKind::AdmissionGranted]);
+        assert_eq!(cores.deliver_kinds(1, 0), [MessageKind::VerdictGranted]);
         recorder.take();
         assert_eq!(cores.deliver_kinds(0, 1), [MessageKind::Proceed]);
         let events = recorder.take();
@@ -1106,7 +1107,7 @@ mod rounds {
     };
 
     #[test]
-    fn a_rejected_unit_readmits_its_waiting_part_and_drops_the_superseded_grant() {
+    fn a_rejected_unit_readmits_its_queued_part_and_drops_the_superseded_grant() {
         let cores = Cores::new(3);
         let (x, y) = (cores.key_on(1, "x"), cores.key_on(2, "y"));
         let (w, u) = (cores.key_on(0, "w"), cores.key_on(0, "u"));
@@ -1135,12 +1136,12 @@ mod rounds {
         assert_eq!(cores.deliver_kinds(0, 1), [MessageKind::Admit]);
         assert_eq!(
             cores.deliver_kinds(2, 0),
-            [MessageKind::AdmissionGranted, MessageKind::AdmissionWaiting],
+            [MessageKind::VerdictGranted, MessageKind::VerdictQueued],
             "A 在 2 号 shard 上排在排序键更小的 C 之后"
         );
         assert_eq!(
             cores.deliver_kinds(1, 0),
-            [MessageKind::Admit, MessageKind::AdmissionRejected],
+            [MessageKind::Admit, MessageKind::VerdictRejected],
             "1 号 shard 上已授予、冲突的 B 排序键更大，A 遭到拒绝"
         );
         assert_eq!(
@@ -1153,13 +1154,13 @@ mod rounds {
             [
                 MessageKind::Executed,
                 MessageKind::Granted,
-                MessageKind::AdmissionGranted,
+                MessageKind::VerdictGranted,
             ],
             "C 离开授予 A 排队的登记，那条 Granted 先于 Readmit 的裁决到达，A 丢弃它"
         );
         assert_eq!(
             cores.deliver_kinds(0, 1),
-            [MessageKind::AdmissionGranted, MessageKind::Admit],
+            [MessageKind::VerdictGranted, MessageKind::Admit],
             "遭到拒绝的部分以新一轮的排序键重新准入"
         );
         cores.settle();
@@ -1203,27 +1204,27 @@ mod rounds {
         assert_eq!(cores.deliver_kinds(0, 1), [MessageKind::Admit]);
         assert_eq!(
             cores.deliver_kinds(1, 0),
-            [MessageKind::Admit, MessageKind::AdmissionRejected],
+            [MessageKind::Admit, MessageKind::VerdictRejected],
             "A 在 1 号 shard 上遭到拒绝，以大于 B 的排序键开第二轮"
         );
         assert_eq!(cores.deliver_kinds(0, 2), [MessageKind::Admit]);
         assert_eq!(
             cores.deliver_kinds(2, 0),
-            [MessageKind::Admit, MessageKind::AdmissionRejected],
+            [MessageKind::Admit, MessageKind::VerdictRejected],
             "首轮的拒绝到达时已经过时，冲突的 D 排序键却大于第二轮的排序键"
         );
         assert_eq!(
             cores.deliver_kinds(0, 2),
-            [MessageKind::AdmissionGranted, MessageKind::Admit],
+            [MessageKind::VerdictGranted, MessageKind::Admit],
             "过时的拒绝开第三轮：遭到拒绝的部分以大于 D 的排序键重新准入"
         );
         assert_eq!(
             cores.deliver_kinds(0, 1),
-            [MessageKind::AdmissionGranted, MessageKind::Admit]
+            [MessageKind::VerdictGranted, MessageKind::Admit]
         );
         assert_eq!(
             cores.deliver_kinds(1, 0),
-            [MessageKind::Proceed, MessageKind::AdmissionGranted]
+            [MessageKind::Proceed, MessageKind::VerdictGranted]
         );
         assert_eq!(
             cores.deliver_kinds(0, 1),
@@ -1274,17 +1275,17 @@ mod rounds {
         assert_eq!(cores.deliver_kinds(0, 2), [MessageKind::Admit]);
         assert_eq!(
             cores.deliver_kinds(2, 0),
-            [MessageKind::Admit, MessageKind::AdmissionRejected]
+            [MessageKind::Admit, MessageKind::VerdictRejected]
         );
         assert_eq!(
             cores.deliver_kinds(1, 0),
-            [MessageKind::AdmissionGranted],
+            [MessageKind::VerdictGranted],
             "首轮的授予到达时已经过时"
         );
         assert_eq!(cores.deliver_kinds(0, 1), [MessageKind::Readmit]);
         assert_eq!(
             cores.deliver_kinds(1, 0),
-            [MessageKind::AdmissionGranted],
+            [MessageKind::VerdictGranted],
             "部分离开时先级联执行排在它后面的单 shard 单元，重新准入的登记随即获得授予"
         );
         completed(&mut queued).stored();
@@ -1464,10 +1465,10 @@ mod abandon {
 
         assert!(!cores.engine(0).is_quiescent(), "两个远端部分的裁决还没到");
         assert_eq!(cores.deliver_kinds(0, 1), [MessageKind::Admit]);
-        assert_eq!(cores.deliver_kinds(1, 0), [MessageKind::AdmissionGranted]);
+        assert_eq!(cores.deliver_kinds(1, 0), [MessageKind::VerdictGranted]);
         assert!(!cores.engine(0).is_quiescent(), "还差一个部分的裁决");
         assert_eq!(cores.deliver_kinds(0, 2), [MessageKind::Admit]);
-        assert_eq!(cores.deliver_kinds(2, 0), [MessageKind::AdmissionGranted]);
+        assert_eq!(cores.deliver_kinds(2, 0), [MessageKind::VerdictGranted]);
         assert!(
             !cores.engine(0).is_quiescent(),
             "句柄析构不放弃准入：越过锁点，等两个远端部分的 Executed"
@@ -1492,7 +1493,7 @@ mod abandon {
         let list = remote_list(&cores);
         drop(blocking_pop(cores.engine(0), list.as_bytes()));
 
-        assert_eq!(cores.deliver_kinds(0, 1), [MessageKind::PopOrWait]);
+        assert_eq!(cores.deliver_kinds(0, 1), [MessageKind::PopFrontOrWait]);
         assert_eq!(cores.deliver_kinds(1, 0), [MessageKind::Pop]);
         assert_eq!(
             cores.deliver_kinds(0, 1),
@@ -1511,7 +1512,7 @@ mod abandon {
         push(cores.engine(1), list.as_bytes(), &[b"a"]);
         drop(blocking_pop(cores.engine(0), list.as_bytes()));
 
-        assert_eq!(cores.deliver_kinds(0, 1), [MessageKind::PopOrWait]);
+        assert_eq!(cores.deliver_kinds(0, 1), [MessageKind::PopFrontOrWait]);
         assert!(!cores.engine(0).is_quiescent(), "等 Pop");
         assert_eq!(cores.deliver_kinds(1, 0), [MessageKind::Pop]);
         assert!(
@@ -1697,7 +1698,7 @@ mod wakers {
         let mut pusher = pending(cores.engine(0).submit(unit));
         assert_eq!(reentry.count(), 0, "锁点之前本核的部分不执行");
         assert_eq!(cores.deliver_kinds(0, 1), [MessageKind::Admit]);
-        assert_eq!(cores.deliver_kinds(1, 0), [MessageKind::AdmissionGranted]);
+        assert_eq!(cores.deliver_kinds(1, 0), [MessageKind::VerdictGranted]);
         assert_eq!(
             reentry.count(),
             2,
@@ -1787,7 +1788,7 @@ mod wakers {
 
         assert_eq!(cores.deliver_kinds(0, 1), [MessageKind::Admit]);
         assert_eq!(reentry.count(), 0);
-        assert_eq!(cores.deliver_kinds(1, 0), [MessageKind::AdmissionGranted]);
+        assert_eq!(cores.deliver_kinds(1, 0), [MessageKind::VerdictGranted]);
         assert_eq!(
             reentry.count(),
             2,
@@ -1819,7 +1820,7 @@ mod wakers {
 
         assert_eq!(cores.deliver_kinds(0, 1), [MessageKind::Admit]);
         assert_eq!(reentry.count(), 0);
-        assert_eq!(cores.deliver_kinds(1, 0), [MessageKind::AdmissionGranted]);
+        assert_eq!(cores.deliver_kinds(1, 0), [MessageKind::VerdictGranted]);
         assert_eq!(
             reentry.count(),
             2,

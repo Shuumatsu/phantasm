@@ -1,7 +1,7 @@
 //! 参与者：本 shard 上的请求经 VLL 准入，获得授予时执行。
 //!
-//! - 单 shard 单元与阻塞弹出：VLL 为空或者与在途的登记都不冲突时当场执行；否则以本核的排序键
-//!   排队，获得授予的那一步执行、收尾并离开。
+//! - 单 shard 单元与阻塞弹出：VLL 为空或者与在途的登记都不冲突时当场执行；否则以本核（shard
+//!   所在核）的排序键排队，在获得授予的那一步内执行、收尾并离开。
 //! - 多 shard 单元的部分：以协调者的排序键登记，裁决报告给协调者；只读的部分在授予时执行它的读。
 //!   含写的部分在 `Proceed` 时执行、收尾、离开，只读的部分在 `Depart` 时离开。
 //! - 不经 VLL：取消等待者；本核当场准入的单元执行余下的操作并收尾；本核当场准入的阻塞弹出当场
@@ -18,7 +18,7 @@ use smallvec::SmallVec;
 
 use super::PopOrPending;
 use super::clock::Clock;
-use super::message::{OwnedOperations, PopReply, Report, Verdict};
+use super::message::{Grant, OwnedOperations, PopReply, Report, Verdict};
 use crate::engine::observe::Observer;
 use crate::engine::operation::{
     AccessMode, BorrowedOperation, OwnedOutcomes, blocking_pop_outcomes,
@@ -36,8 +36,8 @@ const SWEEP_BUDGET: usize = 128;
 const GRANTED_IS_OUTSTANDING: &str = "授予的登记在途，直到它离开";
 const PARTS_DEPART_ONCE: &str = "只有协调者让部分离开，每个登记恰好一次";
 
-/// 登记的载荷：单元与授予时要做的事。
-pub(super) struct Registration {
+/// 登记者：登记的载荷，单元与授予时要做的事。
+pub(super) struct Registrant {
     unit: UnitAddress,
     work: Work,
 }
@@ -62,7 +62,7 @@ type Granted = SmallVec<[RegistrationId; 4]>;
 /// 以值交回。
 pub(super) struct Participant<'s> {
     shard: &'s mut Shard<UnitAddress>,
-    vll: &'s mut Vll<Registration>,
+    vll: &'s mut Vll<Registrant>,
     clock: &'s mut Clock,
     observer: &'s Observer,
     reports: Reports,
@@ -88,7 +88,7 @@ pub(super) fn popping(key: &[u8]) -> (u64, Mode) {
 /// 访问的迭代器。
 #[inline(always)]
 pub(super) fn conflict<I: IntoIterator<Item = (u64, Mode)>>(
-    vll: &Vll<Registration>,
+    vll: &Vll<Registrant>,
     accesses: impl FnOnce() -> I,
 ) -> Option<AccessIndices> {
     if vll.is_empty() {
@@ -100,7 +100,7 @@ pub(super) fn conflict<I: IntoIterator<Item = (u64, Mode)>>(
 // 不内联：VLL 非空时冲突判定才在热路径上，访问集的计算不必展开进提交单元的调用方。
 #[inline(never)]
 fn conflicting_access(
-    vll: &Vll<Registration>,
+    vll: &Vll<Registrant>,
     accesses: impl IntoIterator<Item = (u64, Mode)>,
 ) -> Option<AccessIndices> {
     let access = vll.access(accesses);
@@ -110,7 +110,7 @@ fn conflicting_access(
 impl<'s> Participant<'s> {
     pub(super) fn new(
         shard: &'s mut Shard<UnitAddress>,
-        vll: &'s mut Vll<Registration>,
+        vll: &'s mut Vll<Registrant>,
         clock: &'s mut Clock,
         observer: &'s Observer,
     ) -> Self {
@@ -134,7 +134,7 @@ impl<'s> Participant<'s> {
             None => self.run(unit, &operations),
             Some(access) => self.queue(
                 access,
-                Registration {
+                Registrant {
                     unit,
                     work: Work::Execute(operations),
                 },
@@ -144,12 +144,12 @@ impl<'s> Participant<'s> {
     }
 
     /// 阻塞弹出：当场准入时弹出或入队等待者，否则排队。
-    pub(super) fn pop_or_wait(mut self, unit: UnitAddress, key: Bytes) -> Reports {
+    pub(super) fn pop_front_or_wait(mut self, unit: UnitAddress, key: Bytes) -> Reports {
         match conflict(self.vll, || [popping(&key)]) {
             None => self.pop(unit, key),
             Some(access) => self.queue(
                 access,
-                Registration {
+                Registrant {
                     unit,
                     work: Work::Pop(key),
                 },
@@ -186,7 +186,7 @@ impl<'s> Participant<'s> {
             ..
         } = self.depart_part(registration);
         self.cascade(granted.into_iter().collect());
-        let Registration {
+        let Registrant {
             unit,
             work: Work::Part(operations),
         } = payload
@@ -200,7 +200,7 @@ impl<'s> Participant<'s> {
     /// 锁点之后含写的部分：执行，收尾，离开，报告 `Executed`，再级联。先交接、再离开：先离开会让
     /// 级联里的弹出拿走欠等待者的元素。
     pub(super) fn proceed(mut self, registration: RegistrationId) -> Reports {
-        let Some(Registration {
+        let Some(Registrant {
             unit,
             work: Work::Part(operations),
         }) = self.vll.payload(registration)
@@ -286,9 +286,9 @@ impl<'s> Participant<'s> {
 
     /// 不能当场准入的单 shard 单元以本核的新排序键排队：排序键大于本 shard 见过的一切排序键，
     /// 所以不会遭到拒绝；与它冲突的登记都在它之前，所以排队。授予由级联处理。
-    fn queue(&mut self, access: AccessIndices, registration: Registration) {
+    fn queue(&mut self, access: AccessIndices, registrant: Registrant) {
         let key = self.clock.next();
-        match self.vll.admit(key, access, registration) {
+        match self.vll.admit(key, access, registrant) {
             Ok(Admitted { granted: false, .. }) => {}
             Ok(Admitted { granted: true, .. }) | Err(_) => {
                 unreachable!("单 shard 单元以最大的排序键排队，不会遭到拒绝，也不会随即授予")
@@ -304,16 +304,13 @@ impl<'s> Participant<'s> {
         unit: UnitAddress,
         operations: OwnedOperations,
     ) {
-        let registration = Registration {
+        let registrant = Registrant {
             unit,
             work: Work::Part(operations),
         };
-        let verdict = match self.vll.admit(key, access, registration) {
-            Ok(Admitted { id, granted: true }) => Verdict::Granted {
-                registration: id,
-                reads: self.grant_part(id),
-            },
-            Ok(Admitted { id, granted: false }) => Verdict::Waiting(id),
+        let verdict = match self.vll.admit(key, access, registrant) {
+            Ok(Admitted { id, granted: true }) => Verdict::Granted(self.grant_part(id)),
+            Ok(Admitted { id, granted: false }) => Verdict::Queued(id),
             Err(Rejected { payload, conflict }) => {
                 let Work::Part(operations) = payload.work else {
                     unreachable!("交还的载荷就是刚交出的部分")
@@ -324,55 +321,57 @@ impl<'s> Participant<'s> {
                 }
             }
         };
-        self.reports.push((unit, Report::Admission(verdict)));
+        self.reports.push((unit, Report::Verdict(verdict)));
     }
 
     /// 部分获得授予：只读的部分随即执行它的读，结果随授予交给协调者；含写的部分等 `Proceed`。
-    fn grant_part(&mut self, id: RegistrationId) -> Option<OwnedOutcomes> {
-        let registration = self.vll.payload(id).expect(GRANTED_IS_OUTSTANDING);
-        let Work::Part(operations) = &registration.work else {
+    fn grant_part(&mut self, id: RegistrationId) -> Grant {
+        let registrant = self.vll.payload(id).expect(GRANTED_IS_OUTSTANDING);
+        let Work::Part(operations) = &registrant.work else {
             unreachable!("只有部分报告授予")
         };
-        let unit = registration.unit;
+        let unit = registrant.unit;
         self.observer
             .granted(unit, self.vll.key(id).expect(GRANTED_IS_OUTSTANDING));
         let read_only = operations
             .iter()
             .all(|operation| operation.mode() == AccessMode::Read);
         if !read_only {
-            return None;
+            return Grant {
+                registration: id,
+                reads: None,
+            };
         }
         let reads = execute_all(self.shard, operations);
         self.observer.executed(Some(unit));
-        Some(reads)
+        Grant {
+            registration: id,
+            reads: Some(reads),
+        }
     }
 
     /// 部分离开，记下 `Departed`。
-    fn depart_part(&mut self, registration: RegistrationId) -> Departed<Registration> {
+    fn depart_part(&mut self, registration: RegistrationId) -> Departed<Registrant> {
         let departed = self.vll.depart(registration).expect(PARTS_DEPART_ONCE);
         self.observer.departed(departed.payload.unit, departed.key);
         departed
     }
 
-    /// 授予的登记按次序处理。单 shard 单元与阻塞弹出在授予的这一步执行完毕并离开，离开授予的新队首
-    /// 排到最后；部分报告授予，留在 VLL 里。
+    /// 授予的登记按次序处理。单 shard 单元与阻塞弹出在授予的这一步内执行、收尾并离开，离开授予的
+    /// 新队首排到最后；部分报告授予，留在 VLL 里。
     fn cascade(&mut self, mut granted: Granted) {
         let mut next = 0;
         while let Some(&id) = granted.get(next) {
             next += 1;
-            let registration = self.vll.payload(id).expect(GRANTED_IS_OUTSTANDING);
-            let unit = registration.unit;
-            if let Work::Part(_) = registration.work {
-                let reads = self.grant_part(id);
-                let report = Report::Granted {
-                    registration: id,
-                    reads,
-                };
+            let registrant = self.vll.payload(id).expect(GRANTED_IS_OUTSTANDING);
+            let unit = registrant.unit;
+            if let Work::Part(_) = registrant.work {
+                let report = Report::Granted(self.grant_part(id));
                 self.reports.push((unit, report));
                 continue;
             }
-            // 先离开、再执行，与先执行、再离开等价：执行、弹出与收尾都不读 VLL，离开授予的新队首
-            // 排在当前登记之后处理。
+            // 这一步内先离开、再执行：执行、弹出与收尾都不读 VLL，离开授予的新队首排在当前登记之后
+            // 处理，所以与先执行、再离开不可区分。
             let departed = self.vll.depart(id).expect(GRANTED_IS_OUTSTANDING);
             granted.extend(departed.granted);
             match departed.payload.work {

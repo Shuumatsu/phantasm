@@ -37,12 +37,12 @@ use clock::Clock;
 #[cfg(test)]
 pub(super) use clock::ManualClock;
 pub use clock::PhysicalClock;
-use coordinator::{Coordinator, Step};
+use coordinator::{Coordinator, Effects};
 pub use message::Message;
 use message::{Body, Request};
 #[cfg(test)]
 pub(crate) use message::{MessageKind, Observed};
-use participant::{Participant, Registration, Reports, accessing, conflict, popping};
+use participant::{Participant, Registrant, Reports, accessing, conflict, popping};
 use single_core::{NeverRead, NoPeers};
 
 /// 部署缺省的桶数：每个 shard 的 VLL 取 2^16 = 65,536 个桶，限定假冲突的概率与计数占用的内存。
@@ -60,7 +60,7 @@ pub(super) struct Site {
     cores: usize,
     mailbox: Rc<dyn Mailbox<Message>>,
     /// 本 shard 在途的登记。
-    vll: Vll<Registration>,
+    vll: Vll<Registrant>,
     /// 本核的排序键时钟，协调者与参与者共用。
     clock: Clock,
     /// 扫描任务等 VLL 需要扫描时留下的 waker。
@@ -149,10 +149,10 @@ impl Site {
         operations: Operations<'_>,
     ) -> (UnitAddress, DeferredWakers) {
         self.enter(|site, wakers| {
-            let (unit, step) =
+            let (unit, effects) =
                 site.coordinator
                     .insert_unit(&operations, site.cores, &mut site.clock);
-            site.follow(unit, step, wakers);
+            site.follow(unit, effects, wakers);
             unit
         })
     }
@@ -165,13 +165,13 @@ impl Site {
             let shard = shard_of(key, site.cores);
             if shard != here || conflict(&site.vll, || [popping(key)]).is_some() {
                 let key = Bytes::copy_from_slice(key);
-                let (unit, step) = site.coordinator.request_pop(shard, key);
-                site.follow(unit, step, wakers);
+                let (unit, effects) = site.coordinator.request_pop_front_or_wait(shard, key);
+                site.follow(unit, effects, wakers);
                 return PopOrPending::Pending(unit);
             }
             let (participant, coordinator) = site.split();
             let (popped_or_pending, reports) =
-                participant.pop_locally(key, || coordinator.insert_pop_requested(here));
+                participant.pop_locally(key, || coordinator.insert_pop_front_or_wait(here));
             site.send_reports(reports);
             popped_or_pending
         })
@@ -193,8 +193,8 @@ impl Site {
     /// 时，返回之前结果已定。其余单元没有等待可取消。
     pub(super) fn cancel_wait(&mut self, unit: UnitAddress) -> DeferredWakers {
         let ((), wakers) = self.enter(|site, wakers| {
-            let step = site.coordinator.cancel_wait(unit);
-            site.follow(unit, step, wakers);
+            let effects = site.coordinator.cancel_wait(unit);
+            site.follow(unit, effects, wakers);
         });
         wakers
     }
@@ -202,8 +202,8 @@ impl Site {
     /// 待定单元脱离句柄：单元照样执行到底，阻塞弹出随之取消等待。
     pub(super) fn abandon(&mut self, unit: UnitAddress) -> DeferredWakers {
         let ((), wakers) = self.enter(|site, wakers| {
-            let step = site.coordinator.abandon(unit);
-            site.follow(unit, step, wakers);
+            let effects = site.coordinator.abandon(unit);
+            site.follow(unit, effects, wakers);
         });
         wakers
     }
@@ -225,7 +225,7 @@ impl Site {
 
     /// 本 shard 需要扫描时就绪：最近一次离开之后仍有排队的登记，并且此后没有扫描过。否则留下
     /// `waker`，入口返回之前需要扫描时唤醒它；换下的 waker 留到借用之外析构。
-    pub(super) fn poll_sweep_needed(&mut self, waker: &Waker) -> (Poll<()>, DeferredWakers) {
+    pub(super) fn poll_until_sweep_needed(&mut self, waker: &Waker) -> (Poll<()>, DeferredWakers) {
         let mut wakers = DeferredWakers::default();
         let registered = &mut self.sweep_waker;
         if self.vll.needs_sweep() {
@@ -273,8 +273,8 @@ impl Site {
                 self.serve(unit, request);
             }
             Body::Report { unit, report } => {
-                let step = self.coordinator.accept(from, unit, report, &mut self.clock);
-                self.follow(unit, step, wakers);
+                let effects = self.coordinator.accept(from, unit, report, &mut self.clock);
+                self.follow(unit, effects, wakers);
             }
         }
     }
@@ -284,7 +284,7 @@ impl Site {
         let participant = self.participant();
         let reports = match request {
             Request::Execute(operations) => participant.execute(unit, operations),
-            Request::PopOrWait { key } => participant.pop_or_wait(unit, key),
+            Request::PopFrontOrWait { key } => participant.pop_front_or_wait(unit, key),
             Request::Admit { key, operations } => participant.admit(unit, key, operations),
             Request::Readmit { registration, key } => participant.readmit(registration, key),
             Request::Proceed(registration) => participant.proceed(registration),
@@ -318,10 +318,10 @@ impl Site {
         }
     }
 
-    /// 协调者走的一步：收下它交回的 waker，按次序发出它交回的请求。
-    fn follow(&mut self, unit: UnitAddress, step: Step, wakers: &mut DeferredWakers) {
-        wakers.extend(step.wakers);
-        for (to, request) in step.requests {
+    /// 跟进协调者一次状态转移的效果：收下交回的 waker，按次序发出交回的请求。
+    fn follow(&mut self, unit: UnitAddress, effects: Effects, wakers: &mut DeferredWakers) {
+        wakers.extend(effects.wakers);
+        for (to, request) in effects.requests {
             self.send(to, Body::Request { unit, request });
         }
     }

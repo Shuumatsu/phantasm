@@ -34,9 +34,9 @@ fn conflict<'a>(accesses: &'a Accesses, other: &Accesses) -> Option<&'a Key> {
         .map(|(key, _)| key)
 }
 
-/// 按事件次序记下的准入：各 shard 上持有的锁与生效的访问，各单元的访问与多 shard 单元各部分的
-/// 事件。
-pub(super) struct Admission {
+/// 按事件次序记下并检查的准入：各 shard 上持有的锁与生效的访问，各单元的访问与多 shard 单元
+/// 各部分的事件。
+pub(super) struct AdmissionChecker {
     shards: Vec<ShardLog>,
     units: Vec<UnitLog>,
     /// 已记下的事件数：事件的序号按各 shard 合起来的执行次序递增。
@@ -112,7 +112,7 @@ struct Precedes {
 
 const PARTS_ONLY: &str = "只有多 shard 单元的部分在它的 shard 上获得授予与离开";
 
-impl Admission {
+impl AdmissionChecker {
     pub(super) fn new(shards: usize) -> Self {
         Self {
             shards: (0..shards).map(|_| ShardLog::default()).collect(),
@@ -462,7 +462,7 @@ fn cycle(successors: &[Vec<Precedes>]) -> Option<Vec<&Precedes>> {
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
-    use super::{Accesses, Admission, Mode, conflict, cycle, precedences};
+    use super::{Accesses, AdmissionChecker, Mode, conflict, cycle, precedences};
     use crate::vll::SortKey;
 
     const KEY: SortKey = SortKey::new(1);
@@ -486,8 +486,8 @@ mod tests {
     }
 
     /// `shards` 个 shard 的准入，依次提交 `units`：每个单元在各 shard 上的访问。
-    fn admission(shards: usize, units: &[&[(usize, Vec<u8>, Mode)]]) -> Admission {
-        let mut admission = Admission::new(shards);
+    fn admission(shards: usize, units: &[&[(usize, Vec<u8>, Mode)]]) -> AdmissionChecker {
+        let mut admission = AdmissionChecker::new(shards);
         for (unit, accessed) in units.iter().enumerate() {
             let mut by_shard: BTreeMap<usize, Accesses> = BTreeMap::new();
             for (shard, key, mode) in accessed.iter().cloned() {
@@ -499,7 +499,7 @@ mod tests {
     }
 
     /// 优先图里一个环上的单元；无环时为 `None`。
-    fn units_on_cycle(admission: &Admission) -> Option<BTreeSet<usize>> {
+    fn units_on_cycle(admission: &AdmissionChecker) -> Option<BTreeSet<usize>> {
         let graph = admission.precedence_graph();
         cycle(&graph).map(|edges| edges.iter().map(|edge| edge.earlier).collect())
     }

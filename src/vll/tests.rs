@@ -48,7 +48,7 @@ fn granted<P: Debug>(admitted: Result<Admitted, Rejected<P>>) -> RegistrationId 
     }
 }
 
-fn waiting<P: Debug>(admitted: Result<Admitted, Rejected<P>>) -> RegistrationId {
+fn queued<P: Debug>(admitted: Result<Admitted, Rejected<P>>) -> RegistrationId {
     match admitted {
         Ok(Admitted { id, granted: false }) => id,
         other => panic!("应当排队，实际为 {other:?}"),
@@ -89,12 +89,12 @@ fn in_the_figure_2_sequence_only_a_sweep_grants_e() {
     let mut vll = vll_for(&[x, y, z]);
 
     let a = granted(admit(&mut vll, 1, &[(x, READ), (y, READ), (x, WRITE)], 'A'));
-    let b = waiting(admit(&mut vll, 2, &[(y, READ), (x, WRITE)], 'B'));
+    let b = queued(admit(&mut vll, 2, &[(y, READ), (x, WRITE)], 'B'));
     assert_eq!(depart(&mut vll, a).granted, Some(b), "A 离开之后 B 是队首");
-    let c = waiting(admit(&mut vll, 3, &[(x, READ)], 'C'));
+    let c = queued(admit(&mut vll, 3, &[(x, READ)], 'C'));
     let d = granted(admit(&mut vll, 4, &[(y, READ), (z, WRITE)], 'D'));
     assert_eq!(depart(&mut vll, d).granted, None);
-    let e = waiting(admit(&mut vll, 5, &[(y, WRITE)], 'E'));
+    let e = queued(admit(&mut vll, 5, &[(y, WRITE)], 'E'));
     assert_eq!(depart(&mut vll, b).granted, Some(c), "B 离开之后 C 是队首");
 
     assert!(vll.needs_sweep());
@@ -104,12 +104,12 @@ fn in_the_figure_2_sequence_only_a_sweep_grants_e() {
 }
 
 #[test]
-fn each_head_departure_grants_the_next_waiting_head() {
+fn each_head_departure_grants_the_next_queued_head() {
     let x = 1;
     let mut vll = vll_for(&[x]);
     let writer = granted(admit(&mut vll, 1, &[(x, WRITE)], "writer"));
-    let next_writer = waiting(admit(&mut vll, 2, &[(x, WRITE)], "next writer"));
-    let reader = waiting(admit(&mut vll, 3, &[(x, READ)], "reader"));
+    let next_writer = queued(admit(&mut vll, 2, &[(x, WRITE)], "next writer"));
+    let reader = queued(admit(&mut vll, 3, &[(x, READ)], "reader"));
 
     let departed = depart(&mut vll, writer);
     assert_eq!(departed.payload, "writer");
@@ -125,11 +125,11 @@ fn each_head_departure_grants_the_next_waiting_head() {
 }
 
 #[test]
-fn a_waiting_registration_departs_without_granting_anyone() {
+fn a_queued_registration_departs_without_granting_anyone() {
     let x = 1;
     let mut vll = vll_for(&[x]);
     let writer = granted(admit(&mut vll, 1, &[(x, WRITE)], 1));
-    let reader = waiting(admit(&mut vll, 2, &[(x, READ)], 2));
+    let reader = queued(admit(&mut vll, 2, &[(x, READ)], 2));
 
     let departed = depart(&mut vll, reader);
     assert_eq!((departed.payload, departed.granted), (2, None));
@@ -152,7 +152,7 @@ fn a_rejection_reports_the_largest_conflicting_granted_key_and_changes_nothing()
     assert_eq!(rejected.conflict, SortKey::new(20), "冲突者里最大的排序键");
     assert_eq!(queue(&vll), before, "拒绝不改变队列");
 
-    waiting(admit(&mut vll, 25, &[(x, READ), (z, READ)], 25));
+    queued(admit(&mut vll, 25, &[(x, READ), (z, READ)], 25));
     assert_eq!(
         queue(&vll),
         [
@@ -166,12 +166,12 @@ fn a_rejection_reports_the_largest_conflicting_granted_key_and_changes_nothing()
 }
 
 #[test]
-fn a_late_arrival_overtakes_waiting_registrations_but_not_granted_ones() {
+fn a_late_arrival_overtakes_queued_registrations_but_not_granted_ones() {
     let (x, y) = (1, 2);
     let mut vll = vll_for(&[x, y]);
     let writer = granted(admit(&mut vll, 10, &[(x, WRITE)], 10));
-    let queued = waiting(admit(&mut vll, 30, &[(x, WRITE)], 30));
-    let late = waiting(admit(&mut vll, 20, &[(x, READ)], 20));
+    let behind = queued(admit(&mut vll, 30, &[(x, WRITE)], 30));
+    let late = queued(admit(&mut vll, 20, &[(x, READ)], 20));
     let first = granted(admit(&mut vll, 5, &[(y, WRITE)], 5));
     assert_eq!(
         queue(&vll),
@@ -190,11 +190,11 @@ fn a_late_arrival_overtakes_waiting_registrations_but_not_granted_ones() {
         Some(late),
         "后到的 20 排在 30 之前"
     );
-    assert_eq!(depart(&mut vll, late).granted, Some(queued));
+    assert_eq!(depart(&mut vll, late).granted, Some(behind));
 }
 
 #[test]
-fn a_departure_that_leaves_no_waiter_does_not_arm_a_sweep_for_later_waiters() {
+fn a_departure_that_leaves_no_queued_registration_does_not_arm_a_sweep_for_later_ones() {
     let x = 1;
     let mut vll = vll_for(&[x]);
     let first = granted(admit(&mut vll, 1, &[(x, WRITE)], "first"));
@@ -202,7 +202,7 @@ fn a_departure_that_leaves_no_waiter_does_not_arm_a_sweep_for_later_waiters() {
     assert!(!vll.needs_sweep(), "离开之后没有排队的登记");
 
     granted(admit(&mut vll, 2, &[(x, WRITE)], "writer"));
-    waiting(admit(&mut vll, 3, &[(x, READ)], "reader"));
+    queued(admit(&mut vll, 3, &[(x, READ)], "reader"));
     assert!(
         !vll.needs_sweep(),
         "准入按准入时的状态判定排队的登记，不置位待扫描标记"
@@ -215,8 +215,8 @@ fn a_truncated_sweep_clears_the_flag_and_departures_rearm_it() {
     let mut vll = vll_for(&[w, x, y]);
     granted(admit(&mut vll, 1, &[(w, WRITE)], "head"));
     let writer = granted(admit(&mut vll, 2, &[(x, WRITE), (y, WRITE)], "writer"));
-    let x_reader = waiting(admit(&mut vll, 3, &[(x, READ)], "x reader"));
-    let y_reader = waiting(admit(&mut vll, 4, &[(y, READ)], "y reader"));
+    let x_reader = queued(admit(&mut vll, 3, &[(x, READ)], "x reader"));
+    let y_reader = queued(admit(&mut vll, 4, &[(y, READ)], "y reader"));
     assert!(!vll.needs_sweep(), "还没有登记离开");
 
     assert_eq!(depart(&mut vll, writer).granted, None, "离开的不是队首");
@@ -239,12 +239,12 @@ fn a_truncated_sweep_clears_the_flag_and_departures_rearm_it() {
 }
 
 #[test]
-fn granting_at_the_tail_counts_waiting_registrations_too() {
+fn granting_at_the_tail_counts_queued_registrations_too() {
     let (x, y) = (1, 2);
     let mut vll = vll_for(&[x, y]);
     assert!(vll.grants_at_tail(&vll.access([(x, WRITE)])));
     granted(admit(&mut vll, 1, &[(x, READ)], 1));
-    waiting(admit(&mut vll, 2, &[(x, WRITE)], 2));
+    queued(admit(&mut vll, 2, &[(x, WRITE)], 2));
 
     assert!(
         !vll.grants_at_tail(&vll.access([(x, READ)])),

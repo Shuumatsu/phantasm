@@ -168,7 +168,7 @@ mod tests {
     fn the_waiter_is_made_only_when_one_is_enqueued() {
         let mut shard = Shard::new();
         let calls = Cell::new(0);
-        let pop_or_wait = |shard: &mut Shard<u32>, key: &[u8]| {
+        let pop_front_or_wait = |shard: &mut Shard<u32>, key: &[u8]| {
             shard.pop_front_or_wait(BlockingPopKey::Borrowed(key), || {
                 calls.set(calls.get() + 1);
                 7
@@ -177,7 +177,7 @@ mod tests {
 
         push(&mut shard, b"list", &[b"a"]);
         assert!(matches!(
-            pop_or_wait(&mut shard, b"list"),
+            pop_front_or_wait(&mut shard, b"list"),
             PopOutcome::Popped(Ok(element)) if element == "a"
         ));
         shard.execute(Operation::Set {
@@ -185,7 +185,7 @@ mod tests {
             value: b"v",
         });
         assert!(matches!(
-            pop_or_wait(&mut shard, b"string"),
+            pop_front_or_wait(&mut shard, b"string"),
             PopOutcome::Popped(Err(WrongType))
         ));
         assert_eq!(
@@ -194,7 +194,7 @@ mod tests {
             "当场弹出或键不是列表时不入队，也就不给出等待者"
         );
 
-        let PopOutcome::Enqueued(id, waiter) = pop_or_wait(&mut shard, b"list") else {
+        let PopOutcome::Enqueued(id, waiter) = pop_front_or_wait(&mut shard, b"list") else {
             panic!("空列表入队等待者")
         };
         assert_eq!(calls.get(), 1, "入队时恰好给出一次等待者");
@@ -217,7 +217,7 @@ mod tests {
 
     #[derive(Debug, Clone)]
     enum Step {
-        PopOrWait { key: usize },
+        PopFrontOrWait { key: usize },
         Cancel { nth: usize },
         Push { key: usize, count: usize },
     }
@@ -226,7 +226,7 @@ mod tests {
 
     fn step() -> impl Strategy<Value = Step> {
         prop_oneof![
-            3 => (0..KEYS.len()).prop_map(|key| Step::PopOrWait { key }),
+            3 => (0..KEYS.len()).prop_map(|key| Step::PopFrontOrWait { key }),
             2 => any::<usize>().prop_map(|nth| Step::Cancel { nth }),
             2 => (0..KEYS.len(), 1..4usize).prop_map(|(key, count)| Step::Push { key, count }),
         ]
@@ -251,16 +251,16 @@ mod tests {
 
             for step in steps {
                 match step {
-                    Step::PopOrWait { key } => {
+                    Step::PopFrontOrWait { key } => {
                         let waiter = issued.len() as u32;
-                        let reply =
+                        let outcome =
                             shard.pop_front_or_wait(BlockingPopKey::Borrowed(KEYS[key]), || waiter);
                         match model.lists.entry(key).or_default().pop_front() {
                             Some(expected) => prop_assert!(matches!(
-                                reply,
+                                outcome,
                                 PopOutcome::Popped(Ok(element)) if element == expected
                             )),
-                            None => match reply {
+                            None => match outcome {
                                 PopOutcome::Enqueued(id, _) => {
                                     model.queues.entry(key).or_default().push_back(waiter);
                                     issued.push((id, key, waiter));

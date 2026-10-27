@@ -2,13 +2,13 @@
 //! 的次序记下待定单元的插入、各 shard 上执行的部分、阻塞弹出的弹出与入队、交接与取消，模型按
 //! 这个次序在自己的存储上重放，结果由模型自己算出，交接与 engine 记下的逐一对照；回复的字节也由
 //! 模型自己编码。
-//! 与准入有关的事件同时交给 [`Admission`]。
+//! 与准入有关的事件同时交给 [`AdmissionChecker`]。
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use bytes::Bytes;
 
-use super::admission::{Accesses, Admission, Mode};
+use super::admission::{Accesses, AdmissionChecker, Mode};
 use super::{Key, UnitId, show};
 use crate::engine::shard_of;
 use crate::engine::testing::{Event, EventKind, UnitTag};
@@ -241,7 +241,7 @@ impl ShardModel {
     }
 
     /// 阻塞弹出：有元素时弹出，键不是列表时报错，否则入队等待者，结果留到交接或取消。
-    fn pop_or_wait(&mut self, key: &[u8], unit: UnitId) -> Option<Outcome> {
+    fn pop_front_or_wait(&mut self, key: &[u8], unit: UnitId) -> Option<Outcome> {
         match self.pop(key) {
             Outcome::Popped(None) => {
                 self.waiters
@@ -325,7 +325,7 @@ pub(super) struct Model {
     units: Vec<UnitModel>,
     /// 待定单元在协调者上的地址，由 engine 记下的 `Pending` 事件给出。
     tags: HashMap<UnitTag, UnitId>,
-    admission: Admission,
+    checker: AdmissionChecker,
 }
 
 impl Model {
@@ -335,7 +335,7 @@ impl Model {
             shards: (0..cores).map(|_| ShardModel::default()).collect(),
             units: Vec::new(),
             tags: HashMap::new(),
-            admission: Admission::new(cores),
+            checker: AdmissionChecker::new(cores),
         }
     }
 
@@ -363,8 +363,7 @@ impl Model {
             *mode = (*mode).max(operation.mode());
         }
         let description: Vec<String> = commands.iter().map(Planned::describe).collect();
-        self.admission
-            .submit(unit, description.join("; "), accesses);
+        self.checker.submit(unit, description.join("; "), accesses);
         self.units.push(UnitModel {
             reply,
             outcomes: vec![None; operations.len()],
@@ -415,20 +414,20 @@ impl Model {
             );
             match kind {
                 EventKind::Executed => {
-                    self.admission.executed(shard, unit);
+                    self.checker.executed(shard, unit);
                     handoffs.extend(self.run_part(shard, unit));
                     creator = Some(unit);
                 }
-                EventKind::Granted { key } => self.admission.granted(shard, unit, key),
-                EventKind::Departed { key } => self.admission.departed(shard, unit, key),
+                EventKind::Granted { key } => self.checker.granted(shard, unit, key),
+                EventKind::Departed { key } => self.checker.departed(shard, unit, key),
                 EventKind::Popped => {
-                    self.admission.popped(shard, unit);
-                    let enqueued = self.pop_or_wait(shard, unit);
+                    self.checker.popped(shard, unit);
+                    let enqueued = self.pop_front_or_wait(shard, unit);
                     assert!(!enqueued, "阻塞弹出在模型里也当场有结果");
                 }
                 EventKind::Enqueued => {
-                    self.admission.enqueued(shard, unit);
-                    let enqueued = self.pop_or_wait(shard, unit);
+                    self.checker.enqueued(shard, unit);
+                    let enqueued = self.pop_front_or_wait(shard, unit);
                     assert!(enqueued, "阻塞弹出在模型里也入队等待者");
                 }
                 EventKind::HandedOff { element } => {
@@ -438,7 +437,7 @@ impl Model {
                         "交接与模型里刚执行的部分引起的交接逐一相符"
                     );
                     let creator = creator.expect("交接紧随引起它的执行");
-                    self.admission.handed_off(shard, creator, unit);
+                    self.checker.handed_off(shard, creator, unit);
                 }
                 EventKind::Cancelled => self.cancel(shard, unit),
                 EventKind::CancelMissed => self.cancel_missed(unit),
@@ -486,7 +485,7 @@ impl Model {
     }
 
     /// 阻塞弹出在 `shard` 上弹出，或者入队等待者；入队时返回 `true`。
-    fn pop_or_wait(&mut self, shard: usize, unit: UnitId) -> bool {
+    fn pop_front_or_wait(&mut self, shard: usize, unit: UnitId) -> bool {
         assert!(
             self.is_blocking_pop(unit),
             "只有单独的阻塞弹出弹出或入队等待者"
@@ -497,7 +496,7 @@ impl Model {
             shard,
             "阻塞弹出在键所属的 shard 上执行"
         );
-        match self.shards[shard].pop_or_wait(&key, unit) {
+        match self.shards[shard].pop_front_or_wait(&key, unit) {
             Some(outcome) => {
                 self.settle_blocking_pop(unit, outcome);
                 false
@@ -527,7 +526,7 @@ impl Model {
         );
     }
 
-    /// 发往等待者的 `Cancel` 在 shard 上有了回音。只有 `pop_or_wait` 入队的等待者会收到
+    /// 发往等待者的 `Cancel` 在 shard 上有了回音。只有 `pop_front_or_wait` 入队的等待者会收到
     /// `Cancel`，每个至多一条；阻塞弹出以外的单元从不入队。
     fn answer_cancel(&mut self, unit: UnitId) {
         let waiting = &mut self.units[unit].waiting;
@@ -594,7 +593,7 @@ impl Model {
     }
 
     /// 结束时模型里也没有等待者；每个单元都执行完毕，入队之后取消的等待者都有回音；准入的检查
-    /// 见 [`Admission::check`]。
+    /// 见 [`AdmissionChecker::check`]。
     pub(super) fn check(&self) {
         assert!(
             self.shards.iter().all(|shard| shard.waiters.is_empty()),
@@ -610,7 +609,7 @@ impl Model {
                 "单元 {unit} 入队之后取消，`Cancel` 在 shard 上生效或者落空"
             );
         }
-        self.admission.check();
+        self.checker.check();
     }
 }
 
