@@ -1,14 +1,11 @@
-//! 命令到单元：同一段遍历先给出访问集，再在单元上发出同样的操作并给出回复的形状；回复按
-//! 形状从结果编码。
-
-use std::convert::Infallible;
+//! 命令到单元：按调用顺序把命令的操作记到单元上并给出回复的形状；回复按形状从结果编码。
 
 use bytes::Bytes;
 
 use super::command::{Command, Storage};
 use super::reply::{write_blocking_pop, write_hello, write_pong, write_wrong_type};
 use super::wire::ResponseEncoder;
-use crate::engine::{AccessSet, Elements, OperationSink, Outcomes};
+use crate::engine::{Elements, Outcomes, Unit};
 
 /// `RPUSH` 的元素按请求帧或事务队列的存放方式交给 engine，不拷贝。
 pub(super) trait ElementList {
@@ -103,129 +100,62 @@ impl<B: AsRef<[u8]>> UnitReply<B> {
     }
 }
 
-/// 按调用顺序把命令的操作交给 `sink`，返回回复的形状。
-// 内联进命令的处理，访问集与单元才能留在寄存器里，不经内存搬动。
+/// 按调用顺序把命令的操作记到 `unit` 上，返回回复的形状。
+// 内联进命令的处理，单元才能留在寄存器里，不经内存搬动。
 #[inline(always)]
-pub(super) fn issue<'c, S, O>(
-    command: &'c Command<S>,
-    sink: &mut O,
-) -> Result<Shape<&'c [u8]>, O::Error>
+pub(super) fn issue<'c, S>(command: &'c Command<S>, unit: &mut Unit<'c>) -> Shape<&'c [u8]>
 where
     S: Storage,
     S::List: ElementList,
-    O: OperationSink<'c>,
 {
-    Ok(match command {
+    match command {
         Command::Get { key } => {
-            sink.get(key.as_ref())?;
+            unit.get(key.as_ref());
             Shape::Get
         }
         Command::Set { key, value } => {
-            sink.set(key.as_ref(), value.as_ref())?;
+            unit.set(key.as_ref(), value.as_ref());
             Shape::Set
         }
         Command::GetMany { keys } => {
             let keys = keys.as_ref();
             for key in keys {
-                sink.get(key.as_ref())?;
+                unit.get(key.as_ref());
             }
             Shape::GetMany(keys.len())
         }
         Command::SetMany { pairs } => {
             let (pairs, _) = pairs.as_ref().as_chunks::<2>();
             for [key, value] in pairs {
-                sink.set(key.as_ref(), value.as_ref())?;
+                unit.set(key.as_ref(), value.as_ref());
             }
             Shape::SetMany(pairs.len())
         }
         Command::Delete { keys } => {
             let keys = keys.as_ref();
             for key in keys {
-                sink.delete(key.as_ref())?;
+                unit.delete(key.as_ref());
             }
             Shape::Delete(keys.len())
         }
         Command::PushBack { key, elements } => {
-            sink.push_back(key.as_ref(), elements.elements())?;
+            unit.push_back(key.as_ref(), elements.elements());
             Shape::PushBack
         }
         Command::PopFront { key } => {
-            sink.pop_front(key.as_ref())?;
+            unit.pop_front(key.as_ref());
             Shape::PopFront
         }
         // 单独的 `BLPOP` 不经过这里；事务里的按立即语义执行（空列表回 null）：Redis 规定事务内
         // 不阻塞。
         Command::PopFrontBlocking { key, .. } => {
-            sink.pop_front(key.as_ref())?;
+            unit.pop_front(key.as_ref());
             Shape::PopFrontBlocking { key: key.as_ref() }
         }
         Command::Ping { message } => Shape::Ping {
             message: message.as_ref().map(|message| message.as_ref()),
         },
         Command::Hello => Shape::Hello,
-    })
-}
-
-/// 按命令发出的操作总数一次备好空间，再依次声明访问集；单元随后按访问集备好。
-#[inline(always)]
-pub(super) fn declare<'c, S>(commands: &'c [Command<S>]) -> AccessSet<'c>
-where
-    S: Storage,
-    S::List: ElementList,
-{
-    let mut access = AccessSet::default();
-    access.reserve(count_operations(commands));
-    for command in commands {
-        let Ok(_) = issue(command, &mut access);
-    }
-    access
-}
-
-/// 命令依次经 [`issue`] 发出的操作总数。
-#[inline(always)]
-fn count_operations<S>(commands: &[Command<S>]) -> usize
-where
-    S: Storage,
-    S::List: ElementList,
-{
-    let mut counted = Counted(0);
-    for command in commands {
-        let Ok(_) = issue(command, &mut counted);
-    }
-    counted.0
-}
-
-/// 只数发出的操作，不记下它们。
-struct Counted(usize);
-
-impl Counted {
-    fn one(&mut self) -> Result<(), Infallible> {
-        self.0 += 1;
-        Ok(())
-    }
-}
-
-impl<'c> OperationSink<'c> for Counted {
-    type Error = Infallible;
-
-    fn get(&mut self, _: &'c [u8]) -> Result<(), Infallible> {
-        self.one()
-    }
-
-    fn set(&mut self, _: &'c [u8], _: &'c [u8]) -> Result<(), Infallible> {
-        self.one()
-    }
-
-    fn delete(&mut self, _: &'c [u8]) -> Result<(), Infallible> {
-        self.one()
-    }
-
-    fn push_back(&mut self, _: &'c [u8], _: Elements<'c>) -> Result<(), Infallible> {
-        self.one()
-    }
-
-    fn pop_front(&mut self, _: &'c [u8]) -> Result<(), Infallible> {
-        self.one()
     }
 }
 
@@ -293,5 +223,36 @@ fn write<B: AsRef<[u8]>>(
         Shape::Ping { message } => write_pong(encoder, message.as_ref().map(AsRef::as_ref)),
 
         Shape::Hello => write_hello(encoder, client_id),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::issue;
+    use crate::engine::Unit;
+    use crate::redis::command::{Request, parse_request};
+
+    /// 预分配按 `operation_count` 备好空间，它与 `issue` 实际记下的操作数一致。
+    #[rstest]
+    #[case::get("GET k")]
+    #[case::set("SET k v")]
+    #[case::get_many("MGET a b c")]
+    #[case::set_many("MSET a 1 b 2")]
+    #[case::delete("DEL a b")]
+    #[case::push_back("RPUSH l x y")]
+    #[case::pop_front("LPOP l")]
+    #[case::pop_front_blocking("BLPOP l 0")]
+    #[case::ping("PING")]
+    #[case::hello("HELLO")]
+    fn a_command_records_as_many_operations_as_it_counts(#[case] request: &str) {
+        let words: Vec<&[u8]> = request.split(' ').map(str::as_bytes).collect();
+        let Ok(Request::Command(command)) = parse_request(words[0], &words[1..]) else {
+            panic!("{request:?} 是一条命令")
+        };
+        let mut unit = Unit::with_capacity(0);
+        issue(&command, &mut unit);
+        assert_eq!(unit.len(), command.operation_count());
     }
 }

@@ -44,18 +44,18 @@ pub(super) enum Body {
     Report { unit: UnitAddress, report: Report },
 }
 
-/// 单元落在一个 shard 上的操作，按调用顺序。
-pub(super) type Operations = SmallVec<[OwnedOperation; 1]>;
+/// 单元落在一个 shard 上的操作，按调用顺序；只含拥有的数据。
+pub(super) type OwnedOperations = SmallVec<[OwnedOperation; 1]>;
 
 pub(super) enum Request {
     /// 单 shard 单元：当场准入时执行全部操作，否则排队、授予时执行；回以 `Executed`。
-    Execute(Operations),
+    Execute(OwnedOperations),
     /// 阻塞弹出：当场准入时弹出或入队等待者，否则排队、授予时这样做；回以 `Pop`。
     PopOrWait { key: Bytes },
     /// 多 shard 单元的一个部分以 `key` 准入，回以 `Admission`。
     Admit {
         key: SortKey,
-        operations: Operations,
+        operations: OwnedOperations,
     },
     /// 新一轮：登记离开，同一个部分以 `key` 重新准入，回以 `Admission`。
     Readmit {
@@ -100,7 +100,7 @@ pub(super) enum Verdict {
     /// 有排序键更大、已授予并且冲突的登记：交还部分的操作。
     Rejected {
         conflict: SortKey,
-        operations: Operations,
+        operations: OwnedOperations,
     },
 }
 

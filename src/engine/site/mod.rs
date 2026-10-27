@@ -26,7 +26,7 @@ use super::deferred_wakers::DeferredWakers;
 use super::operation::{Operation, Outcome, OwnedOutcomes, popped_outcomes};
 use super::routing::{Split, shard_of};
 use super::shard::{BlockingPopKey, PopReply, Shard};
-use super::two_field_vec::TwoFieldVec;
+use super::unit::Operations;
 #[cfg(test)]
 use crate::engine::testing::{self, EventKind};
 use crate::runtime::cores::CoreId;
@@ -135,26 +135,23 @@ impl Site {
     /// 单元当场准入：键都在本核，并且本 shard 的 VLL 为空或与在途的登记都不冲突。单核部署总是
     /// 当场准入。
     #[inline(always)]
-    pub(in crate::engine) fn admits_locally(
-        &self,
-        operations: &TwoFieldVec<Operation<'_>>,
-    ) -> bool {
+    pub(in crate::engine) fn admits_locally(&self, operations: &Operations<'_>) -> bool {
         let Some(multi_core) = &self.multi_core else {
             return true;
         };
         let here = self.coordinator.here();
         operations
-            .items()
+            .iter()
             .all(|operation| shard_of(operation.key(), multi_core.cores) == here)
-            // 探测只拿到各项的副本，拿不到 `TwoFieldVec` 的地址：它才能留在寄存器里。
-            && conflict(&multi_core.vll, || operations.items().map(accessing)).is_none()
+            // 探测只拿到各操作的副本，拿不到 `Operations` 的地址：它才能留在寄存器里。
+            && conflict(&multi_core.vll, || operations.iter().map(accessing)).is_none()
     }
 
     /// 单元不能当场准入：拆分之后交给协调者，由协调者按部分数决定协议，发出的请求经本核的队列或
     /// 邮箱送达。本核的部分也经本核的队列，在返回之前处理。
     pub(in crate::engine) fn coordinate(
         &mut self,
-        operations: TwoFieldVec<Operation<'_>>,
+        operations: Operations<'_>,
     ) -> (UnitAddress, DeferredWakers) {
         let cores = self
             .multi_core

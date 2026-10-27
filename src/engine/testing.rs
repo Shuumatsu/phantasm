@@ -18,8 +18,8 @@ use super::operation::Operation;
 use super::site::UnitAddress;
 pub(crate) use super::site::{MessageKind, Observed, UnitTag};
 use super::{
-    AccessSet, Elements, Engine, Handle, Message, OperationSink, Outcomes, PhysicalClock,
-    Submitted, Unit, WrongType, shard_of,
+    Elements, Engine, Handle, Message, Outcomes, PhysicalClock, Submitted, Unit, WrongType,
+    shard_of,
 };
 use crate::runtime::cores::CoreId;
 use crate::runtime::mailbox::InProcessNetwork;
@@ -411,28 +411,19 @@ pub(in crate::engine) fn set_operation<'k>(key: &'k str, value: &'k [u8]) -> Ope
     }
 }
 
-/// 同一列操作走两遍：先声明访问集，再记下到单元，与 redis 层相同。
-#[track_caller]
+/// 操作按次序记下到单元，与 redis 层相同。
 pub(in crate::engine) fn unit_of<'k>(operations: &[Operation<'k>]) -> Unit<'k> {
-    let mut access = AccessSet::default();
+    let mut unit = Unit::with_capacity(operations.len());
     for &operation in operations {
-        let Ok(()) = issue(&mut access, operation);
-    }
-    let mut unit = Unit::new(access);
-    for &operation in operations {
-        issue(&mut unit, operation).unwrap();
+        match operation {
+            Operation::Get { key } => unit.get(key),
+            Operation::Set { key, value } => unit.set(key, value),
+            Operation::Delete { key } => unit.delete(key),
+            Operation::PushBack { key, elements } => unit.push_back(key, elements),
+            Operation::PopFront { key } => unit.pop_front(key),
+        }
     }
     unit
-}
-
-fn issue<'k, S: OperationSink<'k>>(sink: &mut S, operation: Operation<'k>) -> Result<(), S::Error> {
-    match operation {
-        Operation::Get { key } => sink.get(key),
-        Operation::Set { key, value } => sink.set(key, value),
-        Operation::Delete { key } => sink.delete(key),
-        Operation::PushBack { key, elements } => sink.push_back(key, elements),
-        Operation::PopFront { key } => sink.pop_front(key),
-    }
 }
 
 // 以下三个单元的键都在本核，当场完成。

@@ -6,7 +6,7 @@ use foldhash::fast::FixedState;
 use smallvec::SmallVec;
 
 use super::operation::{Operation, OwnedOutcomes};
-use super::two_field_vec::TwoFieldVec;
+use super::unit::Operations;
 use crate::runtime::cores::CoreId;
 
 const ROUTING: FixedState = FixedState::with_seed(0x7068_616e_7461_736d);
@@ -46,10 +46,10 @@ pub(in crate::engine) struct Split {
 
 impl Split {
     /// 按各操作的 shard 拆分，各部分按 shard 首次出现的次序排列。
-    pub(in crate::engine) fn route(operations: &TwoFieldVec<Operation<'_>>, cores: usize) -> Self {
+    pub(in crate::engine) fn route(operations: &Operations<'_>, cores: usize) -> Self {
         let mut shards = SmallVec::new();
         let mut order = Vec::new();
-        for (position, operation) in operations.items().enumerate() {
+        for (position, operation) in operations.iter().enumerate() {
             let shard = shard_of(operation.key(), cores);
             let index = shards
                 .iter()
@@ -81,11 +81,11 @@ impl Split {
     /// 第 `index` 个部分的操作，按调用顺序。
     pub(in crate::engine) fn part<'p, 'k>(
         &'p self,
-        operations: &'p TwoFieldVec<Operation<'k>>,
+        operations: &'p Operations<'k>,
         index: usize,
     ) -> impl Iterator<Item = Operation<'k>> + 'p {
         operations
-            .items()
+            .iter()
             .enumerate()
             .filter_map(move |(position, operation)| {
                 (self.part_of(position) == index).then_some(operation)
@@ -122,9 +122,10 @@ mod tests {
     use rstest::rstest;
 
     use super::{Split, hash_tag, shard_of};
+    use crate::engine::Unit;
     use crate::engine::operation::{Operation, Outcome};
     use crate::engine::testing::key_on;
-    use crate::engine::two_field_vec::TwoFieldVec;
+    use crate::engine::unit::Operations;
     use crate::runtime::cores::CoreId;
 
     #[rstest]
@@ -181,14 +182,12 @@ mod tests {
         }
     }
 
-    fn gets(keys: &[String]) -> TwoFieldVec<Operation<'_>> {
-        let mut operations = TwoFieldVec::default();
+    fn gets(keys: &[String]) -> Operations<'_> {
+        let mut unit = Unit::with_capacity(keys.len());
         for key in keys {
-            operations.push(Operation::Get {
-                key: key.as_bytes(),
-            });
+            unit.get(key.as_bytes());
         }
-        operations
+        unit.into_operations()
     }
 
     #[test]

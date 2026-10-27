@@ -1,11 +1,10 @@
-use std::slice;
 use std::time::Instant;
 
 use super::command::{Borrowed, Command, Owned, Request, TransactionControl, parse_request};
 use super::pending::Pending;
 use super::reply::{ReplySink, write_blocking_pop, write_error, write_hello, write_pong};
 use super::session::{Session, TransactionError};
-use super::unit::{UnitReply, declare, issue};
+use super::unit::{UnitReply, issue};
 use super::wire::RequestFrame;
 use crate::engine::{Engine, Submitted, Unit};
 
@@ -48,8 +47,6 @@ pub fn handle_request<'engine>(
     execute(command, session.client_id(), engine, sink)
 }
 
-const ISSUED_AS_DECLARED: &str = "访问集与操作出自同一段遍历";
-
 fn execute<'engine>(
     command: Command<Borrowed<'_>>,
     client_id: u64,
@@ -79,8 +76,8 @@ fn execute<'engine>(
         },
 
         keyed => {
-            let mut unit = Unit::new(declare(slice::from_ref(&keyed)));
-            let shape = issue(&keyed, &mut unit).expect(ISSUED_AS_DECLARED);
+            let mut unit = Unit::with_capacity(keyed.operation_count());
+            let shape = issue(&keyed, &mut unit);
             reply_or_pend(
                 engine.submit(unit),
                 UnitReply::Command(shape),
@@ -115,10 +112,10 @@ fn commit<'engine>(
     engine: &'engine Engine,
     sink: &impl ReplySink,
 ) -> Handled<'engine> {
-    let mut unit = Unit::new(declare(queued));
+    let mut unit = Unit::with_capacity(queued.iter().map(Command::operation_count).sum());
     let shapes = queued
         .iter()
-        .map(|command| issue(command, &mut unit).expect(ISSUED_AS_DECLARED))
+        .map(|command| issue(command, &mut unit))
         .collect();
     reply_or_pend(
         engine.submit(unit),

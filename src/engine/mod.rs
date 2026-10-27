@@ -4,8 +4,7 @@
 //!
 //! - 门面：[`Engine`] 提交单元，返回 [`Submitted`]。当场准入的单元给出 [`Outcomes`]，其余单元
 //!   给出 [`Handle`]。阻塞弹出能当场定下结果时给出结果，否则给出句柄。
-//! - 单元：调用方经 [`OperationSink`] 先在 [`AccessSet`] 上按操作声明访问集，再在 [`Unit`] 上
-//!   按调用顺序记下单键操作。单元拒绝访问集之外的操作。
+//! - 单元：调用方在 [`Unit`] 上按调用顺序记下单键操作，提交之前不触及 engine。
 //! - 站点（`Site`）：本核的协调者与参与者。两者之间只经站点收发消息：发往本核的排进本核的
 //!   队列，发往别的核的经邮箱。多核部署时站点还持有本 shard 的 VLL 与本核的排序键时钟。
 //! - shard：键值存储与阻塞弹出的等待者。等待者的类型是泛型参数，对 shard 不透明。
@@ -55,7 +54,6 @@ mod site;
 pub(crate) mod testing;
 #[cfg(test)]
 mod tests;
-mod two_field_vec;
 mod unit;
 
 use std::cell::{RefCell, RefMut};
@@ -64,14 +62,13 @@ use std::hint;
 use std::rc::Rc;
 
 pub use handle::Handle;
-use operation::Operation;
-pub use operation::{Elements, OperationSink, WrongType};
+pub use operation::{Elements, WrongType};
 pub use outcomes::Outcomes;
 pub use routing::shard_of;
 pub use site::{Message, MonotonicClock, PhysicalClock};
 use site::{PopOrPending, Site, UnitAddress};
-use two_field_vec::TwoFieldVec;
-pub use unit::{AccessError, AccessSet, Unit};
+use unit::Operations;
+pub use unit::Unit;
 
 use crate::runtime::cores::CoreId;
 use crate::runtime::mailbox::Mailbox;
@@ -83,6 +80,10 @@ pub struct Engine {
 
 impl Engine {
     /// 单核部署：路由恒为本核，单元都当场准入。
+    #[expect(
+        clippy::new_without_default,
+        reason = "核数为 1 的部署是 `with_mailbox` 的特例，不是缺省值"
+    )]
     pub fn new() -> Self {
         Self {
             site: RefCell::new(Site::new()),
@@ -175,12 +176,6 @@ impl Engine {
     }
 }
 
-impl Default for Engine {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 /// 提交之后的单元：结果可取，或者要等句柄。
 #[must_use = "没有当场完成的单元要等句柄给出结果"]
 pub enum Submitted<'e, 'k> {
@@ -193,7 +188,7 @@ pub enum Submitted<'e, 'k> {
 /// 交给协调者，放回借用之后再唤醒。
 // 只交回单元地址：经返回槽交回整个句柄会把调用方的另一支也拖进内存。
 #[inline(never)]
-fn coordinate(mut site: RefMut<'_, Site>, operations: TwoFieldVec<Operation<'_>>) -> UnitAddress {
+fn coordinate(mut site: RefMut<'_, Site>, operations: Operations<'_>) -> UnitAddress {
     let (unit, wakers) = site.coordinate(operations);
     wakers.apply_after_releasing(site);
     unit

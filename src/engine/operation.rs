@@ -3,26 +3,15 @@
 use bytes::Bytes;
 use smallvec::{SmallVec, smallvec};
 
-/// 操作接收方：每个方法对应一种单键操作。
-pub trait OperationSink<'k> {
-    type Error;
-
-    fn get(&mut self, key: &'k [u8]) -> Result<(), Self::Error>;
-    fn set(&mut self, key: &'k [u8], value: &'k [u8]) -> Result<(), Self::Error>;
-    fn delete(&mut self, key: &'k [u8]) -> Result<(), Self::Error>;
-    fn push_back(&mut self, key: &'k [u8], elements: Elements<'k>) -> Result<(), Self::Error>;
-    fn pop_front(&mut self, key: &'k [u8]) -> Result<(), Self::Error>;
-}
-
-/// 追加到列表的元素，按调用方的存放方式借来：`&[u8]` 或 `Bytes`；至少一个，由调用方保证。
+/// 追加到列表的元素，按调用方的存放方式借来：`&[u8]` 或 `Bytes`。
 #[derive(Debug, Clone, Copy)]
 pub enum Elements<'k> {
     Slices(&'k [&'k [u8]]),
     Bytes(&'k [Bytes]),
 }
 
-/// 访问模式。写蕴含读：按 `Ord` 比较时写大于读。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+/// 操作的访问模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::engine) enum AccessMode {
     Read,
     Write,

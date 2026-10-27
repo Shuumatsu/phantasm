@@ -1,237 +1,243 @@
-//! 单元与访问集：调用方先声明访问集，单元只记下访问集允许的操作。
+//! 单元：调用方按调用顺序记下单键操作；提交时交出不透明的操作列表。
 
-use std::convert::Infallible;
-use std::ptr;
+use std::mem;
 
-use super::operation::{AccessMode, Elements, Operation, OperationSink};
-use super::two_field_vec::TwoFieldVec;
+use super::operation::{Elements, Operation};
 
-/// 单元创建时给出的访问集：经 [`OperationSink`] 按操作声明，每个键连同由操作得出的访问模式
-/// （`get` 读，其余写），与单元检查时相同；同一个键可以出现多次。
-#[derive(Debug, Default)]
-pub struct AccessSet<'k> {
-    declared: TwoFieldVec<(&'k [u8], AccessMode)>,
+/// 单元：按调用顺序记下的单键操作。记下操作不触及 engine，单元提交给
+/// [`Engine::submit`](super::Engine::submit) 之后才执行；提交之前析构，记下的操作随之丢弃。
+#[must_use = "单元提交之后才执行"]
+pub struct Unit<'k> {
+    operations: Operations<'k>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum AccessError {
-    #[error("key is not in the access set of the unit")]
-    Undeclared,
-    #[error("key is declared for reading only")]
-    ReadOnly,
+impl<'k> Unit<'k> {
+    /// 记下 `operations` 个操作不必分配。
+    #[inline(always)]
+    pub fn with_capacity(operations: usize) -> Self {
+        Self {
+            operations: Operations::with_capacity(operations),
+        }
+    }
+
+    #[inline(always)]
+    pub fn get(&mut self, key: &'k [u8]) {
+        self.operations.push(Operation::Get { key });
+    }
+
+    #[inline(always)]
+    pub fn set(&mut self, key: &'k [u8], value: &'k [u8]) {
+        self.operations.push(Operation::Set { key, value });
+    }
+
+    #[inline(always)]
+    pub fn delete(&mut self, key: &'k [u8]) {
+        self.operations.push(Operation::Delete { key });
+    }
+
+    /// 零个元素合法：键是列表时长度不变，键不存在时不新建列表。
+    #[inline(always)]
+    pub fn push_back(&mut self, key: &'k [u8], elements: Elements<'k>) {
+        self.operations.push(Operation::PushBack { key, elements });
+    }
+
+    #[inline(always)]
+    pub fn pop_front(&mut self, key: &'k [u8]) {
+        self.operations.push(Operation::PopFront { key });
+    }
+
+    #[inline(always)]
+    pub(in crate::engine) fn into_operations(self) -> Operations<'k> {
+        self.operations
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.operations.len()
+    }
 }
 
-impl<'k> AccessSet<'k> {
-    /// 再声明 `additional` 项不必再分配。
+/// 单元按调用顺序记下的操作。前两个各占一个字段，更多的放在堆上。
+///
+/// 多数单元只有一两个操作。这时 `Operations` 只由普通字段组成，按值读写，也不向外交出指向
+/// 内部的指针。编译器因此可以把它整个拆进寄存器，搬动时不经内存。单元与取结果的方法为此都
+/// 内联进调用方。
+pub(in crate::engine) struct Operations<'k> {
+    first: Option<Operation<'k>>,
+    second: Option<Operation<'k>>,
+    rest: Vec<Operation<'k>>,
+}
+
+impl<'k> Operations<'k> {
     #[inline(always)]
-    pub fn reserve(&mut self, additional: usize) {
-        self.declared.reserve(additional);
+    fn with_capacity(operations: usize) -> Self {
+        let spilled = operations.saturating_sub(2);
+        Self {
+            first: None,
+            second: None,
+            rest: if spilled == 0 {
+                Vec::new()
+            } else {
+                allocated(spilled)
+            },
+        }
     }
 
     #[inline(always)]
-    fn declare(&mut self, operation: Operation<'k>) -> Result<(), Infallible> {
-        self.declared.push((operation.key(), operation.mode()));
-        Ok(())
+    fn push(&mut self, operation: Operation<'k>) {
+        if self.first.is_none() {
+            self.first = Some(operation);
+        } else if self.second.is_none() {
+            self.second = Some(operation);
+        } else {
+            self.rest = pushed(mem::take(&mut self.rest), operation);
+        }
     }
 
-    /// 声明的项数，即声明的操作数。
     #[inline(always)]
-    fn len(&self) -> usize {
-        self.declared.len()
+    pub(in crate::engine) fn len(&self) -> usize {
+        usize::from(self.first.is_some()) + usize::from(self.second.is_some()) + self.rest.len()
     }
 
-    /// 调用方通常用同一段遍历代码走两遍：先声明访问集，再记下同样的操作。所以第 `position`
-    /// 个操作多半带着第 `position` 项声明的同一个 `&[u8]`，先比对这一项，比对不上才按内容扫描。
+    /// 各操作的副本，按调用顺序。
     #[inline(always)]
-    fn permit(&self, position: usize, key: &[u8], mode: AccessMode) -> Result<(), AccessError> {
-        match self.declared.get(position) {
-            Some((declared_key, declared_mode))
-                if ptr::eq(declared_key, key) && declared_mode >= mode =>
-            {
-                Ok(())
-            }
-            _ => permit_by_content(self.declared.items(), key, mode),
+    pub(in crate::engine) fn iter(&self) -> impl Iterator<Item = Operation<'k>> + '_ {
+        self.first
+            .into_iter()
+            .chain(self.second)
+            .chain(self.rest.iter().copied())
+    }
+}
+
+/// 堆上一次备足 `spilled` 个操作的空间。
+#[cold]
+fn allocated<'k>(spilled: usize) -> Vec<Operation<'k>> {
+    Vec::with_capacity(spilled)
+}
+
+#[cold]
+fn pushed<'k>(mut rest: Vec<Operation<'k>>, operation: Operation<'k>) -> Vec<Operation<'k>> {
+    rest.push(operation);
+    rest
+}
+
+impl<'k> IntoIterator for Operations<'k> {
+    type Item = Operation<'k>;
+    type IntoIter = IntoIter<'k>;
+
+    #[inline(always)]
+    fn into_iter(self) -> IntoIter<'k> {
+        IntoIter {
+            first: self.first,
+            second: self.second,
+            rest: self.rest.into_iter(),
         }
     }
 }
 
-impl<'k> OperationSink<'k> for AccessSet<'k> {
-    type Error = Infallible;
+pub(in crate::engine) struct IntoIter<'k> {
+    first: Option<Operation<'k>>,
+    second: Option<Operation<'k>>,
+    rest: std::vec::IntoIter<Operation<'k>>,
+}
 
+impl IntoIter<'_> {
+    // `ExactSizeIterator::is_empty` 未稳定，析构路径的判空用这个固有方法。
     #[inline(always)]
-    fn get(&mut self, key: &'k [u8]) -> Result<(), Infallible> {
-        self.declare(Operation::Get { key })
-    }
-
-    #[inline(always)]
-    fn set(&mut self, key: &'k [u8], value: &'k [u8]) -> Result<(), Infallible> {
-        self.declare(Operation::Set { key, value })
-    }
-
-    #[inline(always)]
-    fn delete(&mut self, key: &'k [u8]) -> Result<(), Infallible> {
-        self.declare(Operation::Delete { key })
-    }
-
-    #[inline(always)]
-    fn push_back(&mut self, key: &'k [u8], elements: Elements<'k>) -> Result<(), Infallible> {
-        self.declare(Operation::PushBack { key, elements })
-    }
-
-    #[inline(always)]
-    fn pop_front(&mut self, key: &'k [u8]) -> Result<(), Infallible> {
-        self.declare(Operation::PopFront { key })
+    pub(in crate::engine) fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 }
 
-/// 按内容扫描整个访问集，取这个键最强的模式。
-#[cold]
-fn permit_by_content<'k>(
-    declared: impl Iterator<Item = (&'k [u8], AccessMode)>,
-    key: &[u8],
-    mode: AccessMode,
-) -> Result<(), AccessError> {
-    let strongest = declared
-        .filter(|&(declared_key, _)| declared_key == key)
-        .map(|(_, declared_mode)| declared_mode)
-        .max();
-    match strongest {
-        None => Err(AccessError::Undeclared),
-        Some(declared_mode) if declared_mode < mode => Err(AccessError::ReadOnly),
-        Some(_) => Ok(()),
+impl<'k> Iterator for IntoIter<'k> {
+    type Item = Operation<'k>;
+
+    #[inline(always)]
+    fn next(&mut self) -> Option<Operation<'k>> {
+        self.first
+            .take()
+            .or_else(|| self.second.take())
+            .or_else(|| self.rest.next())
+    }
+
+    #[inline(always)]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = usize::from(self.first.is_some())
+            + usize::from(self.second.is_some())
+            + self.rest.len();
+        (len, Some(len))
     }
 }
 
-/// 单元：先给出访问集，再按调用顺序记下操作，拒绝访问集之外的操作。记下操作不触及 engine，
-/// 单元提交给 [`Engine::submit`](super::Engine::submit) 之后才执行；提交之前析构，记下的操作
-/// 随之丢弃。
-#[must_use = "单元提交之后才执行"]
-pub struct Unit<'k> {
-    access: AccessSet<'k>,
-    operations: TwoFieldVec<Operation<'k>>,
-}
-
-impl<'k> Unit<'k> {
-    /// 记下操作的空间按访问集声明的操作数一次备好。
-    #[inline(always)]
-    pub fn new(access: AccessSet<'k>) -> Self {
-        let mut operations = TwoFieldVec::default();
-        operations.reserve(access.len());
-        Self { access, operations }
-    }
-
-    #[inline(always)]
-    pub(in crate::engine) fn into_operations(self) -> TwoFieldVec<Operation<'k>> {
-        self.operations
-    }
-
-    // 内联进各操作方法，操作的种类在编译期已知，取键与访问模式的分支随之消去。
-    #[inline(always)]
-    fn record(&mut self, operation: Operation<'k>) -> Result<(), AccessError> {
-        self.access
-            .permit(self.operations.len(), operation.key(), operation.mode())?;
-        self.operations.push(operation);
-        Ok(())
-    }
-}
-
-impl<'k> OperationSink<'k> for Unit<'k> {
-    type Error = AccessError;
-
-    #[inline(always)]
-    fn get(&mut self, key: &'k [u8]) -> Result<(), AccessError> {
-        self.record(Operation::Get { key })
-    }
-
-    #[inline(always)]
-    fn set(&mut self, key: &'k [u8], value: &'k [u8]) -> Result<(), AccessError> {
-        self.record(Operation::Set { key, value })
-    }
-
-    #[inline(always)]
-    fn delete(&mut self, key: &'k [u8]) -> Result<(), AccessError> {
-        self.record(Operation::Delete { key })
-    }
-
-    #[inline(always)]
-    fn push_back(&mut self, key: &'k [u8], elements: Elements<'k>) -> Result<(), AccessError> {
-        self.record(Operation::PushBack { key, elements })
-    }
-
-    #[inline(always)]
-    fn pop_front(&mut self, key: &'k [u8]) -> Result<(), AccessError> {
-        self.record(Operation::PopFront { key })
-    }
-}
+impl ExactSizeIterator for IntoIter<'_> {}
 
 #[cfg(test)]
 mod tests {
-    use super::{AccessError, AccessSet, Unit};
-    use crate::engine::operation::{Elements, OperationSink};
+    use super::Unit;
+    use crate::engine::operation::Elements;
 
     #[test]
-    fn an_operation_on_an_undeclared_key_is_rejected() {
-        let mut access = AccessSet::default();
-        access.delete(b"declared");
-        let mut unit = Unit::new(access);
+    fn operations_come_back_in_call_order() {
+        let mut unit = Unit::with_capacity(5);
+        unit.get(b"a");
+        unit.set(b"b", b"v");
+        unit.delete(b"c");
+        unit.push_back(b"d", Elements::Slices(&[b"x"]));
+        unit.pop_front(b"e");
+        assert_eq!(unit.len(), 5);
 
-        assert_eq!(unit.get(b"other"), Err(AccessError::Undeclared));
-        assert_eq!(unit.set(b"other", b"v"), Err(AccessError::Undeclared));
-        assert_eq!(unit.delete(b"other"), Err(AccessError::Undeclared));
+        let operations = unit.into_operations();
+        assert_eq!(operations.len(), 5);
+        let keys = [&b"a"[..], b"b", b"c", b"d", b"e"];
         assert_eq!(
-            unit.push_back(b"other", Elements::Slices(&[b"a"])),
-            Err(AccessError::Undeclared)
+            operations
+                .iter()
+                .map(|operation| operation.key())
+                .collect::<Vec<_>>(),
+            keys
         );
-        assert_eq!(unit.pop_front(b"other"), Err(AccessError::Undeclared));
-        assert_eq!(unit.get(b"declared"), Ok(()));
+
+        let mut remaining = operations.into_iter();
+        assert_eq!(
+            remaining.next().map(|operation| operation.key()),
+            Some(keys[0])
+        );
+        assert_eq!(remaining.len(), 4);
+        assert!(!remaining.is_empty());
+        assert_eq!(
+            remaining
+                .by_ref()
+                .map(|operation| operation.key())
+                .collect::<Vec<_>>(),
+            keys[1..],
+            "前两个之后接着堆上的操作"
+        );
+        assert!(remaining.is_empty());
+        assert_eq!(remaining.len(), 0);
     }
 
     #[test]
-    fn an_operation_declares_its_access_mode() {
-        let mut access = AccessSet::default();
-        access.get(b"read");
-        access.set(b"set", b"v");
-        access.delete(b"deleted");
-        access.push_back(b"pushed", Elements::Slices(&[b"a"]));
-        access.pop_front(b"popped");
-        let mut unit = Unit::new(access);
+    fn a_capacity_holds_every_operation_beyond_the_inline_two() {
+        let unit = Unit::with_capacity(2);
+        assert_eq!(unit.operations.rest.capacity(), 0, "前两个操作不占堆");
 
-        assert_eq!(unit.get(b"read"), Ok(()));
-        assert_eq!(unit.set(b"set", b"v"), Ok(()));
-        assert_eq!(unit.delete(b"deleted"), Ok(()));
-        assert_eq!(unit.push_back(b"pushed", Elements::Slices(&[b"a"])), Ok(()));
-        assert_eq!(unit.pop_front(b"popped"), Ok(()));
+        let keys: Vec<String> = (0..100).map(|index| index.to_string()).collect();
+        let mut unit = Unit::with_capacity(keys.len());
+        let spilled = unit.operations.rest.as_ptr();
+        for key in &keys {
+            unit.get(key.as_bytes());
+        }
         assert_eq!(
-            unit.set(b"read", b"v"),
-            Err(AccessError::ReadOnly),
-            "读操作只声明读"
+            unit.operations.rest.as_ptr(),
+            spilled,
+            "备好的空间放得下全部的操作"
         );
-        assert_eq!(unit.delete(b"read"), Err(AccessError::ReadOnly));
         assert_eq!(
-            unit.push_back(b"read", Elements::Slices(&[b"a"])),
-            Err(AccessError::ReadOnly)
+            unit.into_operations()
+                .iter()
+                .map(|operation| operation.key())
+                .collect::<Vec<_>>(),
+            keys.iter().map(String::as_bytes).collect::<Vec<_>>()
         );
-        assert_eq!(unit.pop_front(b"read"), Err(AccessError::ReadOnly));
-        assert_eq!(unit.get(b"popped"), Ok(()), "写操作声明写，也可以读");
-    }
-
-    #[test]
-    fn operations_recorded_out_of_declaration_order_are_still_checked() {
-        let mut access = AccessSet::default();
-        access.get(b"read");
-        access.delete(b"written");
-        access.get(b"both");
-        access.delete(b"both");
-        let mut unit = Unit::new(access);
-
-        assert_eq!(unit.set(b"written", b"v"), Ok(()));
-        assert_eq!(unit.get(b"read"), Ok(()));
-        assert_eq!(unit.set(b"read", b"v"), Err(AccessError::ReadOnly));
-        assert_eq!(
-            unit.delete(b"both"),
-            Ok(()),
-            "同一个键声明了多次时取最强的模式"
-        );
-        assert_eq!(unit.get(b"written"), Ok(()), "声明为写的键也可以读");
     }
 }

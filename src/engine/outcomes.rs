@@ -5,9 +5,9 @@ use std::cell::RefMut;
 
 use bytes::Bytes;
 
-use super::operation::{Operation, Outcome, OwnedOutcomes, WrongType};
+use super::operation::{Outcome, OwnedOutcomes, WrongType};
 use super::site::Site;
-use super::two_field_vec::{self, TwoFieldVec};
+use super::unit::{self, Operations};
 
 /// 单元各操作的结果，按调用顺序逐个取出；取法与操作不对应是调用方的缺陷，直接 panic。
 ///
@@ -28,15 +28,12 @@ enum Source<'e, 'k> {
 struct Execution<'e, 'k> {
     /// 析构时先放回借用，再唤醒交接完成的句柄。
     site: Option<RefMut<'e, Site>>,
-    operations: two_field_vec::IntoIter<Operation<'k>>,
+    operations: unit::IntoIter<'k>,
 }
 
 impl<'e, 'k> Outcomes<'e, 'k> {
     #[inline]
-    pub(super) fn executing(
-        site: RefMut<'e, Site>,
-        operations: TwoFieldVec<Operation<'k>>,
-    ) -> Self {
+    pub(super) fn executing(site: RefMut<'e, Site>, operations: Operations<'k>) -> Self {
         Self(Source::Executing(Execution {
             site: Some(site),
             operations: operations.into_iter(),
@@ -139,10 +136,7 @@ impl Drop for Execution<'_, '_> {
 
 /// 执行余下的操作，交接单元新建的列表，放回借用之后再唤醒。
 #[cold]
-fn run_remaining(
-    mut site: RefMut<'_, Site>,
-    remaining: &mut two_field_vec::IntoIter<Operation<'_>>,
-) {
+fn run_remaining(mut site: RefMut<'_, Site>, remaining: &mut unit::IntoIter<'_>) {
     site.run_remaining(remaining).apply_after_releasing(site);
 }
 

@@ -115,6 +115,21 @@ impl<S: Storage> Command<S> {
             Self::Hello => 0,
         }
     }
+
+    /// 命令记到单元上的操作数，与 `redis::unit::issue` 记下的一一对应；`PING` 与 `HELLO` 不记
+    /// 操作。
+    pub fn operation_count(&self) -> usize {
+        match self {
+            Self::Get { .. }
+            | Self::Set { .. }
+            | Self::PushBack { .. }
+            | Self::PopFront { .. }
+            | Self::PopFrontBlocking { .. } => 1,
+            Self::GetMany { keys } | Self::Delete { keys } => keys.as_ref().len(),
+            Self::SetMany { pairs } => pairs.as_ref().len() / 2,
+            Self::Ping { .. } | Self::Hello => 0,
+        }
+    }
 }
 
 impl Command<Borrowed<'_>> {

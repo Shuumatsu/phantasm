@@ -15,7 +15,7 @@ use foldhash::fast::FixedState;
 use smallvec::SmallVec;
 
 use super::clock::Clock;
-use super::message::{Operations, Report, Verdict};
+use super::message::{OwnedOperations, Report, Verdict};
 use super::unit_address::UnitAddress;
 use crate::engine::operation::{AccessMode, Operation, OwnedOutcomes};
 #[cfg(test)]
@@ -42,11 +42,11 @@ pub(super) struct Registration {
 
 pub(super) enum Work {
     /// 单 shard 单元：授予时执行、收尾、离开。
-    Execute(Operations),
+    Execute(OwnedOperations),
     /// 阻塞弹出：授予时弹出或入队等待者，随即离开。
     Pop(Bytes),
     /// 多 shard 单元的部分：授予时报告协调者，留到 `Proceed` 或 `Depart` 才离开。
-    Part(Operations),
+    Part(OwnedOperations),
 }
 
 /// 参与者交回的报告及其单元，按发出的次序；报告发往单元的协调者，交接的 `HandedOff` 因此发往
@@ -62,8 +62,8 @@ pub(super) struct Participant<'s> {
     pub(super) reports: Reports,
 }
 
-/// 操作在 VLL 里的访问：键的桶哈希与访问模式，`Get` 共享，其余独占。准入以单元的操作为输入，
-/// 前提是操作在提交时都已给出；操作能在授予之后到达时，准入要改用声明的访问集。
+/// 操作在 VLL 里的访问：键的桶哈希与访问模式，`Get` 共享，其余独占。准入以单元的操作为输入：
+/// 操作在提交时都已给出。
 pub(super) fn accessing(operation: Operation<'_>) -> (u64, Mode) {
     let mode = match operation.mode() {
         AccessMode::Read => Mode::Shared,
@@ -103,7 +103,7 @@ fn probe(
 
 impl Participant<'_> {
     /// 单 shard 单元：当场准入时执行，否则排队。
-    pub(super) fn execute(mut self, unit: UnitAddress, operations: Operations) -> Reports {
+    pub(super) fn execute(mut self, unit: UnitAddress, operations: OwnedOperations) -> Reports {
         let accesses = || {
             operations
                 .iter()
@@ -142,7 +142,7 @@ impl Participant<'_> {
         mut self,
         unit: UnitAddress,
         key: SortKey,
-        operations: Operations,
+        operations: OwnedOperations,
     ) -> Reports {
         self.clock.observe(key);
         let access = self.vll.access(
@@ -228,7 +228,7 @@ impl Participant<'_> {
         key: SortKey,
         access: AccessIndices,
         unit: UnitAddress,
-        operations: Operations,
+        operations: OwnedOperations,
     ) {
         let registration = Registration {
             unit,
@@ -326,7 +326,7 @@ impl Participant<'_> {
     }
 
     /// 单 shard 单元：执行全部操作，收尾，再报告 `Executed`，交接先于它发出。
-    fn run(&mut self, unit: UnitAddress, operations: &Operations) {
+    fn run(&mut self, unit: UnitAddress, operations: &OwnedOperations) {
         let outcomes = execute_all(self.shard, operations);
         #[cfg(test)]
         testing::record(self.here, Some(unit), EventKind::Executed);
@@ -364,7 +364,7 @@ pub(super) fn finish(shard: &mut Shard<UnitAddress>, here: CoreId, reports: &mut
 
 /// 按调用顺序执行一个部分的操作。部分的写与收尾在同一步，收尾又先于离开，所以部分开始执行时
 /// 没有别的单元新建、还没交接的列表。
-fn execute_all(shard: &mut Shard<UnitAddress>, operations: &Operations) -> OwnedOutcomes {
+fn execute_all(shard: &mut Shard<UnitAddress>, operations: &OwnedOperations) -> OwnedOutcomes {
     debug_assert!(
         !shard.has_created_lists(),
         "部分开始执行时没有待交接的新建列表"

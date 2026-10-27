@@ -18,13 +18,13 @@ use slab::Slab;
 use smallvec::{SmallVec, smallvec};
 
 use super::clock::Clock;
-use super::message::{Operations, Report, Request, Verdict};
+use super::message::{OwnedOperations, Report, Request, Verdict};
 use super::unit_address::UnitAddress;
 use crate::engine::deferred_wakers::DeferredWakers;
 use crate::engine::operation::{Operation, Outcome, OwnedOutcomes, popped_outcomes};
 use crate::engine::routing::Split;
 use crate::engine::shard::{PopReply, WaiterId};
-use crate::engine::two_field_vec::TwoFieldVec;
+use crate::engine::unit::Operations;
 use crate::runtime::cores::CoreId;
 use crate::vll::{RegistrationId, SortKey};
 
@@ -166,11 +166,7 @@ fn position(split: &Split, shard: CoreId) -> usize {
 
 impl Admission {
     /// 各部分以 `key` 准入：交回发往各部分的 `Admit`，带着部分的操作拷贝。
-    fn new(
-        split: Split,
-        key: SortKey,
-        operations: &TwoFieldVec<Operation<'_>>,
-    ) -> (Self, Requests) {
+    fn new(split: Split, key: SortKey, operations: &Operations<'_>) -> (Self, Requests) {
         let requests = (0..split.shards().len())
             .map(|index| {
                 let operations = split
@@ -269,7 +265,7 @@ impl Admission {
     fn restart(
         &mut self,
         rejected: usize,
-        operations: Operations,
+        operations: OwnedOperations,
         clock: &mut Clock,
         requests: &mut Requests,
     ) {
@@ -522,7 +518,7 @@ impl Coordinator {
     pub(super) fn insert_unit(
         &mut self,
         split: Split,
-        operations: &TwoFieldVec<Operation<'_>>,
+        operations: &Operations<'_>,
         clock: &mut Clock,
     ) -> (UnitAddress, Step) {
         if let &[shard] = split.shards() {
@@ -658,15 +654,15 @@ mod tests {
     use smallvec::smallvec;
 
     use super::{Coordinator, Step};
+    use crate::engine::Unit;
     use crate::engine::deferred_wakers::DeferredWakers;
-    use crate::engine::operation::{Operation, Outcome, OwnedOutcomes};
+    use crate::engine::operation::{Outcome, OwnedOutcomes};
     use crate::engine::routing::Split;
     use crate::engine::shard::{BlockingPopKey, PopReply, Shard, WaiterId};
     use crate::engine::site::clock::Clock;
-    use crate::engine::site::message::{Operations, Report, Request, Verdict};
+    use crate::engine::site::message::{OwnedOperations, Report, Request, Verdict};
     use crate::engine::site::unit_address::UnitAddress;
     use crate::engine::testing::{Flag, ManualClock, key_on};
-    use crate::engine::two_field_vec::TwoFieldVec;
     use crate::runtime::cores::CoreId;
     use crate::vll::{RegistrationId, SortKey, Vll};
 
@@ -858,13 +854,11 @@ mod tests {
                 .iter()
                 .map(|&shard| key_on(cores, shard, "key"))
                 .collect();
-            let mut operations = TwoFieldVec::default();
+            let mut unit = Unit::with_capacity(keys.len());
             for key in &keys {
-                operations.push(Operation::Set {
-                    key: key.as_bytes(),
-                    value: b"v",
-                });
+                unit.set(key.as_bytes(), b"v");
             }
+            let operations = unit.into_operations();
             let mut coordinator = Coordinator::new(HERE);
             let mut clock = Clock::new(HERE, cores, Rc::new(ManualClock::default()));
             let split = Split::route(&operations, cores);
@@ -924,7 +918,7 @@ mod tests {
     fn rejected(conflict: SortKey) -> Report {
         Report::Admission(Verdict::Rejected {
             conflict,
-            operations: Operations::new(),
+            operations: OwnedOperations::new(),
         })
     }
 

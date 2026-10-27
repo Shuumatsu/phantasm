@@ -1,5 +1,5 @@
 //! 门面层面的测试：经公开接口与测试支持驱动 engine。单元的操作以 engine 内部的 `Operation`
-//! 列出，由 `testing::unit_of` 经公开接口声明访问集、记下到单元。
+//! 列出，由 `testing::unit_of` 经公开接口记下到单元。
 
 use std::future::Future;
 use std::pin::pin;
@@ -108,35 +108,6 @@ fn sweep_around_a_queued_blocking_pop(
     outcomes.stored();
     drop(outcomes);
     assert!(cores.are_quiescent());
-}
-
-/// 访问集之外的操作。
-mod access {
-    use crate::engine::testing::ready;
-    use crate::engine::{AccessError, AccessSet, Engine, OperationSink, Unit};
-
-    #[test]
-    fn a_rejected_operation_is_not_executed() {
-        let engine = Engine::new();
-        let mut access = AccessSet::default();
-        access.set(b"declared", b"1");
-        let mut unit = Unit::new(access);
-        assert_eq!(unit.set(b"declared", b"1"), Ok(()));
-        assert_eq!(unit.set(b"undeclared", b"2"), Err(AccessError::Undeclared));
-        let mut outcomes = ready(engine.submit(unit));
-        outcomes.stored();
-        drop(outcomes);
-
-        let mut access = AccessSet::default();
-        access.get(b"declared");
-        access.get(b"undeclared");
-        let mut unit = Unit::new(access);
-        unit.get(b"declared").unwrap();
-        unit.get(b"undeclared").unwrap();
-        let mut outcomes = ready(engine.submit(unit));
-        assert_eq!(outcomes.got(), Ok(Some(&b"1"[..])));
-        assert_eq!(outcomes.got(), Ok(None), "单元只记下并执行访问集允许的操作");
-    }
 }
 
 /// 键都在本核的单元。

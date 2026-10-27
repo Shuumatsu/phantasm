@@ -67,11 +67,11 @@ impl KeyValueStore {
         key: &[u8],
         elements: &[impl AsRef<[u8]>],
     ) -> Result<usize, WrongType> {
-        debug_assert!(!elements.is_empty(), "至少要有一个元素，应由调用方保证");
-
         let list = match self.entries.get_mut(key) {
             Some(StoredValue::List(list)) => list,
             Some(_) => return Err(WrongType),
+            // 空列表即删除：没有元素可追加时不新建列表。
+            None if elements.is_empty() => return Ok(0),
             None => {
                 let owned_key = Bytes::copy_from_slice(key);
                 self.created_lists.push(owned_key.clone());
@@ -176,5 +176,25 @@ mod tests {
             [Bytes::from_static(b"list")],
             "弹空后再追加是重新新建"
         );
+    }
+
+    #[test]
+    fn an_empty_push_creates_no_list() {
+        let mut store = KeyValueStore::new();
+        assert_eq!(store.push_back(b"list", &[] as &[&[u8]]), Ok(0));
+        assert_eq!(store.key_count(), 0, "没有元素时不新建列表");
+        assert!(!store.has_created_lists());
+
+        store.push_back(b"list", &[b"a"]).unwrap();
+        store.take_created_lists();
+        assert_eq!(
+            store.push_back(b"list", &[] as &[&[u8]]),
+            Ok(1),
+            "追加零个元素，长度不变"
+        );
+        assert!(!store.has_created_lists());
+
+        store.set(b"string", b"v");
+        assert_eq!(store.push_back(b"string", &[] as &[&[u8]]), Err(WrongType));
     }
 }
