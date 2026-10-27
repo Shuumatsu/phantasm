@@ -7,13 +7,12 @@ mod waiters;
 
 use bytes::Bytes;
 
-use super::operation::{Elements, Operation, Outcome, WrongType};
+use super::operation::{BorrowedOperation, Elements, Operation, Outcome, WrongType};
 use store::KeyValueStore;
 use waiters::ListWaiters;
 pub(in crate::engine) use waiters::{Handoff, WaiterId};
 
 /// 等待者 `T` 对 shard 不透明：入队时连同编号交还一份，等待结束时随交接或作为取消的结果交还。
-#[derive(Debug)]
 pub(in crate::engine) struct Shard<T> {
     store: KeyValueStore,
     waiters: ListWaiters<T>,
@@ -51,7 +50,6 @@ impl BlockingPopKey<'_> {
 
 /// 按交接先后排列。
 #[must_use = "每个交接的等待者都要得到结果"]
-#[derive(Debug)]
 pub(in crate::engine) struct Handoffs<T>(Vec<Handoff<T>>);
 
 impl<T> IntoIterator for Handoffs<T> {
@@ -75,7 +73,10 @@ impl<T> Shard<T> {
     /// [`Self::finish`]。
     // 连同上层的转发一起内联进每个取结果的方法：结果就地解构，不经内存交回。
     #[inline(always)]
-    pub(in crate::engine) fn execute(&mut self, operation: Operation<'_>) -> Outcome<&[u8]> {
+    pub(in crate::engine) fn execute(
+        &mut self,
+        operation: BorrowedOperation<'_>,
+    ) -> Outcome<&[u8]> {
         match operation {
             Operation::Get { key } => Outcome::Get(self.store.get(key)),
             Operation::Set { key, value } => {

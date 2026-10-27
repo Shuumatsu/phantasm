@@ -9,7 +9,7 @@
 //!   之间只经站点收发消息：发往本核的排进本核的队列，发往别的核的经邮箱。单核是核数为 1 的部署，
 //!   经同一结构运行。
 //! - shard：键值存储与阻塞弹出的等待者。等待者的类型是泛型参数，对 shard 不透明。
-//! - 路由：[`shard_of`] 给出键所属的 shard。`Split` 把单元拆分成各 shard 上的部分，结果到齐
+//! - 路由：[`shard_of`] 给出键所属的 shard；协调者据此把单元拆分成各 shard 上的部分，结果到齐
 //!   之后排回调用顺序。
 //! - 延后的 waker：状态转移把 waker 收进 `DeferredWakers` 交回，放回借用之后再处理：经
 //!   `deferred_wakers::transition`，或者由已经持有借用的一方调用 `apply_after_releasing`。
@@ -71,7 +71,7 @@ pub use handle::Handle;
 pub use operation::{Elements, WrongType};
 pub use outcomes::Outcomes;
 pub use routing::shard_of;
-pub use site::{BUCKET_BITS, Message, MonotonicClock, PhysicalClock};
+pub use site::{BUCKET_BITS, Message, PhysicalClock};
 use site::{PopOrPending, Site};
 use unit::Operations;
 pub use unit::Unit;

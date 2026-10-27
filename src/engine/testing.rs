@@ -14,7 +14,7 @@ use std::thread;
 use bytes::Bytes;
 
 pub(crate) use super::observe::{Event, EventKind, Recorder};
-use super::operation::Operation;
+use super::operation::{BorrowedOperation, Operation};
 pub(crate) use super::routing::key_on;
 use super::site::ManualClock;
 pub(crate) use super::site::{MessageKind, Observed};
@@ -290,7 +290,7 @@ pub(in crate::engine) fn blocking_pop<'e>(engine: &'e Engine, key: &[u8]) -> Han
 }
 
 /// 把 `key` 设为 `value` 的操作。
-pub(in crate::engine) fn set_operation<'k>(key: &'k str, value: &'k [u8]) -> Operation<'k> {
+pub(in crate::engine) fn set_operation<'k>(key: &'k str, value: &'k [u8]) -> BorrowedOperation<'k> {
     Operation::Set {
         key: key.as_bytes(),
         value,
@@ -298,7 +298,7 @@ pub(in crate::engine) fn set_operation<'k>(key: &'k str, value: &'k [u8]) -> Ope
 }
 
 /// 操作按次序记下到单元，与 redis 层相同。
-pub(in crate::engine) fn unit_of<'k>(operations: &[Operation<'k>]) -> Unit<'k> {
+pub(in crate::engine) fn unit_of<'k>(operations: &[BorrowedOperation<'k>]) -> Unit<'k> {
     let mut unit = Unit::with_capacity(operations.len());
     for &operation in operations {
         match operation {

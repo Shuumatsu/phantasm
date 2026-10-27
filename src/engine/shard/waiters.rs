@@ -21,14 +21,12 @@ pub(in crate::engine) struct Handoff<T> {
 
 /// 每个键的等待队列按入队先后排列，与 Redis 一致：最早入队的等待者最先拿到元素。队列是穿过
 /// 槽位的双向链表，取消因此在常数时间内摘除任意位置的等待者，其余等待者的顺序不变。
-#[derive(Debug)]
 pub(super) struct ListWaiters<T> {
     nodes: Slab<Node<T>>,
     queues: HashMap<Bytes, Queue>,
     next_generation: u64,
 }
 
-#[derive(Debug)]
 struct Node<T> {
     generation: u64,
     key: Bytes,
@@ -37,7 +35,6 @@ struct Node<T> {
     next: Option<usize>,
 }
 
-#[derive(Debug)]
 struct Queue {
     head: usize,
     tail: usize,

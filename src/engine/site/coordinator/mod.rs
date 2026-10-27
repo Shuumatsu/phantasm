@@ -1,0 +1,418 @@
+//! 协调者：本核提交、没有当场完成的单元各有一个待定单元，随参与者的报告与句柄的轮询、取消、
+//! 析构走状态转移。
+//!
+//! 协调者只做状态转移，不发消息：要发出的请求随 [`Step`] 交回站点，由站点路由。协议由部分数
+//! 决定：只有一个部分的单元发出一条 `Execute`；有多个部分的单元先以同一个排序键在各部分上准入，
+//! 各部分都获得授予即到达锁点，此后只读的部分 `Depart`，含写的部分 `Proceed`。
+//!
+//! 部分遭到拒绝、并且冲突的排序键大于本轮的排序键时，单元以更大的新排序键开始新一轮：遭到拒绝
+//! 的部分重新 `Admit`，已登记的部分 `Readmit`；裁决未到的部分过时，裁决到达时以本轮的排序键
+//! 补发。协调者不保留操作：重新 `Admit` 用拒绝交还的操作。句柄析构不放弃单元，单元照样走完各轮
+//! 直到完成。
+
+mod parts;
+mod split;
+#[cfg(test)]
+mod tests;
+
+use std::mem;
+use std::task::{Poll, Waker};
+
+use bytes::Bytes;
+use slab::Slab;
+
+use super::clock::Clock;
+use super::message::{PopReply, Report, Request};
+use crate::engine::deferred_wakers::DeferredWakers;
+use crate::engine::observe::Observer;
+use crate::engine::operation::{BorrowedOperation, OwnedOutcomes, blocking_pop_outcomes};
+use crate::engine::shard::WaiterId;
+use crate::engine::unit::Operations;
+use crate::engine::unit_address::UnitAddress;
+use crate::runtime::cores::CoreId;
+use parts::{AdmissionRound, Gathering, Requests};
+use split::Split;
+
+const UNIT_OUTLIVES_HANDLE: &str = "句柄完成或析构之前，它的待定单元一直在协调者的表里";
+
+/// 本核的待定单元，按单元地址存取。
+pub(super) struct Coordinator {
+    here: CoreId,
+    units: Slab<PendingUnit>,
+    next_generation: u32,
+}
+
+struct PendingUnit {
+    generation: u32,
+    attachment: Attachment,
+    phase: Phase,
+}
+
+enum Attachment {
+    /// 句柄还等着结果；`Some` 是最近一次轮询留下、还没用来唤醒的 waker，唤醒时取走。
+    Attached(Option<Waker>),
+    /// 句柄取走了结果或已析构：结果无人取，也不唤醒谁。
+    Detached,
+}
+
+/// 单元走到哪一步；待回复由阶段推出。
+enum Phase {
+    /// 等各部分的 `Executed`；待回复是结果未到的部分数。只有一个部分的单元发出 `Execute` 之后，
+    /// 有多个部分的单元越过锁点之后，都在这一步。
+    Gathering(Gathering),
+    /// 有多个部分的单元在锁点之前；待回复是还没获得授予的部分数。
+    Admitting(AdmissionRound),
+    /// 阻塞弹出已交给 `shard`（`PopOrWait`），等它的 `Pop`：弹出的结果，或者入队的等待者的编号。
+    /// `cancel_requested` 是编号未到时记下的取消意图。
+    PopRequested {
+        shard: CoreId,
+        cancel_requested: bool,
+    },
+    /// `shard` 上的等待者，`shard` 可以是本核。等交接的 `HandedOff`；发出 `Cancel` 之后也可能
+    /// 是 `Cancelled`，两者恰好到一个。
+    Waiter {
+        shard: CoreId,
+        id: WaiterId,
+        cancel_sent: bool,
+    },
+    /// 结果已定，等句柄取走；没有待回复。
+    Ready(OwnedOutcomes),
+}
+
+/// 协调者走的一步交回的：留到借用之外处理的 waker，与按次序发出的请求及其目的 shard。
+#[must_use = "waker 要在借用之外处理，请求要由站点发出"]
+#[derive(Default)]
+pub(super) struct Step {
+    pub(super) wakers: DeferredWakers,
+    pub(super) requests: Requests,
+}
+
+impl Step {
+    /// 只发出请求、没有 waker 的一步。
+    fn requesting(requests: impl IntoIterator<Item = (CoreId, Request)>) -> Self {
+        Self {
+            wakers: DeferredWakers::default(),
+            requests: requests.into_iter().collect(),
+        }
+    }
+}
+
+impl PendingUnit {
+    /// 还会交来的报告数。
+    fn replies_due(&self) -> usize {
+        match &self.phase {
+            Phase::Gathering(gathering) => gathering.missing(),
+            Phase::Admitting(round) => round.ungranted(),
+            Phase::PopRequested { .. } | Phase::Waiter { .. } => 1,
+            Phase::Ready(_) => 0,
+        }
+    }
+
+    fn is_reclaimable(&self) -> bool {
+        matches!(self.attachment, Attachment::Detached) && self.replies_due() == 0
+    }
+
+    fn accept(&mut self, from: CoreId, report: Report, clock: &mut Clock) -> Step {
+        let mut step = Step::default();
+        match (&mut self.phase, report) {
+            (Phase::Gathering(gathering), Report::Executed(outcomes)) => {
+                gathering.fill(from, outcomes);
+                if gathering.missing() == 0 {
+                    let outcomes = gathering.reassemble();
+                    self.settle(outcomes, &mut step.wakers);
+                }
+            }
+            (Phase::Admitting(round), Report::Admission(verdict)) => {
+                round.decide(from, verdict, clock, &mut step.requests);
+                self.pass_lock_point(&mut step);
+            }
+            (
+                Phase::Admitting(round),
+                Report::Granted {
+                    registration,
+                    reads,
+                },
+            ) => {
+                round.grant(from, registration, reads);
+                self.pass_lock_point(&mut step);
+            }
+            (
+                &mut Phase::PopRequested {
+                    shard,
+                    cancel_requested,
+                },
+                Report::Pop(reply),
+            ) => {
+                debug_assert_eq!(shard, from, "Pop 来自阻塞弹出交给的 shard");
+                match reply {
+                    // 当场的弹出先于任何取消。
+                    PopReply::Popped(popped) => {
+                        self.settle(blocking_pop_outcomes(popped.map(Some)), &mut step.wakers);
+                    }
+                    PopReply::Enqueued(id) => {
+                        self.phase = Phase::Waiter {
+                            shard,
+                            id,
+                            cancel_sent: false,
+                        };
+                        if cancel_requested {
+                            step.requests.extend(self.cancel_wait());
+                        }
+                        // 单元成为等待者：唤醒句柄，让持有者重新判断 `is_waiter`。
+                        self.wake(&mut step.wakers);
+                    }
+                }
+            }
+            (Phase::Waiter { .. }, Report::HandedOff(element)) => {
+                self.settle(blocking_pop_outcomes(Ok(Some(element))), &mut step.wakers);
+            }
+            (
+                Phase::Waiter {
+                    cancel_sent: true, ..
+                },
+                Report::Cancelled,
+            ) => {
+                self.settle(blocking_pop_outcomes(Ok(None)), &mut step.wakers);
+            }
+            _ => unreachable!("报告只交给阶段在等它的待定单元"),
+        }
+        step
+    }
+
+    /// 准入中的单元各部分都获得授予时越过锁点，转去汇集含写部分的结果；只读的单元随即定下结果。
+    fn pass_lock_point(&mut self, step: &mut Step) {
+        match mem::replace(&mut self.phase, Phase::Ready(OwnedOutcomes::new())) {
+            Phase::Admitting(round) if round.ungranted() == 0 => {
+                let mut gathering = round.lock(&mut step.requests);
+                if gathering.missing() == 0 {
+                    let outcomes = gathering.reassemble();
+                    self.settle(outcomes, &mut step.wakers);
+                } else {
+                    self.phase = Phase::Gathering(gathering);
+                }
+            }
+            phase => self.phase = phase,
+        }
+    }
+
+    fn poll(&mut self, waker: &Waker) -> (Poll<OwnedOutcomes>, DeferredWakers) {
+        let mut wakers = DeferredWakers::default();
+        if let Phase::Ready(outcomes) = &mut self.phase {
+            let outcomes = mem::take(outcomes);
+            self.detach(&mut wakers);
+            return (Poll::Ready(outcomes), wakers);
+        }
+        let Attachment::Attached(registered) = &mut self.attachment else {
+            unreachable!("句柄只轮询附着的待定单元");
+        };
+        if !registered
+            .as_ref()
+            .is_some_and(|registered| registered.will_wake(waker))
+        {
+            wakers.drop_later(registered.replace(waker.clone()));
+        }
+        (Poll::Pending, wakers)
+    }
+
+    /// 发往等待者所在 shard 的 `Cancel`，每个等待者至多一条；编号未到时只记下意图。
+    fn cancel_wait(&mut self) -> Option<(CoreId, Request)> {
+        match &mut self.phase {
+            Phase::PopRequested {
+                cancel_requested, ..
+            } => {
+                *cancel_requested = true;
+                None
+            }
+            Phase::Waiter {
+                shard,
+                id,
+                cancel_sent: cancel_sent @ false,
+            } => {
+                *cancel_sent = true;
+                Some((*shard, Request::Cancel(*id)))
+            }
+            Phase::Waiter {
+                cancel_sent: true, ..
+            }
+            | Phase::Gathering(_)
+            | Phase::Admitting(_)
+            | Phase::Ready(_) => None,
+        }
+    }
+
+    /// 句柄析构：单元照样执行到底，阻塞弹出随之取消等待。
+    fn abandon(&mut self) -> Step {
+        let mut step = Step::default();
+        self.detach(&mut step.wakers);
+        step.requests.extend(self.cancel_wait());
+        step
+    }
+
+    /// 结果已定：附着时唤醒句柄来取；脱离时随即回收。
+    fn settle(&mut self, outcomes: OwnedOutcomes, wakers: &mut DeferredWakers) {
+        self.phase = Phase::Ready(outcomes);
+        self.wake(wakers);
+    }
+
+    fn wake(&mut self, wakers: &mut DeferredWakers) {
+        if let Attachment::Attached(waker) = &mut self.attachment {
+            wakers.wake_later(waker.take());
+        }
+    }
+
+    /// 待定单元脱离句柄：句柄留下的 waker 留到借用之外析构。
+    fn detach(&mut self, wakers: &mut DeferredWakers) {
+        if let Attachment::Attached(waker) =
+            mem::replace(&mut self.attachment, Attachment::Detached)
+        {
+            wakers.drop_later(waker);
+        }
+    }
+}
+
+impl Coordinator {
+    pub(super) fn new(here: CoreId) -> Self {
+        Self {
+            here,
+            units: Slab::new(),
+            next_generation: 0,
+        }
+    }
+
+    pub(super) fn here(&self) -> CoreId {
+        self.here
+    }
+
+    /// 插入附着于句柄的待定单元。操作按 `cores` 拆分成各 shard 上的部分，协议由部分数决定：只有
+    /// 一个部分时给它一条 `Execute`；有多个部分时取 `clock` 的新排序键，给每个部分一条 `Admit`。
+    /// 请求按部分号排列，带着部分的操作拷贝，本核的部分也在内。
+    pub(super) fn insert_unit(
+        &mut self,
+        operations: &Operations<'_>,
+        cores: usize,
+        clock: &mut Clock,
+    ) -> (UnitAddress, Step) {
+        // 拆分重算站点判定当场准入时算过的散列：只发生在冷路径上，开销远小于跨核往返。
+        let split = Split::route(operations, cores);
+        if let &[shard] = split.shards() {
+            let part = split
+                .part(operations, 0)
+                .map(BorrowedOperation::into_owned)
+                .collect();
+            let unit = self.insert(Phase::Gathering(Gathering::new(split)));
+            return (unit, Step::requesting([(shard, Request::Execute(part))]));
+        }
+        let (round, requests) = AdmissionRound::new(split, clock.next(), operations);
+        let unit = self.insert(Phase::Admitting(round));
+        (unit, Step::requesting(requests))
+    }
+
+    /// 插入附着于句柄、阻塞弹出交给 `shard` 的待定单元，交回发往它的 `PopOrWait`。
+    pub(super) fn request_pop(&mut self, shard: CoreId, key: Bytes) -> (UnitAddress, Step) {
+        let unit = self.insert_pop_requested(shard);
+        let step = Step::requesting([(shard, Request::PopOrWait { key })]);
+        (unit, step)
+    }
+
+    /// 插入附着于句柄、阻塞弹出已交给 `shard` 的待定单元，等它的 `Pop`。
+    pub(super) fn insert_pop_requested(&mut self, shard: CoreId) -> UnitAddress {
+        self.insert(Phase::PopRequested {
+            shard,
+            cancel_requested: false,
+        })
+    }
+
+    /// 插入待定单元，随即记下 `Pending`：先于这个单元一切带地址的事件。
+    fn insert(&mut self, phase: Phase) -> UnitAddress {
+        let generation = self.next_generation;
+        self.next_generation = generation.wrapping_add(1);
+        let slot = self.units.insert(PendingUnit {
+            generation,
+            attachment: Attachment::Attached(None),
+            phase,
+        });
+        let unit = UnitAddress::new(
+            self.here,
+            u32::try_from(slot).expect("待定单元数超出 u32"),
+            generation,
+        );
+        // 观察者只是核号，与 here 同源：就地构造，不让协调者另持一份。
+        Observer::new(self.here).pending(unit);
+        unit
+    }
+
+    /// 参与者交来的报告，按阶段走一步；拒绝开启新一轮时取 `clock` 的新排序键。待回复到齐之前
+    /// 待定单元不会回收，过时的授予又先于取代它的裁决到达，所以报告总能找到它。
+    pub(super) fn accept(
+        &mut self,
+        from: CoreId,
+        unit: UnitAddress,
+        report: Report,
+        clock: &mut Clock,
+    ) -> Step {
+        self.transition(unit, |pending| pending.accept(from, report, clock))
+            .expect("待回复到齐之前待定单元不会回收")
+    }
+
+    /// 结果已定时取走结果，待定单元脱离句柄；否则留下 `waker`，换下的 waker 留到借用之外析构。
+    pub(super) fn poll(
+        &mut self,
+        unit: UnitAddress,
+        waker: &Waker,
+    ) -> (Poll<OwnedOutcomes>, DeferredWakers) {
+        self.transition(unit, |pending| pending.poll(waker))
+            .expect(UNIT_OUTLIVES_HANDLE)
+    }
+
+    pub(super) fn is_waiter(&self, unit: UnitAddress) -> bool {
+        let pending = self.get(unit).expect(UNIT_OUTLIVES_HANDLE);
+        matches!(pending.phase, Phase::Waiter { .. })
+    }
+
+    /// 取消阻塞弹出的等待：交回发往等待者所在 shard 的 `Cancel`；编号未到时只记下意图，`Pop`
+    /// 带着编号到达的那一步再交回。其余单元没有等待可取消。
+    pub(super) fn cancel_wait(&mut self, unit: UnitAddress) -> Step {
+        self.transition(unit, |pending| Step::requesting(pending.cancel_wait()))
+            .expect(UNIT_OUTLIVES_HANDLE)
+    }
+
+    /// 句柄在完成之前析构：待定单元脱离句柄，单元照样执行到底，阻塞弹出随之取消等待。
+    pub(super) fn abandon(&mut self, unit: UnitAddress) -> Step {
+        self.transition(unit, PendingUnit::abandon)
+            .expect(UNIT_OUTLIVES_HANDLE)
+    }
+
+    /// 在地址所指的待定单元上走一步，之后它脱离句柄、也没有待回复时回收。槽位空着或别的待定
+    /// 单元已复用这个槽位时返回 `None`。
+    fn transition<R>(
+        &mut self,
+        unit: UnitAddress,
+        step: impl FnOnce(&mut PendingUnit) -> R,
+    ) -> Option<R> {
+        let pending = self.get_mut(unit)?;
+        let result = step(pending);
+        if pending.is_reclaimable() {
+            self.units.remove(unit.slot() as usize);
+        }
+        Some(result)
+    }
+
+    fn get(&self, unit: UnitAddress) -> Option<&PendingUnit> {
+        debug_assert_eq!(unit.coordinator(), self.here, "待定单元只在协调者上访问");
+        self.units
+            .get(unit.slot() as usize)
+            .filter(|pending| pending.generation == unit.generation())
+    }
+
+    fn get_mut(&mut self, unit: UnitAddress) -> Option<&mut PendingUnit> {
+        debug_assert_eq!(unit.coordinator(), self.here, "待定单元只在协调者上访问");
+        self.units
+            .get_mut(unit.slot() as usize)
+            .filter(|pending| pending.generation == unit.generation())
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_empty(&self) -> bool {
+        self.units.is_empty()
+    }
+}

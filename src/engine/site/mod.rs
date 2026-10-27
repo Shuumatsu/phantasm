@@ -25,8 +25,8 @@ use bytes::Bytes;
 
 use super::deferred_wakers::DeferredWakers;
 use super::observe::Observer;
-use super::operation::{Operation, Outcome, OwnedOutcomes};
-use super::routing::{Split, shard_of};
+use super::operation::{BorrowedOperation, Outcome, OwnedOutcomes};
+use super::routing::shard_of;
 use super::shard::Shard;
 use super::unit::Operations;
 use super::unit_address::UnitAddress;
@@ -35,8 +35,8 @@ use crate::runtime::mailbox::Mailbox;
 use crate::vll::Vll;
 use clock::Clock;
 #[cfg(test)]
-pub(in crate::engine) use clock::ManualClock;
-pub use clock::{MonotonicClock, PhysicalClock};
+pub(super) use clock::ManualClock;
+pub use clock::PhysicalClock;
 use coordinator::{Coordinator, Step};
 pub use message::Message;
 use message::{Body, Request};
@@ -50,7 +50,7 @@ pub const BUCKET_BITS: u32 = 16;
 
 /// 本核的 shard、协调者、观察者与本核的队列，核数与通往别的核的邮箱，本 shard 的 VLL 与本核的
 /// 时钟。shard 上的等待者是单元地址。
-pub(in crate::engine) struct Site {
+pub(super) struct Site {
     shard: Shard<UnitAddress>,
     coordinator: Coordinator,
     observer: Observer,
@@ -68,20 +68,20 @@ pub(in crate::engine) struct Site {
 }
 
 /// 阻塞弹出当场弹出的结果，或者等结果的待定单元。
-pub(in crate::engine) enum PopOrPending {
+pub(super) enum PopOrPending {
     Popped(OwnedOutcomes),
     Pending(UnitAddress),
 }
 
 impl Site {
     /// 单核：只有本核，VLL 恒空，只取一个桶。
-    pub(in crate::engine) fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self::with_mailbox(Rc::new(NoPeers), Rc::new(NeverRead), 0)
     }
 
     /// `mailbox` 所属的核：核号与核数取自邮箱，排序键的物理时间取自 `physical`，本 shard 的 VLL
     /// 有 `2^bucket_bits` 个桶。
-    pub(in crate::engine) fn with_mailbox(
+    pub(super) fn with_mailbox(
         mailbox: Rc<dyn Mailbox<Message>>,
         physical: Rc<dyn PhysicalClock>,
         bucket_bits: u32,
@@ -101,24 +101,24 @@ impl Site {
     }
 
     #[inline(always)]
-    pub(in crate::engine) fn observer(&self) -> &Observer {
+    pub(super) fn observer(&self) -> &Observer {
         &self.observer
     }
 
     /// 本核单元的一个操作。[`Self::run_remaining`] 执行余下的操作并收尾。
     #[inline(always)]
-    pub(in crate::engine) fn execute(&mut self, operation: Operation<'_>) -> Outcome<&[u8]> {
+    pub(super) fn execute(&mut self, operation: BorrowedOperation<'_>) -> Outcome<&[u8]> {
         self.shard.execute(operation)
     }
 
-    pub(in crate::engine) fn has_created_lists(&self) -> bool {
+    pub(super) fn has_created_lists(&self) -> bool {
         self.shard.has_created_lists()
     }
 
     /// 执行本核单元余下的操作，再收尾：把单元新建的列表交接给等待者。
-    pub(in crate::engine) fn run_remaining<'k>(
+    pub(super) fn run_remaining<'k>(
         &mut self,
-        remaining: impl IntoIterator<Item = Operation<'k>>,
+        remaining: impl IntoIterator<Item = BorrowedOperation<'k>>,
     ) -> DeferredWakers {
         let ((), wakers) = self.enter(|site, _| {
             let reports = site.participant().run_remaining(remaining);
@@ -129,7 +129,7 @@ impl Site {
 
     /// 单元当场准入：键都在本核，并且本 shard 的 VLL 为空或与在途的登记都不冲突。
     #[inline(always)]
-    pub(in crate::engine) fn admits_locally(&self, operations: &Operations<'_>) -> bool {
+    pub(super) fn admits_locally(&self, operations: &Operations<'_>) -> bool {
         // 只有一个 shard 时键都在本核，VLL 恒空（见模块文档）：不必散列键，也不必判定冲突。
         if self.cores == 1 {
             return true;
@@ -142,18 +142,16 @@ impl Site {
             && conflict(&self.vll, || operations.iter().map(accessing)).is_none()
     }
 
-    /// 单元不能当场准入：拆分之后交给协调者，由协调者按部分数决定协议，发出的请求经本核的队列或
-    /// 邮箱送达。本核的部分也经本核的队列，在返回之前处理。
-    pub(in crate::engine) fn coordinate(
+    /// 单元不能当场准入：交给协调者，由协调者拆分成各 shard 上的部分并按部分数决定协议，发出的
+    /// 请求经本核的队列或邮箱送达。本核的部分也经本核的队列，在返回之前处理。
+    pub(super) fn coordinate(
         &mut self,
         operations: Operations<'_>,
     ) -> (UnitAddress, DeferredWakers) {
-        // `Split::route` 重算 `admits_locally` 算过的散列：只发生在冷路径上，开销远小于跨核往返。
-        let split = Split::route(&operations, self.cores);
         self.enter(|site, wakers| {
-            let (unit, step) = site
-                .coordinator
-                .insert_unit(split, &operations, &mut site.clock);
+            let (unit, step) =
+                site.coordinator
+                    .insert_unit(&operations, site.cores, &mut site.clock);
             site.follow(unit, step, wakers);
             unit
         })
@@ -161,10 +159,7 @@ impl Site {
 
     /// 键在本核并且当场准入时弹出，或者在同一步入队等待者；否则交给所属的 shard，由它在准入时
     /// 这样做，结果随 `Pop` 回来。本核的当场弹出不插入待定单元。
-    pub(in crate::engine) fn pop_front_or_wait(
-        &mut self,
-        key: &[u8],
-    ) -> (PopOrPending, DeferredWakers) {
+    pub(super) fn pop_front_or_wait(&mut self, key: &[u8]) -> (PopOrPending, DeferredWakers) {
         self.enter(|site, wakers| {
             let here = site.coordinator.here();
             let shard = shard_of(key, site.cores);
@@ -182,7 +177,7 @@ impl Site {
         })
     }
 
-    pub(in crate::engine) fn poll(
+    pub(super) fn poll(
         &mut self,
         unit: UnitAddress,
         waker: &Waker,
@@ -190,13 +185,13 @@ impl Site {
         self.coordinator.poll(unit, waker)
     }
 
-    pub(in crate::engine) fn is_waiter(&self, unit: UnitAddress) -> bool {
+    pub(super) fn is_waiter(&self, unit: UnitAddress) -> bool {
         self.coordinator.is_waiter(unit)
     }
 
     /// 取消阻塞弹出的等待：`Cancel` 发往等待者所在的 shard，编号未到时先记下意图。等待者在本核
     /// 时，返回之前结果已定。其余单元没有等待可取消。
-    pub(in crate::engine) fn cancel_wait(&mut self, unit: UnitAddress) -> DeferredWakers {
+    pub(super) fn cancel_wait(&mut self, unit: UnitAddress) -> DeferredWakers {
         let ((), wakers) = self.enter(|site, wakers| {
             let step = site.coordinator.cancel_wait(unit);
             site.follow(unit, step, wakers);
@@ -205,7 +200,7 @@ impl Site {
     }
 
     /// 待定单元脱离句柄：单元照样执行到底，阻塞弹出随之取消等待。
-    pub(in crate::engine) fn abandon(&mut self, unit: UnitAddress) -> DeferredWakers {
+    pub(super) fn abandon(&mut self, unit: UnitAddress) -> DeferredWakers {
         let ((), wakers) = self.enter(|site, wakers| {
             let step = site.coordinator.abandon(unit);
             site.follow(unit, step, wakers);
@@ -214,17 +209,13 @@ impl Site {
     }
 
     /// 别的核经邮箱发来的一条消息。
-    pub(in crate::engine) fn receive(
-        &mut self,
-        from: CoreId,
-        Message(body): Message,
-    ) -> DeferredWakers {
+    pub(super) fn receive(&mut self, from: CoreId, Message(body): Message) -> DeferredWakers {
         let ((), wakers) = self.enter(|site, wakers| site.handle(from, body, wakers));
         wakers
     }
 
     /// 扫描本 shard 的 VLL：授予离开之后变得可授予的排队登记，在同一步处理完。
-    pub(in crate::engine) fn sweep(&mut self) -> DeferredWakers {
+    pub(super) fn sweep(&mut self) -> DeferredWakers {
         let ((), wakers) = self.enter(|site, _| {
             let reports = site.participant().sweep();
             site.send_reports(reports);
@@ -234,10 +225,7 @@ impl Site {
 
     /// 本 shard 需要扫描时就绪：最近一次离开之后仍有排队的登记，并且此后没有扫描过。否则留下
     /// `waker`，入口返回之前需要扫描时唤醒它；换下的 waker 留到借用之外析构。
-    pub(in crate::engine) fn poll_sweep_needed(
-        &mut self,
-        waker: &Waker,
-    ) -> (Poll<()>, DeferredWakers) {
+    pub(super) fn poll_sweep_needed(&mut self, waker: &Waker) -> (Poll<()>, DeferredWakers) {
         let mut wakers = DeferredWakers::default();
         let registered = &mut self.sweep_waker;
         if self.vll.needs_sweep() {
@@ -348,7 +336,7 @@ impl Site {
     }
 
     #[cfg(test)]
-    pub(in crate::engine) fn is_quiescent(&self) -> bool {
+    pub(super) fn is_quiescent(&self) -> bool {
         self.deliveries.is_empty()
             && self.coordinator.is_empty()
             && !self.shard.has_waiters()
@@ -356,12 +344,12 @@ impl Site {
     }
 
     #[cfg(test)]
-    pub(in crate::engine) fn check_invariants(&self) {
+    pub(super) fn check_invariants(&self) {
         self.vll.check_invariant();
     }
 
     #[cfg(test)]
-    pub(in crate::engine) fn needs_sweep(&self) -> bool {
+    pub(super) fn needs_sweep(&self) -> bool {
         self.vll.needs_sweep()
     }
 }

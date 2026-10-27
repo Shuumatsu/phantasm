@@ -10,7 +10,6 @@ use crate::engine::operation::WrongType;
 /// `foldhash::quality::RandomState` 或 SipHash。
 type StoreHasher = foldhash::fast::RandomState;
 
-#[derive(Debug)]
 enum StoredValue {
     ByteString(Bytes),
     List(VecDeque<Bytes>),
@@ -18,7 +17,6 @@ enum StoredValue {
 
 /// 写入方法自行拷贝键、值与元素，拿到 `Bytes` 也拷贝，存储绝不引用调用方的缓冲：否则一个
 /// 小值就能把调用方的整块缓冲永久钉住。
-#[derive(Debug)]
 pub(super) struct KeyValueStore {
     entries: HashMap<Bytes, StoredValue, StoreHasher>,
     /// 上次取走以来新建的列表。空列表即删除，等待者只会等在入队时不存在的键上，所以新建列表

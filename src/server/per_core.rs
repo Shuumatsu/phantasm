@@ -10,7 +10,7 @@ use std::time::Instant;
 use super::RunError;
 use super::connection::{self, ConnectionPermits, ServerState};
 use crate::config::ServerConfig;
-use crate::engine::{BUCKET_BITS, Engine, Message, MonotonicClock};
+use crate::engine::{BUCKET_BITS, Engine, Message, PhysicalClock};
 use crate::net::TcpListener;
 use crate::runtime::EventLoop;
 use crate::runtime::cores::{CoreId, Member};
@@ -59,7 +59,7 @@ pub(super) fn run(setup: CoreSetup) -> Result<Infallible, RunError> {
         None => (Engine::new(), None),
         Some(mailbox) => {
             let (mailbox, inbox) = mailbox.attach(&mut event_loop);
-            let clock = Rc::new(MonotonicClock::new(epoch));
+            let clock = Rc::new(MonotonicClock { epoch });
             (
                 Engine::with_mailbox(mailbox, clock, BUCKET_BITS),
                 Some(inbox),
@@ -169,6 +169,17 @@ fn is_transient(error: &io::Error) -> bool {
                 | libc::EAGAIN
         )
     )
+}
+
+/// 排序键的物理时间：自各核共用的 `epoch` 起的微秒数。
+struct MonotonicClock {
+    epoch: Instant,
+}
+
+impl PhysicalClock for MonotonicClock {
+    fn micros(&self) -> u64 {
+        u64::try_from(self.epoch.elapsed().as_micros()).unwrap_or(u64::MAX)
+    }
 }
 
 /// 客户端编号取“本核计数 × 核数 + 核号”：各核独立分配，全局不重复；单核时与连续计数一致。

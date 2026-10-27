@@ -3,7 +3,6 @@
 #[cfg(test)]
 use std::cell::Cell;
 use std::rc::Rc;
-use std::time::Instant;
 
 use crate::runtime::cores::CoreId;
 use crate::vll::SortKey;
@@ -13,26 +12,9 @@ pub trait PhysicalClock {
     fn micros(&self) -> u64;
 }
 
-/// 单调时钟：自 `epoch` 起的微秒数，各核以同一个 `epoch` 构造。
-pub struct MonotonicClock {
-    epoch: Instant,
-}
-
-impl MonotonicClock {
-    pub fn new(epoch: Instant) -> Self {
-        Self { epoch }
-    }
-}
-
-impl PhysicalClock for MonotonicClock {
-    fn micros(&self) -> u64 {
-        u64::try_from(self.epoch.elapsed().as_micros()).unwrap_or(u64::MAX)
-    }
-}
-
 /// 本核的 HLC。排序键 = 逻辑时间左移核号的位数，低位是核号：各核的排序键互不相同。逻辑时间不小于
 /// 物理时间，并吸收本核见过的排序键，所以本核随后取的排序键大于它见过的一切排序键。
-pub(in crate::engine) struct Clock {
+pub(super) struct Clock {
     core: u64,
     core_bits: u32,
     /// 最近取出或吸收的逻辑时间。
@@ -42,11 +24,7 @@ pub(in crate::engine) struct Clock {
 
 impl Clock {
     /// `cores` 个核中的 `here` 号核：核号占 `cores - 1` 所需的位数，单核时不占位。
-    pub(in crate::engine) fn new(
-        here: CoreId,
-        cores: usize,
-        physical: Rc<dyn PhysicalClock>,
-    ) -> Self {
+    pub(super) fn new(here: CoreId, cores: usize, physical: Rc<dyn PhysicalClock>) -> Self {
         debug_assert!(here.index() < cores, "核号小于核数");
         Self {
             core: here.index() as u64,
@@ -57,13 +35,13 @@ impl Clock {
     }
 
     /// 新的排序键：大于本核此前取出与吸收的一切排序键。
-    pub(in crate::engine) fn next(&mut self) -> SortKey {
+    pub(super) fn next(&mut self) -> SortKey {
         self.last = self.physical.micros().max(self.last + 1);
         SortKey::new(self.last << self.core_bits | self.core)
     }
 
     /// 吸收收到的排序键。
-    pub(in crate::engine) fn observe(&mut self, key: SortKey) {
+    pub(super) fn observe(&mut self, key: SortKey) {
         self.last = self.last.max(key.get() >> self.core_bits);
     }
 }

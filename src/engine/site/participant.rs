@@ -20,7 +20,9 @@ use super::PopOrPending;
 use super::clock::Clock;
 use super::message::{OwnedOperations, PopReply, Report, Verdict};
 use crate::engine::observe::Observer;
-use crate::engine::operation::{AccessMode, Operation, OwnedOutcomes, popped_outcomes};
+use crate::engine::operation::{
+    AccessMode, BorrowedOperation, OwnedOutcomes, blocking_pop_outcomes,
+};
 use crate::engine::shard::{BlockingPopKey, Handoff, PopOutcome, Shard, WaiterId};
 use crate::engine::unit_address::UnitAddress;
 use crate::vll::{AccessIndices, Admitted, Departed, Mode, RegistrationId, Rejected, SortKey, Vll};
@@ -40,7 +42,7 @@ pub(super) struct Registration {
     work: Work,
 }
 
-pub(super) enum Work {
+enum Work {
     /// 单 shard 单元：授予时执行、收尾、离开。
     Execute(OwnedOperations),
     /// 阻塞弹出：授予时弹出或入队等待者，随即离开。
@@ -68,7 +70,7 @@ pub(super) struct Participant<'s> {
 
 /// 操作在 VLL 里的访问：键的桶哈希与访问模式，`Get` 共享，其余独占。准入以单元的操作为输入：
 /// 操作在提交时都已给出。
-pub(super) fn accessing(operation: Operation<'_>) -> (u64, Mode) {
+pub(super) fn accessing(operation: BorrowedOperation<'_>) -> (u64, Mode) {
     let mode = match operation.mode() {
         AccessMode::Read => Mode::Shared,
         AccessMode::Write => Mode::Exclusive,
@@ -126,7 +128,7 @@ impl<'s> Participant<'s> {
         let accesses = || {
             operations
                 .iter()
-                .map(|operation| accessing(operation.as_operation()))
+                .map(|operation| accessing(operation.lend()))
         };
         match conflict(self.vll, accesses) {
             None => self.run(unit, &operations),
@@ -167,7 +169,7 @@ impl<'s> Participant<'s> {
         let access = self.vll.access(
             operations
                 .iter()
-                .map(|operation| accessing(operation.as_operation())),
+                .map(|operation| accessing(operation.lend())),
         );
         self.admit_part(key, access, unit, operations);
         self.reports
@@ -246,7 +248,7 @@ impl<'s> Participant<'s> {
     /// 本核当场准入的单元执行余下的操作，再收尾。
     pub(super) fn run_remaining<'k>(
         mut self,
-        remaining: impl IntoIterator<Item = Operation<'k>>,
+        remaining: impl IntoIterator<Item = BorrowedOperation<'k>>,
     ) -> Reports {
         for operation in remaining {
             self.shard.execute(operation);
@@ -268,7 +270,10 @@ impl<'s> Participant<'s> {
         {
             PopOutcome::Popped(popped) => {
                 self.observer.popped(None);
-                (PopOrPending::Popped(popped_outcomes(popped)), self.reports)
+                (
+                    PopOrPending::Popped(blocking_pop_outcomes(popped.map(Some))),
+                    self.reports,
+                )
             }
             PopOutcome::Enqueued(id, unit) => {
                 self.observer.enqueued(unit);
@@ -333,7 +338,7 @@ impl<'s> Participant<'s> {
             .granted(unit, self.vll.key(id).expect(GRANTED_IS_OUTSTANDING));
         let read_only = operations
             .iter()
-            .all(|operation| operation.as_operation().mode() == AccessMode::Read);
+            .all(|operation| operation.mode() == AccessMode::Read);
         if !read_only {
             return None;
         }
@@ -423,6 +428,6 @@ fn execute_all(shard: &mut Shard<UnitAddress>, operations: &OwnedOperations) -> 
     );
     operations
         .iter()
-        .map(|operation| shard.execute(operation.as_operation()).into_owned())
+        .map(|operation| shard.execute(operation.lend()).into_owned())
         .collect()
 }

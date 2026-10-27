@@ -2,7 +2,7 @@
 
 use std::mem;
 
-use super::operation::{Elements, Operation};
+use super::operation::{BorrowedOperation, Elements, Operation};
 
 /// 单元：按调用顺序记下的单键操作。记下操作不触及 engine，单元提交给
 /// [`Engine::submit`](super::Engine::submit) 之后才执行；提交之前析构，记下的操作随之丢弃。
@@ -63,9 +63,9 @@ impl<'k> Unit<'k> {
 /// 内部的指针。编译器因此可以把它整个拆进寄存器，搬动时不经内存。单元与取结果的方法为此都
 /// 内联进调用方。
 pub(in crate::engine) struct Operations<'k> {
-    first: Option<Operation<'k>>,
-    second: Option<Operation<'k>>,
-    rest: Vec<Operation<'k>>,
+    first: Option<BorrowedOperation<'k>>,
+    second: Option<BorrowedOperation<'k>>,
+    rest: Vec<BorrowedOperation<'k>>,
 }
 
 impl<'k> Operations<'k> {
@@ -84,7 +84,7 @@ impl<'k> Operations<'k> {
     }
 
     #[inline(always)]
-    fn push(&mut self, operation: Operation<'k>) {
+    fn push(&mut self, operation: BorrowedOperation<'k>) {
         if self.first.is_none() {
             self.first = Some(operation);
         } else if self.second.is_none() {
@@ -101,7 +101,7 @@ impl<'k> Operations<'k> {
 
     /// 各操作的副本，按调用顺序。
     #[inline(always)]
-    pub(in crate::engine) fn iter(&self) -> impl Iterator<Item = Operation<'k>> + '_ {
+    pub(in crate::engine) fn iter(&self) -> impl Iterator<Item = BorrowedOperation<'k>> + '_ {
         self.first
             .into_iter()
             .chain(self.second)
@@ -111,18 +111,21 @@ impl<'k> Operations<'k> {
 
 /// 堆上一次备足 `spilled` 个操作的空间。
 #[cold]
-fn allocated<'k>(spilled: usize) -> Vec<Operation<'k>> {
+fn allocated<'k>(spilled: usize) -> Vec<BorrowedOperation<'k>> {
     Vec::with_capacity(spilled)
 }
 
 #[cold]
-fn pushed<'k>(mut rest: Vec<Operation<'k>>, operation: Operation<'k>) -> Vec<Operation<'k>> {
+fn pushed<'k>(
+    mut rest: Vec<BorrowedOperation<'k>>,
+    operation: BorrowedOperation<'k>,
+) -> Vec<BorrowedOperation<'k>> {
     rest.push(operation);
     rest
 }
 
 impl<'k> IntoIterator for Operations<'k> {
-    type Item = Operation<'k>;
+    type Item = BorrowedOperation<'k>;
     type IntoIter = IntoIter<'k>;
 
     #[inline(always)]
@@ -136,9 +139,9 @@ impl<'k> IntoIterator for Operations<'k> {
 }
 
 pub(in crate::engine) struct IntoIter<'k> {
-    first: Option<Operation<'k>>,
-    second: Option<Operation<'k>>,
-    rest: std::vec::IntoIter<Operation<'k>>,
+    first: Option<BorrowedOperation<'k>>,
+    second: Option<BorrowedOperation<'k>>,
+    rest: std::vec::IntoIter<BorrowedOperation<'k>>,
 }
 
 impl IntoIter<'_> {
@@ -150,10 +153,10 @@ impl IntoIter<'_> {
 }
 
 impl<'k> Iterator for IntoIter<'k> {
-    type Item = Operation<'k>;
+    type Item = BorrowedOperation<'k>;
 
     #[inline(always)]
-    fn next(&mut self) -> Option<Operation<'k>> {
+    fn next(&mut self) -> Option<BorrowedOperation<'k>> {
         self.first
             .take()
             .or_else(|| self.second.take())

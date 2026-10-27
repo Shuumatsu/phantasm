@@ -93,17 +93,7 @@ impl<'e, 'k> Outcomes<'e, 'k> {
         match &mut self.0 {
             Source::Executing(execution) => execution.execute(),
             Source::Owned { outcomes, lent } => {
-                match outcomes.next().unwrap_or_else(|| mismatched()) {
-                    Outcome::Get(Ok(value)) => {
-                        *lent = value;
-                        Outcome::Get(Ok(lent.as_deref()))
-                    }
-                    Outcome::Get(Err(wrong_type)) => Outcome::Get(Err(wrong_type)),
-                    Outcome::Set => Outcome::Set,
-                    Outcome::Delete(removed) => Outcome::Delete(removed),
-                    Outcome::PushBack(length) => Outcome::PushBack(length),
-                    Outcome::PopFront(element) => Outcome::PopFront(element),
-                }
+                outcomes.next().unwrap_or_else(|| mismatched()).lend(lent)
             }
         }
     }
