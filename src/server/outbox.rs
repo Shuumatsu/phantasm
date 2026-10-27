@@ -15,6 +15,10 @@ use crate::runtime::watermark_gate::{WatermarkGate, Watermarks};
 /// 占用包括已交给写出任务、尚未确认写出的字节。每个字节编码时计入本连接与本核的占用，
 /// 确认写出或中止时归还，恰好一次。
 ///
+/// 回复只在读取任务等待挂起单元完成期间暂存：读取任务的每次停驻都经
+/// [`reader_waits`](Self::reader_waits) 声明等的是什么，停驻在依赖对端、别的连接或输出额度的
+/// 等待上之前冲刷；写出任务只在冲刷请求或读取结束之后取走累积字节。
+///
 /// 优雅关闭（[`finish_reading`](Self::finish_reading)）时写出任务冲干剩余字节后退出；
 /// 中止（[`abort`](Self::abort)）时清空响应缓冲，两个任务从各自的等待中醒来退出。
 pub struct Outbox {
@@ -28,15 +32,39 @@ pub struct Outbox {
 pub struct Aborted;
 
 #[derive(Debug, Clone, Copy)]
-pub enum Side {
+enum Side {
     Reader,
     Writer,
+}
+
+/// 读取任务停驻时等的是什么。此前编码的回复能不能继续暂存，由它唯一决定。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReaderWait {
+    /// 对端的下一批字节：对端可能等回复才继续发。
+    Peer,
+    /// 别的连接：入队为等待者的阻塞弹出，可能一直等下去。
+    OtherConnections,
+    /// 本连接或本核的输出额度：暂存的字节本身计入闸门，不冲刷就自锁。
+    Room,
+    /// 事件循环的下一轮：轮末是连接之间的公平点，也是统一的冲刷点。
+    NextRound,
+    /// 不依赖任何连接的挂起单元：结果总会到齐，回复暂存到它完成。
+    UnitCompletion,
+}
+
+impl ReaderWait {
+    fn flushes_before_parking(self) -> bool {
+        !matches!(self, Self::UnitCompletion)
+    }
 }
 
 struct State {
     pending: BytesMut,
     /// 交给写出任务、还没确认写出的字节；短写的剩余留在这里先发。
     sending: Bytes,
+    /// 读取任务已请求冲刷：`pending` 里的字节连同取走之前继续写入的一起交给写出任务；取走时
+    /// 清零，在飞期间写入的字节要等下一次请求。
+    flush_requested: bool,
     open: bool,
     phase: Phase,
     /// 写出任务在等数据或在发送期间等中止。
@@ -56,8 +84,8 @@ impl State {
         }
     }
 
-    /// `sending` 非空时写出任务会自己回来取，不唤醒它。
-    fn take_idle_writer(&mut self) -> Option<Waker> {
+    /// 停驻在等数据上的写出任务；`sending` 非空时它等的是 send 完成，确认之后自己回来取。
+    fn parked_writer(&mut self) -> Option<Waker> {
         if self.sending.is_empty() {
             self.writer.take()
         } else {
@@ -79,6 +107,7 @@ impl Outbox {
             state: RefCell::new(State {
                 pending: BytesMut::new(),
                 sending: Bytes::new(),
+                flush_requested: false,
                 open: true,
                 phase: Phase::Reading,
                 writer: None,
@@ -96,7 +125,7 @@ impl Outbox {
 
     /// 必须在执行下一个命令之前调用：已经执行的命令必须产出响应。
     pub async fn wait_for_room(&self) -> Result<(), Aborted> {
-        self.unless_aborted(Side::Reader, async {
+        self.reader_waits(ReaderWait::Room, async {
             // 只有读取任务会增加本连接占用，所以等本核闸门期间本连接闸门不会关闭。
             poll_fn(|context| {
                 let mut state = self.state.borrow_mut();
@@ -113,13 +142,56 @@ impl Outbox {
         .await
     }
 
-    /// 两个任务可能无限期停留的等待都必须经过这里，否则一方判定连接失效后，另一方会一直
-    /// 占着名额和 fd。
-    pub async fn unless_aborted<F: Future>(
+    /// 请求把此前编码的回复交给写出任务。读取还在进行、且有回复可交时才算数：空请求如果留下
+    /// 标志，之后本该暂存的回复会被无故取走。停驻一律经 [`reader_waits`](Self::reader_waits)，
+    /// 这里直接调用只会把一批切小。
+    pub(super) fn flush(&self) {
+        let writer = {
+            let mut state = self.state.borrow_mut();
+            if state.phase != Phase::Reading || state.pending.is_empty() {
+                return;
+            }
+            state.flush_requested = true;
+            state.parked_writer()
+        };
+        if let Some(writer) = writer {
+            writer.wake();
+        }
+    }
+
+    /// 读取任务的每次停驻都经这里，`on` 说明等的是什么。等待当场完成时读取任务没有停驻，回复
+    /// 继续暂存；第一次返回 Pending 即将停驻，除等待单元完成之外都先冲刷。
+    pub async fn reader_waits<F: Future>(
         &self,
-        side: Side,
+        on: ReaderWait,
         future: F,
     ) -> Result<F::Output, Aborted> {
+        let mut future = pin!(future);
+        let mut parked = false;
+        self.unless_aborted(
+            Side::Reader,
+            poll_fn(|context| {
+                let polled = future.as_mut().poll(context);
+                if polled.is_pending() && !parked {
+                    parked = true;
+                    if on.flushes_before_parking() {
+                        self.flush();
+                    }
+                }
+                polled
+            }),
+        )
+        .await
+    }
+
+    /// 写出任务的每次停驻都经这里：发送期间被中止时放下这次 send。
+    pub async fn writer_waits<F: Future>(&self, future: F) -> Result<F::Output, Aborted> {
+        self.unless_aborted(Side::Writer, future).await
+    }
+
+    /// 两个任务可能无限期停留的等待都必须经过这里，否则一方判定连接失效后，另一方会一直
+    /// 占着名额和 fd。
+    async fn unless_aborted<F: Future>(&self, side: Side, future: F) -> Result<F::Output, Aborted> {
         let mut future = pin!(future);
         poll_fn(|context| {
             {
@@ -134,8 +206,8 @@ impl Outbox {
         .await
     }
 
-    /// 短写的剩余优先，否则一次取走全部累积字节，一批流水线响应因此合并成一次 send。
-    /// `None` 表示写出任务该退出。
+    /// 短写的剩余优先，否则在冲刷请求或读取结束之后一次取走全部累积字节，一批响应因此合并成
+    /// 一次 send。`None` 表示写出任务该退出。
     pub fn next_to_send(&self) -> impl Future<Output = Option<Bytes>> + '_ {
         NextToSend { outbox: self }
     }
@@ -169,7 +241,7 @@ impl Outbox {
             if state.phase == Phase::Reading {
                 state.phase = Phase::Draining;
             }
-            state.take_idle_writer()
+            state.parked_writer()
         };
         if let Some(writer) = writer {
             writer.wake();
@@ -186,6 +258,7 @@ impl Outbox {
             let buffered = state.buffered();
             state.pending = BytesMut::new();
             state.sending = Bytes::new();
+            state.flush_requested = false;
             state.open = self.watermarks.next_open(state.open, state.buffered());
             (buffered, [state.writer.take(), state.reader.take()])
         };
@@ -200,7 +273,7 @@ impl ReplySink for Outbox {
     // 内联进编码回复的调用方，编码时取用的单元结果不必经内存交给另一个函数。
     #[inline(always)]
     fn reply<R>(&self, encode: impl FnOnce(&mut ResponseEncoder<'_>) -> R) -> R {
-        let (result, written, writer) = {
+        let (result, written) = {
             let mut state = self.state.borrow_mut();
             let before = state.pending.len();
             let result = encode(&mut ResponseEncoder::new(&mut state.pending));
@@ -209,17 +282,10 @@ impl ReplySink for Outbox {
                 return result;
             }
             state.open = self.watermarks.next_open(state.open, state.buffered());
-            (
-                result,
-                state.pending.len() - before,
-                state.take_idle_writer(),
-            )
+            (result, state.pending.len() - before)
         };
 
         self.core.charge(written);
-        if let Some(writer) = writer {
-            writer.wake();
-        }
         result
     }
 }
@@ -237,8 +303,12 @@ impl Future for NextToSend<'_> {
         if state.phase == Phase::Aborted {
             return Poll::Ready(None);
         }
-        if state.sending.is_empty() && !state.pending.is_empty() {
+        if state.sending.is_empty()
+            && !state.pending.is_empty()
+            && (state.flush_requested || state.phase == Phase::Draining)
+        {
             state.sending = state.pending.split().freeze();
+            state.flush_requested = false;
         }
         if !state.sending.is_empty() {
             return Poll::Ready(Some(state.sending.clone()));
@@ -254,13 +324,13 @@ impl Future for NextToSend<'_> {
 #[cfg(test)]
 mod tests {
     use std::cell::{Cell, RefCell};
-    use std::future::{Future, pending, poll_fn};
+    use std::future::{Future, pending, poll_fn, ready};
     use std::rc::Rc;
     use std::task::Poll;
 
     use bytes::Bytes;
 
-    use super::{Aborted, Outbox, ReplySink, Side, WatermarkGate, Watermarks};
+    use super::{Aborted, Outbox, ReaderWait, ReplySink, WatermarkGate, Watermarks};
     use crate::runtime::executor::{run_ready_tasks, spawn};
 
     fn outbox(connection_limit: usize, core_limit: usize) -> Rc<Outbox> {
@@ -313,16 +383,32 @@ mod tests {
         outcome
     }
 
-    fn spawn_abortable_wait(
+    fn spawn_reader_wait(
         outbox: &Rc<Outbox>,
-        side: Side,
+        on: ReaderWait,
         future: impl Future<Output = ()> + 'static,
     ) -> Waited {
         let outcome = Waited::default();
         let sink = Rc::clone(&outcome);
-        let waiter = Rc::clone(outbox);
+        let reader = Rc::clone(outbox);
         spawn(async move {
-            let waited = waiter.unless_aborted(side, future).await;
+            let waited = reader.reader_waits(on, future).await;
+            *sink.borrow_mut() = Some(waited);
+        })
+        .detach();
+        run_ready_tasks();
+        outcome
+    }
+
+    fn spawn_writer_wait(
+        outbox: &Rc<Outbox>,
+        future: impl Future<Output = ()> + 'static,
+    ) -> Waited {
+        let outcome = Waited::default();
+        let sink = Rc::clone(&outcome);
+        let writer = Rc::clone(outbox);
+        spawn(async move {
+            let waited = writer.writer_waits(future).await;
             *sink.borrow_mut() = Some(waited);
         })
         .detach();
@@ -339,13 +425,16 @@ mod tests {
     }
 
     #[test]
-    fn a_batch_of_responses_is_taken_as_one_chunk() {
+    fn a_reply_leaves_the_writer_parked_until_a_flush() {
         let outbox = outbox(1024, 4096);
         for _ in 0..3 {
             outbox.reply(|encoder| encoder.simple_string("OK"));
         }
-
         let chunks = spawn_one_take(&outbox);
+        assert!(chunks.borrow().is_empty(), "没有冲刷请求时回复暂存");
+
+        outbox.flush();
+        run_ready_tasks();
         assert_eq!(
             chunks.borrow()[0].as_deref(),
             Some(&b"+OK\r\n+OK\r\n+OK\r\n"[..])
@@ -354,9 +443,144 @@ mod tests {
     }
 
     #[test]
+    fn a_flush_during_a_send_is_honoured_after_confirmation() {
+        let outbox = outbox(1024, 4096);
+        outbox.reply(|encoder| encoder.simple_string("OK"));
+        outbox.flush();
+        let first = spawn_one_take(&outbox);
+        assert_eq!(first.borrow()[0].as_deref(), Some(&b"+OK\r\n"[..]));
+
+        outbox.reply(|encoder| encoder.integer(7));
+        outbox.flush();
+        outbox.confirm_sent(5);
+        let flushed = spawn_one_take(&outbox);
+        assert_eq!(
+            flushed.borrow()[0].as_deref(),
+            Some(&b":7\r\n"[..]),
+            "在飞期间请求的冲刷在确认之后生效"
+        );
+    }
+
+    #[test]
+    fn bytes_written_during_a_send_wait_for_the_next_flush() {
+        let outbox = outbox(1024, 4096);
+        outbox.reply(|encoder| encoder.simple_string("OK"));
+        outbox.flush();
+        spawn_one_take(&outbox);
+
+        outbox.reply(|encoder| encoder.integer(8));
+        outbox.confirm_sent(5);
+        let held = spawn_one_take(&outbox);
+        assert!(
+            held.borrow().is_empty(),
+            "在飞期间写入、没有请求冲刷的字节等下一次请求"
+        );
+
+        outbox.flush();
+        run_ready_tasks();
+        assert_eq!(held.borrow()[0].as_deref(), Some(&b":8\r\n"[..]));
+    }
+
+    #[test]
+    fn replies_after_a_flush_request_join_the_same_chunk() {
+        let outbox = outbox(1024, 4096);
+        outbox.reply(|encoder| encoder.simple_string("OK"));
+        outbox.flush();
+        outbox.reply(|encoder| encoder.integer(7));
+        let chunks = spawn_one_take(&outbox);
+        assert_eq!(chunks.borrow()[0].as_deref(), Some(&b"+OK\r\n:7\r\n"[..]));
+    }
+
+    #[test]
+    fn a_flush_of_an_empty_outbox_does_not_release_later_replies() {
+        let outbox = outbox(1024, 4096);
+        outbox.flush();
+        outbox.reply(|encoder| encoder.simple_string("OK"));
+        let chunks = spawn_one_take(&outbox);
+        assert!(chunks.borrow().is_empty(), "空请求不该留下冲刷标志");
+
+        outbox.flush();
+        run_ready_tasks();
+        assert_eq!(chunks.borrow()[0].as_deref(), Some(&b"+OK\r\n"[..]));
+    }
+
+    #[test]
+    fn draining_takes_unflushed_bytes() {
+        let outbox = outbox(1024, 4096);
+        outbox.reply(|encoder| encoder.simple_string("OK"));
+        outbox.finish_reading();
+        let last = spawn_one_take(&outbox);
+        assert_eq!(
+            last.borrow()[0].as_deref(),
+            Some(&b"+OK\r\n"[..]),
+            "读取结束即冲刷"
+        );
+
+        outbox.confirm_sent(5);
+        assert_eq!(*spawn_one_take(&outbox).borrow(), [None]);
+    }
+
+    #[test]
+    fn waiting_for_room_flushes_held_bytes() {
+        let outbox = outbox(8, 4096);
+        outbox.reply(|encoder| encoder.simple_string("1234567"));
+        assert!(!outbox.has_room());
+        let chunks = spawn_one_take(&outbox);
+        assert!(chunks.borrow().is_empty());
+
+        let room = spawn_room_wait(&outbox);
+        assert_eq!(
+            chunks.borrow()[0].as_deref(),
+            Some(&b"+1234567\r\n"[..]),
+            "等额度之前先冲刷，暂存的字节才有机会归还额度"
+        );
+        outbox.confirm_sent(10);
+        run_ready_tasks();
+        assert_eq!(*room.borrow(), Some(Ok(())));
+    }
+
+    #[test]
+    fn each_reader_wait_but_unit_completion_flushes_before_parking() {
+        for on in [
+            ReaderWait::Peer,
+            ReaderWait::OtherConnections,
+            ReaderWait::Room,
+            ReaderWait::NextRound,
+            ReaderWait::UnitCompletion,
+        ] {
+            let outbox = outbox(1024, 4096);
+            outbox.reply(|encoder| encoder.simple_string("OK"));
+            spawn_reader_wait(&outbox, on, pending());
+            let chunks = spawn_one_take(&outbox);
+            assert_eq!(
+                !chunks.borrow().is_empty(),
+                on != ReaderWait::UnitCompletion,
+                "{on:?}"
+            );
+            outbox.abort();
+            run_ready_tasks();
+        }
+    }
+
+    #[test]
+    fn a_wait_that_completes_at_once_does_not_flush() {
+        let outbox = outbox(1024, 4096);
+        outbox.reply(|encoder| encoder.simple_string("OK"));
+        assert_eq!(
+            *spawn_reader_wait(&outbox, ReaderWait::Peer, ready(())).borrow(),
+            Some(Ok(()))
+        );
+        assert!(
+            spawn_one_take(&outbox).borrow().is_empty(),
+            "没有停驻就没有冲刷"
+        );
+    }
+
+    #[test]
     fn a_short_write_resends_only_the_remainder() {
         let outbox = outbox(1024, 4096);
         outbox.reply(|encoder| encoder.simple_string("OK"));
+        outbox.flush();
         let first = spawn_one_take(&outbox);
         assert_eq!(first.borrow()[0].as_deref(), Some(&b"+OK\r\n"[..]));
 
@@ -370,6 +594,7 @@ mod tests {
         );
 
         outbox.confirm_sent(3);
+        outbox.flush();
         let next = spawn_one_take(&outbox);
         assert_eq!(next.borrow()[0].as_deref(), Some(&b":7\r\n"[..]));
     }
@@ -379,11 +604,14 @@ mod tests {
         let core = Rc::new(WatermarkGate::new(Watermarks::new(4096, 2048).unwrap()));
         let outbox = outbox_sharing(1024, &core);
         outbox.reply(|encoder| encoder.bulk_string(b"in flight"));
+        outbox.flush();
         let in_flight = spawn_one_take(&outbox);
         outbox.reply(|encoder| encoder.bulk_string(b"pending"));
+        outbox.flush();
 
         outbox.abort();
         assert_eq!(outbox.state.borrow().buffered(), 0);
+        assert!(!outbox.state.borrow().flush_requested);
         assert_eq!(
             core.used(),
             0,
@@ -421,6 +649,7 @@ mod tests {
     fn a_sending_writer_is_woken_only_by_an_abort() {
         let outbox = outbox(1024, 4096);
         outbox.reply(|encoder| encoder.simple_string("OK"));
+        outbox.flush();
         let polls = Rc::new(Cell::new(0));
         let outcome = Waited::default();
         let sink = Rc::clone(&outcome);
@@ -428,7 +657,7 @@ mod tests {
         let sending = counting_pending(&polls);
         spawn(async move {
             writer.next_to_send().await.expect("有数据可发");
-            let waited = writer.unless_aborted(Side::Writer, sending).await;
+            let waited = writer.writer_waits(sending).await;
             *sink.borrow_mut() = Some(waited);
         })
         .detach();
@@ -450,8 +679,8 @@ mod tests {
     #[test]
     fn aborting_wakes_both_sides() {
         let outbox = outbox(1024, 4096);
-        let reader = spawn_abortable_wait(&outbox, Side::Reader, pending());
-        let writer = spawn_abortable_wait(&outbox, Side::Writer, pending());
+        let reader = spawn_reader_wait(&outbox, ReaderWait::UnitCompletion, pending());
+        let writer = spawn_writer_wait(&outbox, pending());
 
         outbox.abort();
         run_ready_tasks();
@@ -463,6 +692,7 @@ mod tests {
     fn the_local_gate_counts_pending_and_sending_until_the_low_watermark() {
         let outbox = outbox(16, 4096);
         outbox.reply(|encoder| encoder.simple_string("1234567"));
+        outbox.flush();
         spawn_one_take(&outbox);
         outbox.reply(|encoder| encoder.simple_string("1234567"));
         assert_eq!(outbox.state.borrow().buffered(), 20);

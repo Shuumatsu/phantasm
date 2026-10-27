@@ -7,7 +7,7 @@ use std::pin::{Pin, pin};
 use std::rc::Rc;
 use std::task::{Poll, Waker};
 
-use super::outbox::{Aborted, Outbox, Side};
+use super::outbox::{Aborted, Outbox, ReaderWait};
 use crate::config::Limits;
 use crate::engine::Engine;
 use crate::net::{Receiver, TcpStream};
@@ -129,6 +129,8 @@ enum PendingWake {
     Completed(Result<(), ReplyDropped>),
     Expired,
     Received(io::Result<Option<ProvidedBufferLease>>),
+    /// 单元入队成了等待者：下一次循环以等待者的身份停驻。
+    BecameWaiter,
 }
 
 enum ReadEnd {
@@ -210,7 +212,11 @@ impl<'connection> Reader<'connection> {
 
             while let ControlFlow::Break(pause) = flow {
                 match pause {
-                    Pause::Yield => yield_now().await,
+                    Pause::Yield => {
+                        self.outbox
+                            .reader_waits(ReaderWait::NextRound, yield_now())
+                            .await?;
+                    }
                     Pause::NoRoom => {}
                     Pause::Pending(pending) => self.wait_for_reply(pending).await?,
                 }
@@ -226,7 +232,7 @@ impl<'connection> Reader<'connection> {
         }
         received(
             self.outbox
-                .unless_aborted(Side::Reader, self.receiver.receive())
+                .reader_waits(ReaderWait::Peer, self.receiver.receive())
                 .await?,
         )
     }
@@ -255,7 +261,8 @@ impl<'connection> Reader<'connection> {
     /// 只有入队了等待者的阻塞弹出在等待期间继续接收并暂存字节：它在等别的连接，可能一直等下去，
     /// 不接收就看不到对端关闭，断开的客户端会一直占着等待者与名额。其余单元的结果总会到齐，等待
     /// 期间停止接收，背压传到客户端。没有当场定下的阻塞弹出在入队等待者时唤醒读取任务，所以每次
-    /// 轮询都重新判断。
+    /// 循环都重新判定等的是什么：等待不依赖别的连接的单元完成期间此前的回复暂存，成为等待者之后
+    /// 以等待者的身份停驻，此前的回复先冲刷。
     ///
     /// 对端关闭写方向之后单元不再等别的连接，阻塞弹出随之取消等待，结果见 [`Pending`]：回复丢弃
     /// 时已收到的请求也不再处理；其余结果与键在本核时一样，回复照常写出，已收到的请求照常处理。
@@ -265,6 +272,11 @@ impl<'connection> Reader<'connection> {
         }
         let mut timer = pending.deadline().map(sleep_until);
         loop {
+            let waits_for = if pending.waits_for_other_connections() {
+                ReaderWait::OtherConnections
+            } else {
+                ReaderWait::UnitCompletion
+            };
             let wake = {
                 let outbox = self.outbox;
                 let peer_closed = self.peer_closed;
@@ -278,17 +290,22 @@ impl<'connection> Reader<'connection> {
                     {
                         return Poll::Ready(PendingWake::Expired);
                     }
-                    if !peer_closed && pending.waits_for_other_connections() {
-                        receiving.as_mut().poll(context).map(PendingWake::Received)
-                    } else {
-                        Poll::Pending
+                    match waits_for {
+                        ReaderWait::UnitCompletion if pending.waits_for_other_connections() => {
+                            Poll::Ready(PendingWake::BecameWaiter)
+                        }
+                        ReaderWait::OtherConnections if !peer_closed => {
+                            receiving.as_mut().poll(context).map(PendingWake::Received)
+                        }
+                        _ => Poll::Pending,
                     }
                 });
-                outbox.unless_aborted(Side::Reader, waiting).await?
+                outbox.reader_waits(waits_for, waiting).await?
             };
             match wake {
                 PendingWake::Completed(Ok(())) => return Ok(()),
                 PendingWake::Completed(Err(ReplyDropped)) => return Err(ReadEnd::PeerClosed),
+                PendingWake::BecameWaiter => {}
                 PendingWake::Expired => {
                     timer = None;
                     pending.expire();
@@ -353,10 +370,7 @@ async fn write_responses(stream: &TcpStream, outbox: &Outbox) -> io::Result<()> 
     while let Some(chunk) = outbox.next_to_send().await {
         // 同一时刻至多一个在飞的 send，否则短写会让字节乱序。中止时 drop 这次 send，
         // 未完成的发送随之取消。
-        let Ok((sent, _)) = outbox
-            .unless_aborted(Side::Writer, stream.send(chunk))
-            .await
-        else {
+        let Ok((sent, _)) = outbox.writer_waits(stream.send(chunk)).await else {
             return Ok(());
         };
         match sent? {
@@ -384,12 +398,12 @@ mod tests {
     use socket2::{Domain, Socket, Type};
 
     use super::{
-        Connection, ConnectionPermit, ConnectionPermits, Engine, Outbox, Pause, ServerState,
-        Session, handle_frame, serve, write_responses,
+        Connection, ConnectionPermit, ConnectionPermits, Engine, Outbox, Pause, Reader,
+        ServerState, Session, handle_frame, serve, write_responses,
     };
     use crate::config::{Limits, ServerConfig};
     use crate::engine::testing::{MessageKind, deliver, engine_on, key_on, push};
-    use crate::net::TcpListener;
+    use crate::net::{TcpListener, TcpStream};
     use crate::redis::ReplySink;
     use crate::redis::wire::RequestAssembler;
     use crate::runtime::EventLoop;
@@ -423,13 +437,166 @@ mod tests {
         ))
     }
 
-    /// 已经写进 `outbox`、还没交给写出任务的回复。
+    /// 已经写进 `outbox`、还没交给写出任务的回复，不论有没有请求冲刷。
     fn unsent(outbox: &Outbox) -> Vec<u8> {
+        outbox.flush();
+        taken(outbox).unwrap_or_default()
+    }
+
+    /// 写出任务此刻能取走的回复；没有冲刷请求时为 `None`。
+    fn taken(outbox: &Outbox) -> Option<Vec<u8>> {
         match pin!(outbox.next_to_send()).poll(&mut Context::from_waker(Waker::noop())) {
-            Poll::Ready(Some(chunk)) => chunk.to_vec(),
+            Poll::Ready(Some(chunk)) => Some(chunk.to_vec()),
             Poll::Ready(None) => panic!("outbox 不该已经结束"),
-            Poll::Pending => Vec::new(),
+            Poll::Pending => None,
         }
+    }
+
+    /// 只有读取任务的连接：回复留在 outbox 里由测试取走。
+    fn spawn_reader_only(stream: TcpStream, state: &Rc<ServerState>) -> Rc<Connection> {
+        let connection = Rc::new(Connection {
+            client_id: 1,
+            stream,
+            outbox: Outbox::new(
+                Watermarks::new(1 << 20, 1 << 19).unwrap(),
+                Rc::clone(&state.core_output),
+            ),
+            _permit: acquire_now(&mut ConnectionPermits::new(1)),
+        });
+        spawn({
+            let connection = Rc::clone(&connection);
+            let state = Rc::clone(state);
+            async move {
+                let Err(_end) = Reader::new(&connection, &state).run().await;
+            }
+        })
+        .detach();
+        connection
+    }
+
+    /// 发出 `pipeline` 之后保持连接，直到测试放行：读取任务不能靠对端关闭来冲刷。
+    fn spawn_holding_client(
+        address: SocketAddr,
+        pipeline: Vec<u8>,
+    ) -> (mpsc::Receiver<()>, mpsc::Sender<()>, thread::JoinHandle<()>) {
+        let (written, pipeline_written) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let client = thread::spawn(move || {
+            let mut connection = std::net::TcpStream::connect(address).unwrap();
+            connection.write_all(&pipeline).unwrap();
+            written.send(()).unwrap();
+            released.recv().unwrap();
+        });
+        (pipeline_written, release, client)
+    }
+
+    #[test]
+    fn a_non_waiter_pending_holds_earlier_replies_for_one_send() {
+        let network = InProcessNetwork::new(2);
+        let remote = engine_on(&network, 1);
+        let key = key_on(2, 1, "key");
+
+        let listener = TcpListener::bind("127.0.0.1:0".parse().unwrap(), 16).unwrap();
+        let pipeline = [
+            b"*1\r\n$4\r\nPING\r\n".to_vec(),
+            format!("*2\r\n$3\r\nGET\r\n${}\r\n{key}\r\n", key.len()).into_bytes(),
+            b"*1\r\n$4\r\nPING\r\n".to_vec(),
+        ]
+        .concat();
+        let (pipeline_written, release, client) =
+            spawn_holding_client(listener.local_address(), pipeline);
+
+        let mut event_loop = EventLoop::new(&IoUringConfig::default()).unwrap();
+        event_loop
+            .block_on(async move {
+                let state = serving_state(engine_on(&network, 0));
+                let stream = listener.acceptor(1).accept().await.unwrap();
+                let connection = spawn_reader_only(stream, &state);
+                eventually(|| pipeline_written.try_recv().is_ok()).await;
+                spin_until(|| !network.is_empty()).await;
+
+                assert_eq!(
+                    taken(&connection.outbox),
+                    None,
+                    "等远端单元完成期间，此前的回复暂存"
+                );
+                assert_eq!(state.core_output.used(), b"+PONG\r\n".len());
+
+                assert_eq!(
+                    deliver(&network, 0, 1, &remote).map(|observed| observed.kind),
+                    Some(MessageKind::Execute)
+                );
+                assert_eq!(
+                    deliver(&network, 1, 0, &state.engine).map(|observed| observed.kind),
+                    Some(MessageKind::Executed)
+                );
+                spin_until(|| taken(&connection.outbox).is_some()).await;
+                assert_eq!(
+                    taken(&connection.outbox).as_deref(),
+                    Some(&b"+PONG\r\n_\r\n+PONG\r\n"[..]),
+                    "远端回复与其前后的本地回复合成一次 send"
+                );
+
+                release.send(()).unwrap();
+                spin_until(|| tracked_operation_count() == 0).await;
+            })
+            .unwrap();
+        client.join().unwrap();
+    }
+
+    #[test]
+    fn a_waiter_flushes_earlier_replies_before_waiting() {
+        let listener = TcpListener::bind("127.0.0.1:0".parse().unwrap(), 16).unwrap();
+        let pipeline = [&b"*1\r\n$4\r\nPING\r\n"[..], BLOCKING_POP].concat();
+        let (_pipeline_written, release, client) =
+            spawn_holding_client(listener.local_address(), pipeline);
+
+        let mut event_loop = EventLoop::new(&IoUringConfig::default()).unwrap();
+        event_loop
+            .block_on(async move {
+                let state = serving_state(Engine::new());
+                let stream = listener.acceptor(1).accept().await.unwrap();
+                let connection = spawn_reader_only(stream, &state);
+                spin_until(|| taken(&connection.outbox).is_some()).await;
+                assert_eq!(
+                    taken(&connection.outbox).as_deref(),
+                    Some(&b"+PONG\r\n"[..]),
+                    "等待者可能一直等下去，此前的回复先走"
+                );
+                assert!(!state.engine.is_quiescent(), "阻塞弹出仍在等待");
+
+                release.send(()).unwrap();
+                spin_until(|| tracked_operation_count() == 0).await;
+            })
+            .unwrap();
+        client.join().unwrap();
+    }
+
+    #[test]
+    fn exhausted_input_flushes_before_receiving() {
+        let listener = TcpListener::bind("127.0.0.1:0".parse().unwrap(), 16).unwrap();
+        let pipeline = b"*1\r\n$4\r\nPING\r\n*1\r\n$4\r\nPI".to_vec();
+        let (_pipeline_written, release, client) =
+            spawn_holding_client(listener.local_address(), pipeline);
+
+        let mut event_loop = EventLoop::new(&IoUringConfig::default()).unwrap();
+        event_loop
+            .block_on(async move {
+                let state = serving_state(Engine::new());
+                let stream = listener.acceptor(1).accept().await.unwrap();
+                let connection = spawn_reader_only(stream, &state);
+                spin_until(|| taken(&connection.outbox).is_some()).await;
+                assert_eq!(
+                    taken(&connection.outbox).as_deref(),
+                    Some(&b"+PONG\r\n"[..]),
+                    "装配缓冲里的半个帧只是提示，等对端之前先冲刷"
+                );
+
+                release.send(()).unwrap();
+                spin_until(|| tracked_operation_count() == 0).await;
+            })
+            .unwrap();
+        client.join().unwrap();
     }
 
     fn process<'engine>(
@@ -555,6 +722,7 @@ mod tests {
                 connection
                     .outbox
                     .reply(|encoder| encoder.bulk_string(&vec![b'x'; 16 << 20]));
+                connection.outbox.flush();
                 let response_length = core_output.used();
 
                 let writer = spawn({
