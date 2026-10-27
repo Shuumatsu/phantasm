@@ -1,10 +1,10 @@
 //! 演示 wake.rs 的两条唤醒路径（仅 Linux，io_uring 不支持 macOS）：
 //!
 //! - 路径 A：核 0 经 mailbox 发消息给核 1，mailbox 认领核 1 的停泊标志，
-//!           调 `submit_wake(1)` → MSG_RING SQE 随核 0 的 enter 投进核 1 的环。
+//!   调 `submit_wake(1)` → MSG_RING SQE 随核 0 的 enter 投进核 1 的环。
 //!
 //! - 路径 B：主线程调 `shutdown.stop()` → `wake_from_outside` 建临时环，
-//!           向所有已发布的核投 MSG_RING，同步等结果。
+//!   向所有已发布的核投 MSG_RING，同步等结果。
 //!
 //! 运行：cargo run --example wake_demo
 
@@ -48,8 +48,8 @@ fn main() {
             // EventLoop::join 内部：
             //   uring::join(rings, core=1)
             //     → 复制环 fd → rings.publish(1, owned_fd)  ← 写进 Rings[1]
-            let mut event_loop = EventLoop::join(&config, member_1)
-                .expect("无法建立核 1 的事件循环");
+            let mut event_loop =
+                EventLoop::join(&config, member_1).expect("无法建立核 1 的事件循环");
 
             // attach 把 mailbox_1 挂进事件循环，每轮开头 poller.poll() 会唤醒等消息的任务。
             let (_sender_1, mut inbox_1): (Rc<dyn Mailbox<String>>, Inbox<String>) =
@@ -79,8 +79,8 @@ fn main() {
     let t0 = thread::Builder::new()
         .name("core-0".into())
         .spawn(move || {
-            let mut event_loop = EventLoop::join(&config_0, member_0)
-                .expect("无法建立核 0 的事件循环");
+            let mut event_loop =
+                EventLoop::join(&config_0, member_0).expect("无法建立核 0 的事件循环");
 
             // attach 把 mailbox_0 挂进事件循环。
             // sender_0 是 Rc<dyn Mailbox<String>>，可以发给任何核。
