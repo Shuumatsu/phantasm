@@ -75,23 +75,3 @@ pub(super) fn write_wrong_type(encoder: &mut ResponseEncoder<'_>) {
         "Operation against a key holding the wrong kind of value",
     );
 }
-
-/// 测试用的回复缓冲：回复依次编码进同一个缓冲，由测试取走比对。
-#[cfg(test)]
-#[derive(Default)]
-pub(crate) struct Replies(std::cell::RefCell<bytes::BytesMut>);
-
-#[cfg(test)]
-impl Replies {
-    /// 取走至今写入的回复。
-    pub(crate) fn take(&self) -> Vec<u8> {
-        self.0.take().to_vec()
-    }
-}
-
-#[cfg(test)]
-impl ReplySink for Replies {
-    fn reply<R>(&self, encode: impl FnOnce(&mut ResponseEncoder<'_>) -> R) -> R {
-        encode(&mut ResponseEncoder::new(&mut self.0.borrow_mut()))
-    }
-}

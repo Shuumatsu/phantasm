@@ -9,8 +9,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use super::model::{Key, UnitId};
-use super::show;
+use super::{Key, UnitId, show};
 use crate::vll::SortKey;
 
 /// 访问模式：`Get` 读，其余操作与阻塞弹出写。
@@ -459,6 +458,7 @@ fn cycle(successors: &[Vec<Precedes>]) -> Option<Vec<&Precedes>> {
     None
 }
 
+#[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 

@@ -161,8 +161,9 @@ mod tests {
     use super::{Handled, Pending, handle_request};
     use crate::engine::Engine;
     use crate::engine::testing::Cores;
+    use crate::redis::testing::{Replies, encode_request};
     use crate::redis::wire::RequestAssembler;
-    use crate::redis::{Replies, ReplyDropped, Session, TransactionQueueLimits};
+    use crate::redis::{ReplyDropped, Session, TransactionQueueLimits};
     use crate::runtime::testing::Flag;
 
     struct Peer<'engine> {
@@ -239,13 +240,11 @@ mod tests {
         #[track_caller]
         fn handle(&mut self, request: &str) -> Handled<'engine> {
             let words: Vec<&str> = request.split(' ').collect();
-            let mut wire = format!("*{}\r\n", words.len());
-            for word in words {
-                wire += &format!("${}\r\n{word}\r\n", word.len());
-            }
+            let mut wire = Vec::new();
+            encode_request(&mut wire, &words);
 
             let flow = RequestAssembler::new(wire.len())
-                .feed(wire.as_bytes(), |frame| {
+                .feed(&wire, |frame| {
                     ControlFlow::Break(handle_request(
                         &frame,
                         &mut self.session,

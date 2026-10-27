@@ -9,13 +9,9 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use bytes::Bytes;
 
 use super::admission::{Accesses, Admission, Mode};
-use super::show;
+use super::{Key, UnitId, show};
 use crate::engine::shard_of;
 use crate::engine::testing::{Event, EventKind, UnitTag};
-
-pub(super) type Key = Vec<u8>;
-
-pub(super) type UnitId = usize;
 
 /// 发出的命令：键与值都已定下。
 #[derive(Debug, Clone)]
@@ -109,6 +105,27 @@ impl Planned {
             Self::PopFrontBlocking { key, .. } => Shape::PopFrontBlocking(key.clone()),
             Self::Ping(message) => Shape::Ping(message.clone()),
         }
+    }
+}
+
+/// 事务里 `EXEC` 之前的帧：`MULTI` 与排队的命令，回复与 engine 无关、当场定下。
+#[derive(Clone, Copy)]
+pub(super) enum Preamble {
+    Multi,
+    Queued,
+}
+
+impl Preamble {
+    pub(super) fn reply(self) -> Vec<u8> {
+        let mut wire = Vec::new();
+        simple(
+            &mut wire,
+            match self {
+                Self::Multi => "OK",
+                Self::Queued => "QUEUED",
+            },
+        );
+        wire
     }
 }
 
@@ -266,7 +283,8 @@ enum Shape {
     Ping(Option<Vec<u8>>),
 }
 
-enum UnitReply {
+/// 单元回复的形状：单条命令一个形状；事务按排队次序每条命令一个形状，回复是它们组成的数组。
+enum ExpectedReply {
     Command(Shape),
     Transaction(Vec<Shape>),
 }
@@ -291,7 +309,7 @@ enum Waiting {
 }
 
 struct UnitModel {
-    reply: UnitReply,
+    reply: ExpectedReply,
     operations: Vec<Operation>,
     /// 各操作的结果，在重放部分的执行、阻塞弹出的弹出、交接或取消时定下。
     outcomes: Vec<Option<Outcome>>,
@@ -331,9 +349,9 @@ impl Model {
         let unit = self.units.len();
         let operations: Vec<Operation> = commands.iter().flat_map(Planned::operations).collect();
         let reply = if transaction {
-            UnitReply::Transaction(commands.iter().map(Planned::shape).collect())
+            ExpectedReply::Transaction(commands.iter().map(Planned::shape).collect())
         } else {
-            UnitReply::Command(commands[0].shape())
+            ExpectedReply::Command(commands[0].shape())
         };
         let mut accesses: BTreeMap<usize, Accesses> = BTreeMap::new();
         for operation in &operations {
@@ -530,7 +548,7 @@ impl Model {
     pub(super) fn is_blocking_pop(&self, unit: UnitId) -> bool {
         matches!(
             self.units[unit].reply,
-            UnitReply::Command(Shape::PopFrontBlocking(_))
+            ExpectedReply::Command(Shape::PopFrontBlocking(_))
         )
     }
 
@@ -563,8 +581,8 @@ impl Model {
             .map(|outcome| outcome.as_ref().expect("回复之前单元的每个操作都已执行"));
         let mut wire = Vec::new();
         match &model.reply {
-            UnitReply::Command(shape) => shape.encode(&mut outcomes, &mut wire),
-            UnitReply::Transaction(shapes) => {
+            ExpectedReply::Command(shape) => shape.encode(&mut outcomes, &mut wire),
+            ExpectedReply::Transaction(shapes) => {
                 array(&mut wire, shapes.len());
                 for shape in shapes {
                     shape.encode(&mut outcomes, &mut wire);

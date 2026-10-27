@@ -35,6 +35,11 @@ const TICK: u64 = 128;
 /// 少桶部署的 VLL 至多有 `2^FEW_BUCKET_BITS` 个桶。
 const FEW_BUCKET_BITS: u32 = 2;
 
+/// 键的字节。
+type Key = Vec<u8>;
+/// 单元在模型里的编号，按提交次序。
+type UnitId = usize;
+
 /// 生成的命令。键是 `driver::keys` 里的下标；值与元素在请求发出时编号，各不相同。
 #[derive(Debug, Clone)]
 enum Command {
@@ -49,8 +54,9 @@ enum Command {
     Ping { message: bool },
 }
 
+/// 连接发出的一条请求：单独的命令，或者整条事务。
 #[derive(Debug, Clone)]
-enum Unit {
+enum Request {
     Command(Command),
     /// `MULTI`、排队的命令与 `EXEC` 一起发出。
     Transaction(Vec<Command>),
@@ -60,7 +66,7 @@ enum Unit {
 enum Step {
     /// 请求追加进连接的输入；连接没有挂起的单元时随即处理。对端已经关闭写方向的连接不再发送：
     /// 读取任务还在等挂起的单元时什么也不做，否则同一个核上换一条新连接发出请求。
-    Request { connection: Index, unit: Unit },
+    Request { connection: Index, request: Request },
     /// 投递一条有消息的通道里最早的消息。
     Deliver { channel: Index },
     /// 一条被唤醒的连接轮询挂起的单元，完成时接着处理暂存的输入。
@@ -136,17 +142,17 @@ fn read() -> impl Strategy<Value = Command> {
     ]
 }
 
-fn unit() -> impl Strategy<Value = Unit> {
+fn request() -> impl Strategy<Value = Request> {
     prop_oneof![
         // 单独的命令占多数：只有单独的阻塞弹出会等待，取消与交接的交错因此常见。
-        8 => command().prop_map(Unit::Command),
-        2 => prop::collection::vec(command(), 1..=4).prop_map(Unit::Transaction),
+        8 => command().prop_map(Request::Command),
+        2 => prop::collection::vec(command(), 1..=4).prop_map(Request::Transaction),
         // 只读的事务跨 shard 时在锁点定下结果。
-        1 => prop::collection::vec(read(), 2..=3).prop_map(Unit::Transaction),
+        1 => prop::collection::vec(read(), 2..=3).prop_map(Request::Transaction),
         // 追加与另一个键上的读：跨 shard 时只读的部分在锁点离开，追加的部分在 `Proceed` 时执行，
         // 交接先于离开。
         2 => (0..LIST_KEYS, 1..=2usize, 0..KEYS).prop_map(|(list, elements, other)| {
-            Unit::Transaction(vec![
+            Request::Transaction(vec![
                 Command::PushBack { key: list, elements },
                 Command::Get(other),
             ])
@@ -158,7 +164,8 @@ fn step() -> impl Strategy<Value = Step> {
     // 轮询远少于投递，断开多半选被唤醒、还没轮询的连接：迟到的消息与断开常常落在已经完成、还没
     // 取走结果的单元上。
     prop_oneof![
-        12 => (any::<Index>(), unit()).prop_map(|(connection, unit)| Step::Request { connection, unit }),
+        12 => (any::<Index>(), request())
+            .prop_map(|(connection, request)| Step::Request { connection, request }),
         12 => any::<Index>().prop_map(|channel| Step::Deliver { channel }),
         3 => any::<Index>().prop_map(|woken| Step::Poll { woken }),
         4 => any::<Index>().prop_map(|expiring| Step::TimeOut { expiring }),

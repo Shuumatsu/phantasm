@@ -10,16 +10,20 @@ use std::task::{Context, Poll, Waker};
 
 use proptest::sample::Index;
 
-use super::model::{CancelCause, Key, Model, Planned, UnitId};
-use super::{Command, Deployment, Drain, DrainOrder, KEYS, Step, Unit, show};
-use crate::config::Limits;
+use super::model::{CancelCause, Model, Planned, Preamble};
+use super::{Command, Deployment, Drain, DrainOrder, KEYS, Key, Request, Step, UnitId, show};
 use crate::engine::testing::{Cores, Recorder};
+use crate::redis::testing::{Replies, encode_request};
 use crate::redis::wire::RequestAssembler;
-use crate::redis::{Handled, Pending, Replies, ReplyDropped, Session, handle_request};
+use crate::redis::{
+    Handled, Pending, ReplyDropped, Session, TransactionQueueLimits, handle_request,
+};
 use crate::runtime::testing::Flag;
 
 /// 排空的轮数上限：到上限仍有进展时判定活锁。
 const DRAIN_ROUNDS: usize = 100_000;
+/// 暂存输入的上限：全部生成的请求都暂存在同一条连接上也放得下。
+const INPUT_LIMIT: usize = 1 << 20;
 
 /// 两个共用 hash tag 的键落在同一个 shard 上，其余的键依次落在各个 shard 上：单元常常跨
 /// shard，也常常在同一个 shard 上相撞。
@@ -33,28 +37,20 @@ fn keys(cores: &Cores) -> Vec<Key> {
     keys
 }
 
-fn encode_request(wire: &mut Vec<u8>, arguments: &[Vec<u8>]) {
-    wire.extend_from_slice(format!("*{}\r\n", arguments.len()).as_bytes());
-    for argument in arguments {
-        wire.extend_from_slice(format!("${}\r\n", argument.len()).as_bytes());
-        wire.extend_from_slice(argument);
-        wire.extend_from_slice(b"\r\n");
-    }
-}
-
 /// 输入里的一帧在模型里的样子。
 enum Frame {
-    /// `MULTI` 与排队的命令：回复与 engine 无关。
-    Fixed(&'static [u8]),
-    /// 单独执行的命令，或者 `EXEC`。
+    /// 事务里 `EXEC` 之前的帧：回复由模型当场给出。
+    Preamble(Preamble),
+    /// 单独执行的命令，或者 `EXEC`：提交给 engine 的单元。
     Unit {
         commands: Vec<Planned>,
         transaction: bool,
     },
 }
 
+/// 处理过的一帧应得的回复。
 enum Expected {
-    Fixed(&'static [u8]),
+    Preamble(Preamble),
     Unit(UnitId),
 }
 
@@ -87,13 +83,12 @@ struct Live<'e> {
 
 impl Live<'_> {
     fn new(client_id: u64) -> Self {
-        let limits = Limits::default();
         let flag = Arc::new(Flag::default());
         Self {
             waker: Waker::from(Arc::clone(&flag)),
             flag,
-            session: Session::new(client_id, limits.transaction_queue),
-            assembler: RequestAssembler::new(limits.per_connection_unprocessed_input_limit),
+            session: Session::new(client_id, TransactionQueueLimits::default()),
+            assembler: RequestAssembler::new(INPUT_LIMIT),
             output: Replies::default(),
             pending: None,
             cancelled: false,
@@ -116,8 +111,7 @@ impl Live<'_> {
     /// 读取任务结束：暂存的请求不再处理，也就没有回复。
     fn stop_reading(&mut self) {
         self.frames.clear();
-        self.assembler =
-            RequestAssembler::new(Limits::default().per_connection_unprocessed_input_limit);
+        self.assembler = RequestAssembler::new(INPUT_LIMIT);
     }
 }
 
@@ -183,9 +177,10 @@ impl<'e> Simulation<'e> {
     pub(super) fn step(&mut self, step: Step) {
         let connections = self.connections.len();
         match step {
-            Step::Request { connection, unit } => {
-                self.request(connection.index(connections), &unit)
-            }
+            Step::Request {
+                connection,
+                request,
+            } => self.request(connection.index(connections), &request),
             Step::Deliver { channel } => {
                 self.deliver(Some(channel));
             }
@@ -256,7 +251,7 @@ impl<'e> Simulation<'e> {
         }
     }
 
-    fn request(&mut self, index: usize, unit: &Unit) {
+    fn request(&mut self, index: usize, request: &Request) {
         let live = &self.connections[index].live;
         if live.peer_closed {
             if live.pending.is_some() {
@@ -264,9 +259,9 @@ impl<'e> Simulation<'e> {
             }
             self.reopen(index);
         }
-        let (commands, transaction) = match unit {
-            Unit::Command(command) => (vec![self.plan(command)], false),
-            Unit::Transaction(commands) => (
+        let (commands, transaction) = match request {
+            Request::Command(command) => (vec![self.plan(command)], false),
+            Request::Transaction(commands) => (
                 commands.iter().map(|command| self.plan(command)).collect(),
                 true,
             ),
@@ -274,13 +269,13 @@ impl<'e> Simulation<'e> {
         let live = &mut self.connections[index].live;
         let mut wire = Vec::new();
         if transaction {
-            encode_request(&mut wire, &[b"MULTI".to_vec()]);
-            live.frames.push_back(Frame::Fixed(b"+OK\r\n"));
+            encode_request(&mut wire, &["MULTI"]);
+            live.frames.push_back(Frame::Preamble(Preamble::Multi));
             for command in &commands {
                 encode_request(&mut wire, &command.arguments());
-                live.frames.push_back(Frame::Fixed(b"+QUEUED\r\n"));
+                live.frames.push_back(Frame::Preamble(Preamble::Queued));
             }
-            encode_request(&mut wire, &[b"EXEC".to_vec()]);
+            encode_request(&mut wire, &["EXEC"]);
         } else {
             encode_request(&mut wire, &commands[0].arguments());
         }
@@ -344,8 +339,8 @@ impl<'e> Simulation<'e> {
                         .pop_front()
                         .expect("输入里的帧与模型记下的帧一一对应")
                     {
-                        Frame::Fixed(reply) => {
-                            expected.push(Expected::Fixed(reply));
+                        Frame::Preamble(preamble) => {
+                            expected.push(Expected::Preamble(preamble));
                             None
                         }
                         Frame::Unit {
@@ -385,9 +380,7 @@ impl<'e> Simulation<'e> {
     /// 轮询挂起的单元：完成时回复已经写入，回复丢弃时读取任务随之结束。
     fn poll(&mut self, index: usize) -> Polled {
         let live = &mut self.connections[index].live;
-        let Some(pending) = &mut live.pending else {
-            return Polled::Pending;
-        };
+        let pending = live.pending.as_mut().expect("轮询的连接有挂起的单元");
         let polled = match pending.poll_reply(&mut Context::from_waker(&live.waker), &live.output) {
             Poll::Pending => Polled::Pending,
             Poll::Ready(completed) => {
@@ -618,7 +611,7 @@ impl<'e> Simulation<'e> {
         expected
             .iter()
             .flat_map(|expected| match expected {
-                Expected::Fixed(reply) => reply.to_vec(),
+                Expected::Preamble(preamble) => preamble.reply(),
                 Expected::Unit(unit) => self.model.reply(*unit),
             })
             .collect()
