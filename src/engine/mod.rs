@@ -2,24 +2,17 @@
 //!
 //! # 结构
 //!
-//! - 门面：[`Engine`] 提交单元，返回 [`Submitted`]。当场准入的单元给出 [`Outcomes`]，其余单元
-//!   给出 [`Handle`]。阻塞弹出能当场定下结果时给出结果，否则给出句柄。
-//! - 单元：调用方在 [`Unit`] 上按调用顺序记下单键操作，提交之前不触及 engine；提交时交出
-//!   `Operations`，前两个操作各占一个字段，更多的放在堆上。
-//! - 操作（`operation`）：单键操作、拥有的操作与结果，engine 各层共用的底层词汇。
+//! - 门面：[`Engine`] 提交 [`Unit`]，返回 [`Submitted`]。当场准入的单元给出 [`Outcomes`]，其余
+//!   单元给出 [`Handle`]。阻塞弹出能当场定下结果时给出结果，否则给出句柄。
 //! - 句柄与结果（`handle`、`outcomes`）：没有当场完成的单元经 [`Handle`] 给出结果；本核单元的
 //!   [`Outcomes`] 持有站点的借用，取结果时逐个执行操作。
+//! - 词汇（`vocabulary`）：engine 各层共用的单元与操作、单元地址、路由（[`shard_of`]）与延后的
+//!   waker，不依赖 engine 的其他模块。
 //! - 站点（`Site`）：本核的协调者（`coordinator`）与参与者（`participant`），本 shard 的 VLL 与
 //!   本核的排序键时钟（`clock`）。协调者与参与者之间只经站点收发消息：发往本核的排进本核的队列，
 //!   发往别的核的经邮箱；请求、报告、裁决与授予见 `message`。单核是核数为 1 的部署，经同一结构
 //!   运行，VLL 恒空。
-//! - 单元地址（`unit_address`）：待定单元在协调者表里的位置，即协调者的核号、槽位与代数。消息与
-//!   shard 上的等待者都以它指向待定单元。
 //! - shard：键值存储与阻塞弹出的等待者。等待者的类型是泛型参数，对 shard 不透明。
-//! - 路由：[`shard_of`] 给出键所属的 shard；协调者据此把单元拆分成各 shard 上的部分，结果到齐
-//!   之后排回调用顺序。
-//! - 延后的 waker：状态转移把 waker 收进 `DeferredWakers` 交回，放回借用之后再处理：经
-//!   `deferred_wakers::transition`，或者由已经持有借用的一方调用 `apply_after_releasing`。
 //! - 观察：站点在状态转移的关键位置调用 `observe::Observer`，测试构建把事件写进记录器，生产构建
 //!   是空操作。事件只经观察者记下：新增事件在 `observe` 的两个 impl 块里各加一个方法，并加一个
 //!   `EventKind` 变体。
@@ -82,20 +75,16 @@
 //! 时钟：只读注入的物理时钟（[`PhysicalClock`]），并且只用于排序键。serving 层以各核共用的起点
 //! 构造单调时钟注入，测试注入手动时钟。
 
-mod deferred_wakers;
 mod handle;
 mod observe;
-mod operation;
 mod outcomes;
-mod routing;
 mod shard;
 mod site;
 #[cfg(test)]
 pub(crate) mod testing;
 #[cfg(test)]
 mod tests;
-mod unit;
-mod unit_address;
+mod vocabulary;
 
 use std::cell::{RefCell, RefMut};
 use std::future::{Future, poll_fn};
@@ -103,14 +92,15 @@ use std::hint;
 use std::rc::Rc;
 
 pub use handle::Handle;
-pub use operation::{Elements, WrongType};
 pub use outcomes::Outcomes;
-pub use routing::shard_of;
 pub use site::{BUCKET_BITS, Message, PhysicalClock};
 use site::{PopOrPending, Site};
-use unit::Operations;
-pub use unit::Unit;
-use unit_address::UnitAddress;
+use vocabulary::deferred_wakers;
+pub use vocabulary::operation::{Elements, WrongType};
+pub use vocabulary::routing::shard_of;
+use vocabulary::unit::Operations;
+pub use vocabulary::unit::Unit;
+use vocabulary::unit_address::UnitAddress;
 
 use crate::runtime::cores::CoreId;
 use crate::runtime::mailbox::Mailbox;
@@ -208,7 +198,7 @@ impl Engine {
 
     /// VLL 的不变量成立。
     #[cfg(test)]
-    pub(crate) fn check_invariants(&self) {
+    pub(in crate::engine) fn check_invariants(&self) {
         self.site.borrow().check_invariants();
     }
 

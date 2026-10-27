@@ -2,9 +2,9 @@
 
 use smallvec::SmallVec;
 
-use crate::engine::operation::{BorrowedOperation, OwnedOutcomes};
-use crate::engine::routing::shard_of;
-use crate::engine::unit::Operations;
+use crate::engine::vocabulary::operation::{BorrowedOperation, OwnedOutcomes};
+use crate::engine::vocabulary::routing::shard_of;
+use crate::engine::vocabulary::unit::Operations;
 use crate::runtime::cores::CoreId;
 
 /// 单元按操作的 shard 拆分成的部分：部分是单元落在一个 shard 上的操作。提交时按它取出各部分
@@ -95,9 +95,9 @@ mod tests {
 
     use super::Split;
     use crate::engine::Unit;
-    use crate::engine::operation::{BorrowedOperation, Outcome};
-    use crate::engine::routing::key_on;
-    use crate::engine::unit::Operations;
+    use crate::engine::vocabulary::operation::{BorrowedOperation, Outcome};
+    use crate::engine::vocabulary::routing::key_on;
+    use crate::engine::vocabulary::unit::Operations;
     use crate::runtime::cores::CoreId;
 
     fn gets(keys: &[String]) -> Operations<'_> {

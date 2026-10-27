@@ -6,12 +6,12 @@ use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 
-use super::deferred_wakers;
 use super::outcomes::Outcomes;
 use super::site::Site;
-use super::unit_address::UnitAddress;
+use super::vocabulary::deferred_wakers;
+use super::vocabulary::unit_address::UnitAddress;
 #[cfg(test)]
-use super::unit_address::UnitTag;
+use super::vocabulary::unit_address::UnitTag;
 
 /// 没有当场完成的单元。完成时给出结果；析构即放弃结果：阻塞弹出随之取消等待，其余单元的
 /// 结果丢弃。

@@ -23,13 +23,13 @@ use std::task::{Poll, Waker};
 
 use bytes::Bytes;
 
-use super::deferred_wakers::DeferredWakers;
 use super::observe::Observer;
-use super::operation::{BorrowedOperation, Outcome, OwnedOutcomes};
-use super::routing::shard_of;
 use super::shard::Shard;
-use super::unit::Operations;
-use super::unit_address::UnitAddress;
+use super::vocabulary::deferred_wakers::DeferredWakers;
+use super::vocabulary::operation::{BorrowedOperation, Outcome, OwnedOutcomes};
+use super::vocabulary::routing::shard_of;
+use super::vocabulary::unit::Operations;
+use super::vocabulary::unit_address::UnitAddress;
 use crate::runtime::cores::CoreId;
 use crate::runtime::mailbox::Mailbox;
 use crate::vll::Vll;
@@ -149,9 +149,12 @@ impl Site {
         operations: Operations<'_>,
     ) -> (UnitAddress, DeferredWakers) {
         self.enter(|site, wakers| {
-            let (unit, effects) =
-                site.coordinator
-                    .insert_unit(&operations, site.cores, &mut site.clock);
+            let (unit, effects) = site.coordinator.insert_unit(
+                &operations,
+                site.cores,
+                &mut site.clock,
+                &site.observer,
+            );
             site.follow(unit, effects, wakers);
             unit
         })
@@ -165,13 +168,15 @@ impl Site {
             let shard = shard_of(key, site.cores);
             if shard != here || conflict(&site.vll, || [popping(key)]).is_some() {
                 let key = Bytes::copy_from_slice(key);
-                let (unit, effects) = site.coordinator.request_pop_front_or_wait(shard, key);
+                let (unit, effects) =
+                    site.coordinator
+                        .request_pop_front_or_wait(shard, key, &site.observer);
                 site.follow(unit, effects, wakers);
                 return PopOrPending::Pending(unit);
             }
-            let (participant, coordinator) = site.split();
-            let (popped_or_pending, reports) =
-                participant.pop_locally(key, || coordinator.insert_pop_front_or_wait(here));
+            let (participant, coordinator, observer) = site.split();
+            let (popped_or_pending, reports) = participant
+                .pop_locally(key, || coordinator.insert_pop_front_or_wait(here, observer));
             site.send_reports(reports);
             popped_or_pending
         })
@@ -299,16 +304,13 @@ impl Site {
         self.split().0
     }
 
-    /// 参与者与协调者的拆借用：本核的阻塞弹出在参与者入队等待者的同一步，向协调者插入等待者的
-    /// 待定单元。
-    fn split(&mut self) -> (Participant<'_>, &mut Coordinator) {
-        let participant = Participant::new(
-            &mut self.shard,
-            &mut self.vll,
-            &mut self.clock,
-            &self.observer,
-        );
-        (participant, &mut self.coordinator)
+    /// 参与者、协调者与观察者的拆借用：本核的阻塞弹出在参与者入队等待者的同一步，向协调者插入
+    /// 等待者的待定单元。
+    fn split(&mut self) -> (Participant<'_>, &mut Coordinator, &Observer) {
+        let observer = &self.observer;
+        let participant =
+            Participant::new(&mut self.shard, &mut self.vll, &mut self.clock, observer);
+        (participant, &mut self.coordinator, observer)
     }
 
     /// 参与者的报告按次序发往各自单元的协调者。

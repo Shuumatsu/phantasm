@@ -5,7 +5,8 @@ use std::mem;
 use super::operation::{BorrowedOperation, Elements, Operation};
 
 /// 单元：按调用顺序记下的单键操作。记下操作不触及 engine，单元提交给
-/// [`Engine::submit`](super::Engine::submit) 之后才执行；提交之前析构，记下的操作随之丢弃。
+/// [`Engine::submit`](crate::engine::Engine::submit) 之后才执行；提交之前析构，记下的操作随之
+/// 丢弃。
 #[must_use = "单元提交之后才执行"]
 pub struct Unit<'k> {
     operations: Operations<'k>,
@@ -177,7 +178,7 @@ impl ExactSizeIterator for IntoIter<'_> {}
 #[cfg(test)]
 mod tests {
     use super::Unit;
-    use crate::engine::operation::Elements;
+    use crate::engine::vocabulary::operation::Elements;
 
     #[test]
     fn operations_come_back_in_call_order() {

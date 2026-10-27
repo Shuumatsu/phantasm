@@ -8,9 +8,9 @@ use std::mem;
 
 use bytes::Bytes;
 
-use super::unit_address::UnitAddress;
+use super::vocabulary::unit_address::UnitAddress;
 #[cfg(test)]
-use super::unit_address::UnitTag;
+use super::vocabulary::unit_address::UnitTag;
 use crate::runtime::cores::CoreId;
 use crate::vll::SortKey;
 

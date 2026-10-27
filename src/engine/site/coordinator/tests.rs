@@ -8,13 +8,14 @@ use smallvec::smallvec;
 
 use super::{Coordinator, Effects};
 use crate::engine::Unit;
-use crate::engine::deferred_wakers::DeferredWakers;
-use crate::engine::operation::{Outcome, OwnedOutcomes};
-use crate::engine::routing::key_on;
+use crate::engine::observe::Observer;
 use crate::engine::shard::{BlockingPopKey, PopOutcome, Shard, WaiterId};
 use crate::engine::site::clock::{Clock, ManualClock};
 use crate::engine::site::message::{Grant, OwnedOperations, PopReply, Report, Request, Verdict};
-use crate::engine::unit_address::UnitAddress;
+use crate::engine::vocabulary::deferred_wakers::DeferredWakers;
+use crate::engine::vocabulary::operation::{Outcome, OwnedOutcomes};
+use crate::engine::vocabulary::routing::key_on;
+use crate::engine::vocabulary::unit_address::UnitAddress;
 use crate::runtime::cores::CoreId;
 use crate::runtime::testing::Flag;
 use crate::vll::{RegistrationId, SortKey, Vll};
@@ -72,7 +73,7 @@ fn taken(coordinator: &mut Coordinator, unit: UnitAddress) -> OwnedOutcomes {
 fn a_cancel_requested_before_the_waiter_id_is_forwarded_when_it_arrives() {
     let mut coordinator = Coordinator::new(HERE);
     let mut clock = clock();
-    let unit = coordinator.insert_pop_front_or_wait(SHARD);
+    let unit = coordinator.insert_pop_front_or_wait(SHARD, &Observer::new(HERE));
     let flag = flagged(&mut coordinator, unit);
 
     let Effects { wakers, requests } = coordinator.cancel_wait(unit);
@@ -110,7 +111,7 @@ fn a_cancel_requested_before_the_waiter_id_is_forwarded_when_it_arrives() {
 fn a_detached_unit_never_wakes_and_is_reclaimed_once_no_replies_are_due() {
     let mut coordinator = Coordinator::new(HERE);
     let mut clock = clock();
-    let unit = coordinator.insert_pop_front_or_wait(SHARD);
+    let unit = coordinator.insert_pop_front_or_wait(SHARD, &Observer::new(HERE));
     let flag = flagged(&mut coordinator, unit);
 
     let Effects { wakers, requests } = coordinator.abandon(unit);
@@ -140,7 +141,7 @@ fn a_detached_unit_never_wakes_and_is_reclaimed_once_no_replies_are_due() {
 fn a_ready_unit_is_reclaimed_as_soon_as_it_is_detached() {
     let mut coordinator = Coordinator::new(HERE);
     let mut clock = clock();
-    let unit = coordinator.insert_pop_front_or_wait(SHARD);
+    let unit = coordinator.insert_pop_front_or_wait(SHARD, &Observer::new(HERE));
     let Effects { wakers, requests } = coordinator.accept(
         SHARD,
         unit,
@@ -158,7 +159,7 @@ fn a_ready_unit_is_reclaimed_as_soon_as_it_is_detached() {
 #[test]
 fn polling_keeps_a_waker_that_will_wake_and_hands_back_a_replaced_one() {
     let mut coordinator = Coordinator::new(HERE);
-    let unit = coordinator.insert_pop_front_or_wait(SHARD);
+    let unit = coordinator.insert_pop_front_or_wait(SHARD, &Observer::new(HERE));
     let flag = Arc::new(Flag::default());
     let waker = Waker::from(Arc::clone(&flag));
 
@@ -224,7 +225,7 @@ impl Scenario {
         let mut coordinator = Coordinator::new(HERE);
         let mut clock = Clock::new(HERE, cores, Rc::new(ManualClock::default()));
         let (unit, Effects { wakers, requests }) =
-            coordinator.insert_unit(&operations, cores, &mut clock);
+            coordinator.insert_unit(&operations, cores, &mut clock, &Observer::new(HERE));
         assert!(wakers.is_empty());
         let admits = sent(&requests);
         let Some((_, Sent::Admit(key))) = admits.first() else {

@@ -5,10 +5,10 @@
 use smallvec::SmallVec;
 
 use super::split::Split;
-use crate::engine::operation::{BorrowedOperation, OwnedOutcomes};
 use crate::engine::site::clock::Clock;
 use crate::engine::site::message::{Grant, OwnedOperations, Request, Verdict};
-use crate::engine::unit::Operations;
+use crate::engine::vocabulary::operation::{BorrowedOperation, OwnedOutcomes};
+use crate::engine::vocabulary::unit::Operations;
 use crate::runtime::cores::CoreId;
 use crate::vll::{RegistrationId, SortKey};
 

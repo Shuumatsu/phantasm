@@ -1,4 +1,4 @@
-//! 单键操作及其结果：engine 各层共用的底层词汇，不依赖 engine 的其他模块。
+//! 单键操作及其结果。
 
 use bytes::Bytes;
 use smallvec::{SmallVec, smallvec};

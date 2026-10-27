@@ -276,17 +276,11 @@ impl<P> Vll<P> {
         self.departed_since_sweep
     }
 
-    /// 登记的排序键。
-    pub fn key(&self, id: RegistrationId) -> Option<SortKey> {
+    /// 在途登记的排序键与载荷。
+    pub fn registration(&self, id: RegistrationId) -> Option<(SortKey, &P)> {
         self.registrations
             .get(id)
-            .map(|registration| registration.key)
-    }
-
-    pub fn payload(&self, id: RegistrationId) -> Option<&P> {
-        self.registrations
-            .get(id)
-            .map(|registration| &registration.payload)
+            .map(|registration| (registration.key, &registration.payload))
     }
 
     pub fn is_empty(&self) -> bool {

@@ -263,14 +263,14 @@ fn only_the_current_id_of_a_slot_reaches_its_registration() {
     assert_eq!(reusing.slot, departed.slot, "槽位复用");
 
     assert_eq!(
-        vll.payload(departed),
+        vll.registration(departed),
         None,
         "过时的编号匹配不到复用槽位的登记"
     );
     assert!(matches!(vll.depart(departed), Err(NotOutstanding)));
     vll.check_invariant();
 
-    assert_eq!(vll.payload(reusing), Some(&2));
+    assert_eq!(vll.registration(reusing), Some((SortKey::new(2), &2)));
     assert_eq!(depart(&mut vll, reusing).payload, 2);
 }
 
@@ -526,7 +526,7 @@ impl Harness {
 
     fn depart_stale(&mut self, id: RegistrationId) -> Result<(), TestCaseError> {
         prop_assert!(matches!(self.vll.depart(id), Err(NotOutstanding)));
-        prop_assert_eq!(self.vll.payload(id), None);
+        prop_assert_eq!(self.vll.registration(id), None);
         Ok(())
     }
 
@@ -607,7 +607,10 @@ impl Harness {
             "离开之后仍有排队的登记、此后又没有扫描时才需要扫描"
         );
         for entry in &self.model.entries {
-            prop_assert_eq!(self.vll.payload(entry.id), Some(&entry.payload));
+            prop_assert_eq!(
+                self.vll.registration(entry.id),
+                Some((entry.key, &entry.payload))
+            );
         }
         Ok(())
     }

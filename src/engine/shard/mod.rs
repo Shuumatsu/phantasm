@@ -7,7 +7,7 @@ mod waiters;
 
 use bytes::Bytes;
 
-use super::operation::{BorrowedOperation, Elements, Operation, Outcome, WrongType};
+use super::vocabulary::operation::{BorrowedOperation, Elements, Operation, Outcome, WrongType};
 use store::KeyValueStore;
 use waiters::ListWaiters;
 pub(in crate::engine) use waiters::{Handoff, WaiterId};
@@ -153,7 +153,7 @@ mod tests {
     use proptest::prelude::*;
 
     use super::{BlockingPopKey, Handoff, PopOutcome, Shard, WaiterId};
-    use crate::engine::operation::{Elements, Operation, Outcome, WrongType};
+    use crate::engine::vocabulary::operation::{Elements, Operation, Outcome, WrongType};
 
     fn push(shard: &mut Shard<u32>, key: &[u8], elements: &[&[u8]]) {
         let outcome = shard.execute(Operation::PushBack {

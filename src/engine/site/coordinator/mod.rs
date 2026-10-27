@@ -23,12 +23,14 @@ use slab::Slab;
 
 use super::clock::Clock;
 use super::message::{PopReply, Report, Request};
-use crate::engine::deferred_wakers::DeferredWakers;
 use crate::engine::observe::Observer;
-use crate::engine::operation::{BorrowedOperation, OwnedOutcomes, blocking_pop_outcomes};
 use crate::engine::shard::WaiterId;
-use crate::engine::unit::Operations;
-use crate::engine::unit_address::UnitAddress;
+use crate::engine::vocabulary::deferred_wakers::DeferredWakers;
+use crate::engine::vocabulary::operation::{
+    BorrowedOperation, OwnedOutcomes, blocking_pop_outcomes,
+};
+use crate::engine::vocabulary::unit::Operations;
+use crate::engine::vocabulary::unit_address::UnitAddress;
 use crate::runtime::cores::CoreId;
 use parts::{AdmissionRound, Gathering, Requests};
 use split::Split;
@@ -288,6 +290,7 @@ impl Coordinator {
         operations: &Operations<'_>,
         cores: usize,
         clock: &mut Clock,
+        observer: &Observer,
     ) -> (UnitAddress, Effects) {
         // 拆分重算站点判定当场准入时算过的散列：只发生在冷路径上，开销远小于跨核往返。
         let split = Split::route(operations, cores);
@@ -296,11 +299,11 @@ impl Coordinator {
                 .part(operations, 0)
                 .map(BorrowedOperation::into_owned)
                 .collect();
-            let unit = self.insert(Phase::Gathering(Gathering::new(split)));
+            let unit = self.insert(Phase::Gathering(Gathering::new(split)), observer);
             return (unit, Effects::requesting([(shard, Request::Execute(part))]));
         }
         let (round, requests) = AdmissionRound::new(split, clock.next(), operations);
-        let unit = self.insert(Phase::Admitting(round));
+        let unit = self.insert(Phase::Admitting(round), observer);
         (unit, Effects::requesting(requests))
     }
 
@@ -309,22 +312,28 @@ impl Coordinator {
         &mut self,
         shard: CoreId,
         key: Bytes,
+        observer: &Observer,
     ) -> (UnitAddress, Effects) {
-        let unit = self.insert_pop_front_or_wait(shard);
+        let unit = self.insert_pop_front_or_wait(shard, observer);
         let effects = Effects::requesting([(shard, Request::PopFrontOrWait { key })]);
         (unit, effects)
     }
 
     /// 插入附着于句柄、阻塞弹出已交给 `shard` 的待定单元，等它的 `Pop`。
-    pub(super) fn insert_pop_front_or_wait(&mut self, shard: CoreId) -> UnitAddress {
-        self.insert(Phase::PopFrontOrWait {
+    pub(super) fn insert_pop_front_or_wait(
+        &mut self,
+        shard: CoreId,
+        observer: &Observer,
+    ) -> UnitAddress {
+        let phase = Phase::PopFrontOrWait {
             shard,
             cancel_requested: false,
-        })
+        };
+        self.insert(phase, observer)
     }
 
     /// 插入待定单元，随即记下 `Pending`：先于这个单元一切带地址的事件。
-    fn insert(&mut self, phase: Phase) -> UnitAddress {
+    fn insert(&mut self, phase: Phase, observer: &Observer) -> UnitAddress {
         let generation = self.next_generation;
         self.next_generation = generation.wrapping_add(1);
         let slot = self.units.insert(PendingUnit {
@@ -337,8 +346,7 @@ impl Coordinator {
             u32::try_from(slot).expect("待定单元数超出 u32"),
             generation,
         );
-        // 观察者只是核号，与 here 同源：就地构造，不让协调者另持一份。
-        Observer::new(self.here).pending(unit);
+        observer.pending(unit);
         unit
     }
 

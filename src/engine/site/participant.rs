@@ -20,11 +20,11 @@ use super::PopOrPending;
 use super::clock::Clock;
 use super::message::{Grant, OwnedOperations, PopReply, Report, Verdict};
 use crate::engine::observe::Observer;
-use crate::engine::operation::{
+use crate::engine::shard::{BlockingPopKey, Handoff, PopOutcome, Shard, WaiterId};
+use crate::engine::vocabulary::operation::{
     AccessMode, BorrowedOperation, OwnedOutcomes, blocking_pop_outcomes,
 };
-use crate::engine::shard::{BlockingPopKey, Handoff, PopOutcome, Shard, WaiterId};
-use crate::engine::unit_address::UnitAddress;
+use crate::engine::vocabulary::unit_address::UnitAddress;
 use crate::vll::{AccessIndices, Admitted, Departed, Mode, RegistrationId, Rejected, SortKey, Vll};
 
 /// VLL 的桶哈希散列整个键，种子与路由不同：路由只散列 hash tag，同一个 tag 下的键仍落进各自的桶。
@@ -200,10 +200,13 @@ impl<'s> Participant<'s> {
     /// 锁点之后含写的部分：执行，收尾，离开，报告 `Executed`，再级联。先交接、再离开：先离开会让
     /// 级联里的弹出拿走欠等待者的元素。
     pub(super) fn proceed(mut self, registration: RegistrationId) -> Reports {
-        let Some(Registrant {
-            unit,
-            work: Work::Part(operations),
-        }) = self.vll.payload(registration)
+        let Some((
+            _,
+            Registrant {
+                unit,
+                work: Work::Part(operations),
+            },
+        )) = self.vll.registration(registration)
         else {
             panic!("{PARTS_DEPART_ONCE}")
         };
@@ -326,13 +329,12 @@ impl<'s> Participant<'s> {
 
     /// 部分获得授予：只读的部分随即执行它的读，结果随授予交给协调者；含写的部分等 `Proceed`。
     fn grant_part(&mut self, id: RegistrationId) -> Grant {
-        let registrant = self.vll.payload(id).expect(GRANTED_IS_OUTSTANDING);
+        let (key, registrant) = self.vll.registration(id).expect(GRANTED_IS_OUTSTANDING);
         let Work::Part(operations) = &registrant.work else {
             unreachable!("只有部分报告授予")
         };
         let unit = registrant.unit;
-        self.observer
-            .granted(unit, self.vll.key(id).expect(GRANTED_IS_OUTSTANDING));
+        self.observer.granted(unit, key);
         let read_only = operations
             .iter()
             .all(|operation| operation.mode() == AccessMode::Read);
@@ -363,7 +365,7 @@ impl<'s> Participant<'s> {
         let mut next = 0;
         while let Some(&id) = granted.get(next) {
             next += 1;
-            let registrant = self.vll.payload(id).expect(GRANTED_IS_OUTSTANDING);
+            let (_, registrant) = self.vll.registration(id).expect(GRANTED_IS_OUTSTANDING);
             let unit = registrant.unit;
             if let Work::Part(_) = registrant.work {
                 let report = Report::Granted(self.grant_part(id));

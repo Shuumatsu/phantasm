@@ -6,10 +6,10 @@ use std::pin::pin;
 use std::task::{Context, Waker};
 
 use crate::engine::Elements;
-use crate::engine::operation::Operation;
 use crate::engine::testing::{
     Cores, MessageKind, blocking_pop, completed, pending, popped, set_operation, unit_of,
 };
+use crate::engine::vocabulary::operation::Operation;
 
 /// 两个核：单元由 0 号核协调，键落在 1 号 shard 上。
 fn remote_list(cores: &Cores) -> String {
@@ -104,8 +104,8 @@ mod local_unit {
 
     use rstest::rstest;
 
-    use crate::engine::operation::Operation;
     use crate::engine::testing::{Cores, blocking_pop, flagged, get, poll, popped, ready, unit_of};
+    use crate::engine::vocabulary::operation::Operation;
     use crate::engine::{Elements, Engine};
 
     #[test]
@@ -237,8 +237,8 @@ mod local_blocking_pop {
     use std::sync::Arc;
     use std::task::Waker;
 
-    use crate::engine::operation::Operation;
     use crate::engine::testing::{blocking_pop, flagged, poll, pop, popped, push, ready, unit_of};
+    use crate::engine::vocabulary::operation::Operation;
     use crate::engine::{Elements, Engine, WrongType};
 
     #[test]
@@ -354,10 +354,10 @@ mod local_blocking_pop {
 mod unit_across_shards {
     use std::task::{Poll, Waker};
 
-    use crate::engine::operation::Operation;
     use crate::engine::testing::{
         Cores, EventKind, MessageKind, Recorder, flagged, get, pending, poll, ready, unit_of,
     };
+    use crate::engine::vocabulary::operation::Operation;
 
     #[test]
     fn a_remote_unit_completes_when_its_executed_report_arrives() {
@@ -512,10 +512,10 @@ mod remote_blocking_pop {
 
     use super::remote_list;
     use crate::engine::Elements;
-    use crate::engine::operation::Operation;
     use crate::engine::testing::{
         Cores, MessageKind, blocking_pop, flagged, pending, poll, pop, popped, push, unit_of,
     };
+    use crate::engine::vocabulary::operation::Operation;
 
     #[test]
     fn a_remote_blocking_pop_pops_on_the_shard_when_the_list_has_elements() {
@@ -764,10 +764,10 @@ mod admission {
     use std::sync::Arc;
     use std::task::{Context, Waker};
 
-    use crate::engine::operation::Operation;
     use crate::engine::testing::{
         Cores, MessageKind, completed, flagged, get, pending, pop, ready, set_operation, unit_of,
     };
+    use crate::engine::vocabulary::operation::Operation;
     use crate::engine::{Elements, Engine, Handle};
     use crate::runtime::testing::Flag;
 
@@ -997,11 +997,11 @@ mod admission {
 /// 锁点：各部分都获得授予之后，只读的部分离开，含写的部分执行、收尾、离开。
 mod lock_point {
     use crate::engine::Elements;
-    use crate::engine::operation::Operation;
     use crate::engine::testing::{
         Cores, Event, EventKind, MessageKind, Recorder, blocking_pop, completed, flagged, pending,
         popped, push, unit_of,
     };
+    use crate::engine::vocabulary::operation::Operation;
 
     #[test]
     fn a_read_only_unit_settles_after_one_round_trip_before_its_departs_arrive() {
@@ -1307,10 +1307,10 @@ mod rounds {
 /// 等准入的阻塞弹出：键在本核、与在途的登记冲突时也交给协调者，授予时才弹出或入队等待者。
 mod admitted_blocking_pop {
     use crate::engine::Elements;
-    use crate::engine::operation::Operation;
     use crate::engine::testing::{
         Cores, EventKind, Recorder, blocking_pop, completed, flagged, pending, popped, unit_of,
     };
+    use crate::engine::vocabulary::operation::Operation;
 
     /// 只记下阻塞弹出与取消在 shard 上的事件种类。
     fn waiting_events(recorder: &Recorder) -> Vec<&'static str> {
@@ -1445,10 +1445,10 @@ mod admitted_blocking_pop {
 /// 句柄在完成之前析构：待定单元在每个阶段脱离句柄，待回复到齐时回收。
 mod abandon {
     use super::remote_list;
-    use crate::engine::operation::Operation;
     use crate::engine::testing::{
         Cores, MessageKind, blocking_pop, get, pending, pop, push, unit_of,
     };
+    use crate::engine::vocabulary::operation::Operation;
 
     #[test]
     fn while_admitting_with_parts_outstanding() {
@@ -1576,11 +1576,11 @@ mod wakers {
     use std::task::{Poll, Waker};
 
     use super::remote_list;
-    use crate::engine::operation::Operation;
     use crate::engine::testing::{
         Cores, MessageKind, Reentry, blocking_pop, completed, pending, poll, popped, push,
         reentering, unit_of,
     };
+    use crate::engine::vocabulary::operation::Operation;
     use crate::engine::{Elements, Engine};
 
     #[test]

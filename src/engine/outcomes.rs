@@ -5,9 +5,9 @@ use std::cell::RefMut;
 
 use bytes::Bytes;
 
-use super::operation::{Outcome, OwnedOutcomes, WrongType};
 use super::site::Site;
-use super::unit::{self, Operations};
+use super::vocabulary::operation::{Outcome, OwnedOutcomes, WrongType};
+use super::vocabulary::unit::{self, Operations};
 
 /// 单元各操作的结果，按调用顺序逐个取出；取法与操作不对应是调用方的缺陷，直接 panic。
 ///

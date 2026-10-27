@@ -4,7 +4,7 @@ use std::mem;
 
 use bytes::Bytes;
 
-use crate::engine::operation::WrongType;
+use crate::engine::vocabulary::operation::WrongType;
 
 /// `foldhash::fast` 为速度放弃了 HashDoS 抗性；键来自不可信的一方时换成
 /// `foldhash::quality::RandomState` 或 SipHash。
@@ -130,7 +130,7 @@ mod tests {
     use bytes::Bytes;
 
     use super::KeyValueStore;
-    use crate::engine::operation::WrongType;
+    use crate::engine::vocabulary::operation::WrongType;
 
     #[test]
     fn pop_front_drains_in_fifo_order_then_removes_key() {

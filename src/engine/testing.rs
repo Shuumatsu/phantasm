@@ -14,11 +14,11 @@ use std::thread;
 use bytes::Bytes;
 
 pub(crate) use super::observe::{Event, EventKind, Recorder};
-use super::operation::{BorrowedOperation, Operation};
-pub(crate) use super::routing::key_on;
 use super::site::ManualClock;
 pub(crate) use super::site::{MessageKind, Observed};
-pub(crate) use super::unit_address::UnitTag;
+use super::vocabulary::operation::{BorrowedOperation, Operation};
+pub(crate) use super::vocabulary::routing::key_on;
+pub(crate) use super::vocabulary::unit_address::UnitTag;
 use super::{BUCKET_BITS, Elements, Engine, Handle, Message, Outcomes, Submitted, Unit, WrongType};
 use crate::runtime::cores::CoreId;
 use crate::runtime::mailbox::InProcessNetwork;
@@ -78,7 +78,7 @@ impl Cores {
     }
 
     /// 投递 `from` 发往 `to` 的全部消息，按投递的次序返回它们的种类。
-    pub(crate) fn deliver_kinds(&self, from: usize, to: usize) -> Vec<MessageKind> {
+    pub(in crate::engine) fn deliver_kinds(&self, from: usize, to: usize) -> Vec<MessageKind> {
         std::iter::from_fn(|| Some(self.deliver(from, to)?.kind)).collect()
     }
 
@@ -91,7 +91,7 @@ impl Cores {
 
     /// 投递全部消息、扫描需要扫描的核，直到网络上没有消息，也没有核需要扫描。每次投递与扫描
     /// 之后检查接收方或扫描的核的 VLL 不变量。
-    pub(crate) fn settle(&self) {
+    pub(in crate::engine) fn settle(&self) {
         loop {
             self.deliver_all();
             let sweeping: Vec<&Engine> = self
