@@ -1,8 +1,10 @@
-//! 测试用的部署与观察手段。同一线程上的 N 个核共用一个进程内网络，每核一个 engine，消息由
-//! 测试逐条投递。句柄的完成以标志 waker 观察；重入 waker 检查 waker 是否在借用之外唤醒与析构。
+//! 测试用的部署与观察手段。同一线程上的 N 个核共用一个进程内网络，每核一个 engine 与一个手动的
+//! 物理时钟，消息由测试逐条投递。句柄的完成以标志 waker 观察；各 shard 上执行的事件由记录器按
+//! 执行的次序收下；重入 waker 检查 waker 是否在借用之外唤醒与析构。
 
 use std::cell::{Cell, RefCell};
 use std::future::Future;
+use std::mem;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -13,25 +15,49 @@ use std::thread;
 use bytes::Bytes;
 
 use super::operation::Operation;
+use super::site::UnitAddress;
 pub(crate) use super::site::{MessageKind, Observed, UnitTag};
 use super::{
-    AccessSet, Elements, Engine, Handle, Message, OperationSink, Outcomes, Submitted, Unit,
-    WrongType, shard_of,
+    AccessSet, Elements, Engine, Handle, Message, OperationSink, Outcomes, PhysicalClock,
+    Submitted, Unit, WrongType, shard_of,
 };
 use crate::runtime::cores::CoreId;
 use crate::runtime::mailbox::InProcessNetwork;
+use crate::vll::SortKey;
 
 /// 同一线程上模拟的一组核。
 pub(crate) struct Cores {
     network: Rc<InProcessNetwork<Message>>,
+    clocks: Box<[Rc<ManualClock>]>,
     engines: Box<[Engine]>,
 }
 
 impl Cores {
+    /// 各核的物理时钟都从 0 起，由测试拨动。
     pub(crate) fn new(count: usize) -> Self {
         let network = InProcessNetwork::new(count);
-        let engines = (0..count).map(|core| engine_on(&network, core)).collect();
-        Self { network, engines }
+        let clocks: Box<[Rc<ManualClock>]> = (0..count)
+            .map(|_| Rc::new(ManualClock::default()))
+            .collect();
+        let engines = clocks
+            .iter()
+            .enumerate()
+            .map(|(core, clock)| engine_with(&network, core, Rc::clone(clock)))
+            .collect();
+        Self {
+            network,
+            clocks,
+            engines,
+        }
+    }
+
+    /// 同 [`Self::new`]，各核的 VLL 有 `2^bucket_bits` 个桶：桶少时不同的键常常落进同一个桶。
+    pub(crate) fn with_bucket_bits(count: usize, bucket_bits: u32) -> Self {
+        let cores = Self::new(count);
+        for engine in &cores.engines {
+            engine.use_bucket_bits(bucket_bits);
+        }
+        cores
     }
 
     pub(crate) fn count(&self) -> usize {
@@ -40,6 +66,11 @@ impl Cores {
 
     pub(crate) fn engine(&self, core: usize) -> &Engine {
         &self.engines[core]
+    }
+
+    /// `core` 号核的物理时钟：拨动它决定这个核此后取的排序键。
+    pub(crate) fn clock(&self, core: usize) -> &ManualClock {
+        &self.clocks[core]
     }
 
     pub(crate) fn network(&self) -> &InProcessNetwork<Message> {
@@ -58,20 +89,76 @@ impl Cores {
         }
     }
 
+    /// 投递全部消息、扫描需要扫描的核，直到网络上没有消息，也没有核需要扫描；每一轮之后各核的
+    /// VLL 不变量都成立。
+    pub(crate) fn settle(&self) {
+        loop {
+            self.deliver_all();
+            self.check_invariants();
+            let sweeping: Vec<&Engine> = self
+                .engines
+                .iter()
+                .filter(|engine| engine.needs_sweep())
+                .collect();
+            if sweeping.is_empty() {
+                return;
+            }
+            for engine in sweeping {
+                engine.sweep();
+            }
+        }
+    }
+
     /// 落在 `shard` 号 shard 上的键，见 [`key_on`]。
     pub(crate) fn key_on(&self, shard: usize, name: &str) -> String {
         key_on(self.count(), shard, name)
     }
 
-    /// 网络上没有消息，每个核都没有待定单元与等待者。
+    /// 网络上没有消息，每个核的队列为空，也没有待定单元、等待者与登记。
     pub(crate) fn are_quiescent(&self) -> bool {
         self.network.is_empty() && self.engines.iter().all(Engine::is_quiescent)
     }
+
+    /// 每个核的 VLL 不变量都成立。
+    pub(crate) fn check_invariants(&self) {
+        for engine in &self.engines {
+            engine.check_invariants();
+        }
+    }
 }
 
-/// `network` 上 `core` 号核的 engine。
+/// `network` 上 `core` 号核的 engine，物理时钟从 0 起。
 pub(crate) fn engine_on(network: &Rc<InProcessNetwork<Message>>, core: usize) -> Engine {
-    Engine::with_mailbox(Rc::new(network.mailbox(CoreId::new(core))))
+    engine_with(network, core, Rc::new(ManualClock::default()))
+}
+
+/// `network` 上 `core` 号核的 engine，物理时钟取 `clock`。
+fn engine_with(
+    network: &Rc<InProcessNetwork<Message>>,
+    core: usize,
+    clock: Rc<ManualClock>,
+) -> Engine {
+    Engine::with_mailbox(Rc::new(network.mailbox(CoreId::new(core))), clock)
+}
+
+/// 测试拨动的物理时钟：读数只随 `set` 与 `advance` 改变。
+#[derive(Default)]
+pub(crate) struct ManualClock(Cell<u64>);
+
+impl ManualClock {
+    pub(crate) fn set(&self, micros: u64) {
+        self.0.set(micros);
+    }
+
+    pub(crate) fn advance(&self, micros: u64) {
+        self.0.set(self.0.get() + micros);
+    }
+}
+
+impl PhysicalClock for ManualClock {
+    fn micros(&self) -> u64 {
+        self.0.get()
+    }
 }
 
 /// 把 `from` 发往 `to` 的下一条消息交给 `to` 号核的 `engine`，返回投递之前看到的种类与单元；
@@ -116,6 +203,78 @@ impl Flag {
     pub(crate) fn take(&self) -> bool {
         self.0.swap(false, Ordering::Relaxed)
     }
+}
+
+/// engine 在 `shard` 上执行的一件事。
+#[derive(Debug)]
+pub(crate) struct Event {
+    pub(crate) shard: CoreId,
+    /// 事件所属的单元；本核当场执行、没有待定单元的单元为 `None`。
+    pub(crate) unit: Option<UnitTag>,
+    pub(crate) kind: EventKind,
+}
+
+#[derive(Debug)]
+pub(crate) enum EventKind {
+    /// 单元在这个 shard 上的部分在事件次序的这个位置执行，即它落在这个 shard 上的全部操作，
+    /// 其间不穿插别的事件；这个部分收尾引起的 `HandedOff` 紧随其后。只读的部分在每次授予时
+    /// 执行，最后一次的读算数；其余部分恰好执行一次。
+    Executed,
+    /// 多 shard 单元的部分以排序键 `key` 获得授予。
+    Granted { key: SortKey },
+    /// 多 shard 单元的部分以排序键 `key` 离开，释放它的锁。
+    Departed { key: SortKey },
+    /// 阻塞弹出当场弹出了元素，或者键不是列表；没有入队等待者。
+    Popped,
+    /// 阻塞弹出入队了等待者。
+    Enqueued,
+    /// 交接把 `element` 交给了这个单元的等待者。
+    HandedOff { element: Bytes },
+    /// 取消移出了这个单元还在等的等待者。
+    Cancelled,
+    /// 取消落空：这个单元的等待者已不在队列里。
+    CancelMissed,
+}
+
+thread_local! {
+    /// 装好的记录器收下的事件：本线程上的 engine 共用，次序就是执行的次序。
+    static EVENTS: RefCell<Option<Vec<Event>>> = const { RefCell::new(None) };
+}
+
+/// 本线程上的事件记录器：装好时开始记录，析构时卸下。
+pub(crate) struct Recorder(());
+
+impl Recorder {
+    pub(crate) fn install() -> Self {
+        let installed = EVENTS.replace(Some(Vec::new()));
+        assert!(installed.is_none(), "同一线程上至多装一个记录器");
+        Self(())
+    }
+
+    /// 取走此前记下的事件，按执行的次序。
+    pub(crate) fn take(&self) -> Vec<Event> {
+        EVENTS.with_borrow_mut(|events| mem::take(events.as_mut().expect("析构之前记录器一直装着")))
+    }
+}
+
+impl Drop for Recorder {
+    fn drop(&mut self) {
+        EVENTS.take();
+    }
+}
+
+/// 记下 `shard` 上执行的一件事；`unit` 是事件所属的单元，本核当场执行、没有待定单元的单元为
+/// `None`。没有装记录器时什么也不做。
+pub(in crate::engine) fn record(shard: CoreId, unit: Option<UnitAddress>, kind: EventKind) {
+    EVENTS.with_borrow_mut(|events| {
+        if let Some(events) = events {
+            events.push(Event {
+                shard,
+                unit: unit.map(UnitAddress::tag),
+                kind,
+            });
+        }
+    });
 }
 
 thread_local! {
@@ -206,13 +365,19 @@ pub(in crate::engine) fn flagged(handle: &mut Handle<'_>) -> Arc<Flag> {
     flag
 }
 
+/// 已经完成的句柄给出的结果。
+#[track_caller]
+pub(in crate::engine) fn completed<'e>(handle: &mut Handle<'e>) -> Outcomes<'e, 'static> {
+    let Poll::Ready(outcomes) = poll(handle, Waker::noop()) else {
+        panic!("句柄应当已经完成")
+    };
+    outcomes
+}
+
 /// 已经完成的阻塞弹出给出的元素。
 #[track_caller]
 pub(in crate::engine) fn popped(handle: &mut Handle<'_>) -> Option<Bytes> {
-    let Poll::Ready(mut outcomes) = poll(handle, Waker::noop()) else {
-        panic!("句柄应当已经完成")
-    };
-    outcomes.popped().unwrap()
+    completed(handle).popped().unwrap()
 }
 
 #[track_caller]
@@ -231,10 +396,19 @@ pub(in crate::engine) fn pending<'e>(submitted: Submitted<'e, '_>) -> Handle<'e>
     }
 }
 
-/// 给出句柄的阻塞弹出。键在本核时已入队等待者；键在远端时由所属的 shard 弹出或入队等待者。
+/// 给出句柄的阻塞弹出。键在本核并且当场准入时已入队等待者；否则由所属的 shard 在准入之后弹出
+/// 或入队等待者。
 #[track_caller]
 pub(in crate::engine) fn blocking_pop<'e>(engine: &'e Engine, key: &[u8]) -> Handle<'e> {
     pending(engine.pop_front_or_wait(key))
+}
+
+/// 把 `key` 设为 `value` 的操作。
+pub(in crate::engine) fn set_operation<'k>(key: &'k str, value: &'k [u8]) -> Operation<'k> {
+    Operation::Set {
+        key: key.as_bytes(),
+        value,
+    }
 }
 
 /// 同一列操作走两遍：先声明访问集，再记下到单元，与 redis 层相同。

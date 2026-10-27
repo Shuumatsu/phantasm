@@ -1,6 +1,19 @@
-//! 核间协议：协调者发出请求，参与者回以报告；每条消息都带着单元地址。
+//! 协调者与参与者之间的协议：协调者发出请求，参与者回以报告；每条消息都带着单元地址。
+//!
+//! | 请求 | 何时发出 | 参与者的报告 |
+//! |---|---|---|
+//! | `Execute` | 单 shard 单元不能当场准入 | 恰好一条 `Executed` |
+//! | `PopOrWait` | 阻塞弹出不能当场准入 | 恰好一条 `Pop` |
+//! | `Admit` | 多 shard 单元的每个部分 | 恰好一条 `Admission`；排队时日后再一条 `Granted` |
+//! | `Readmit` | 拒绝之后的新一轮 | 同 `Admit` |
+//! | `Proceed` | 锁点，含写的部分 | 交接的 `HandedOff` 之后恰好一条 `Executed` |
+//! | `Depart` | 锁点，只读的部分 | 不回复 |
+//! | `Cancel` | 取消等待者 | `Cancelled`，或者不回复 |
 //!
 //! 参与者先送出一个部分引起的交接，再回复这个部分的 `Executed`。
+//!
+//! 排队的登记获得授予时送出 `Granted`；登记随后被 `Readmit` 取代时，这条 `Granted` 先于那次
+//! `Readmit` 的 `Admission` 到达，协调者丢弃它。
 //!
 //! 取消落空只因交接已经结束了等待者，那次交接的 `HandedOff` 已经先发往协调者，所以落空的取消
 //! 不回复；发出 `Cancel` 之后协调者恰好收到 `HandedOff` 与 `Cancelled` 之一。
@@ -9,8 +22,11 @@ use bytes::Bytes;
 use smallvec::SmallVec;
 
 use super::unit_address::UnitAddress;
+#[cfg(test)]
+use super::unit_address::UnitTag;
 use crate::engine::operation::{OwnedOperation, OwnedOutcomes};
 use crate::engine::shard::{PopReply, WaiterId};
+use crate::vll::{RegistrationId, SortKey};
 
 /// 核间消息，内容只由 engine 解读，只含拥有的数据。
 pub struct Message(pub(super) Body);
@@ -28,11 +44,28 @@ pub(super) enum Body {
     Report { unit: UnitAddress, report: Report },
 }
 
+/// 单元落在一个 shard 上的操作，按调用顺序。
+pub(super) type Operations = SmallVec<[OwnedOperation; 1]>;
+
 pub(super) enum Request {
-    /// 单元落在参与者 shard 上的部分，按调用顺序；收到即执行全部操作，回以 `Executed`。
-    Execute(SmallVec<[OwnedOperation; 1]>),
-    /// 阻塞弹出：弹出，或者入队等待者，回以 `Pop`。
+    /// 单 shard 单元：当场准入时执行全部操作，否则排队、授予时执行；回以 `Executed`。
+    Execute(Operations),
+    /// 阻塞弹出：当场准入时弹出或入队等待者，否则排队、授予时这样做；回以 `Pop`。
     PopOrWait { key: Bytes },
+    /// 多 shard 单元的一个部分以 `key` 准入，回以 `Admission`。
+    Admit {
+        key: SortKey,
+        operations: Operations,
+    },
+    /// 新一轮：登记离开，同一个部分以 `key` 重新准入，回以 `Admission`。
+    Readmit {
+        registration: RegistrationId,
+        key: SortKey,
+    },
+    /// 锁点之后执行含写的部分，收尾，离开，回以 `Executed`。
+    Proceed(RegistrationId),
+    /// 锁点之后只读的部分离开，不回复：它的读已随授予带回。
+    Depart(RegistrationId),
     /// 取消等待者，生效时回以 `Cancelled`。
     Cancel(WaiterId),
 }
@@ -43,10 +76,32 @@ pub(super) enum Report {
     Executed(OwnedOutcomes),
     /// 阻塞弹出当场弹出了元素、键不是列表，或者入队了等待者。
     Pop(PopReply),
+    /// `Admit` 或 `Readmit` 的裁决。
+    Admission(Verdict),
+    /// 排队的登记获得授予。
+    Granted {
+        registration: RegistrationId,
+        reads: Option<OwnedOutcomes>,
+    },
     /// 等待者已取消。
     Cancelled,
     /// 交接给等待者的元素，参与者在交接时送出。
     HandedOff(Bytes),
+}
+
+/// 部分准入的裁决。`reads` 只在部分只读时为 `Some`：授予时执行的全部读的结果，按调用顺序。
+pub(super) enum Verdict {
+    Granted {
+        registration: RegistrationId,
+        reads: Option<OwnedOutcomes>,
+    },
+    /// 登记在排队，授予时再报告 `Granted`。
+    Waiting(RegistrationId),
+    /// 有排序键更大、已授予并且冲突的登记：交还部分的操作。
+    Rejected {
+        conflict: SortKey,
+        operations: Operations,
+    },
 }
 
 /// 测试看到的一条消息：种类与它所属的单元。
@@ -56,22 +111,26 @@ pub(crate) struct Observed {
     pub(crate) unit: UnitTag,
 }
 
+/// `Admission` 按裁决分为三种。
 #[cfg(test)]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum MessageKind {
     Execute,
     PopOrWait,
+    Admit,
+    Readmit,
+    Proceed,
+    Depart,
     Cancel,
     Executed,
     Pop,
+    AdmissionGranted,
+    AdmissionWaiting,
+    AdmissionRejected,
+    Granted,
     Cancelled,
     HandedOff,
 }
-
-/// 单元在协调者上的地址，测试只拿它比较身份。
-#[cfg(test)]
-#[derive(Debug, PartialEq, Eq, Hash)]
-pub(crate) struct UnitTag(UnitAddress);
 
 #[cfg(test)]
 impl Message {
@@ -81,6 +140,10 @@ impl Message {
                 let kind = match request {
                     Request::Execute(_) => MessageKind::Execute,
                     Request::PopOrWait { .. } => MessageKind::PopOrWait,
+                    Request::Admit { .. } => MessageKind::Admit,
+                    Request::Readmit { .. } => MessageKind::Readmit,
+                    Request::Proceed(_) => MessageKind::Proceed,
+                    Request::Depart(_) => MessageKind::Depart,
                     Request::Cancel(_) => MessageKind::Cancel,
                 };
                 (kind, unit)
@@ -89,6 +152,10 @@ impl Message {
                 let kind = match report {
                     Report::Executed(_) => MessageKind::Executed,
                     Report::Pop(_) => MessageKind::Pop,
+                    Report::Admission(Verdict::Granted { .. }) => MessageKind::AdmissionGranted,
+                    Report::Admission(Verdict::Waiting(_)) => MessageKind::AdmissionWaiting,
+                    Report::Admission(Verdict::Rejected { .. }) => MessageKind::AdmissionRejected,
+                    Report::Granted { .. } => MessageKind::Granted,
                     Report::Cancelled => MessageKind::Cancelled,
                     Report::HandedOff(_) => MessageKind::HandedOff,
                 };
@@ -97,7 +164,7 @@ impl Message {
         };
         Observed {
             kind,
-            unit: UnitTag(*unit),
+            unit: unit.tag(),
         }
     }
 }

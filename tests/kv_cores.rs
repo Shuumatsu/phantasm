@@ -2,10 +2,11 @@
 //! 由 `shard_of` 算出，测试据此把连接与键摆到需要的核上。
 
 use std::collections::HashSet;
+use std::fmt;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Barrier, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -49,7 +50,7 @@ fn key_on(shard: usize, name: &str) -> String {
         .expect("编号足够多时每个 shard 都有键")
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum Reply {
     Simple(String),
     Error(String),
@@ -58,6 +59,24 @@ enum Reply {
     Null,
     Array(Vec<Reply>),
     Map(Vec<(Reply, Reply)>),
+}
+
+/// 字符串按文本显示，断言失败时读得出值。
+impl fmt::Debug for Reply {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Simple(text) => formatter.debug_tuple("Simple").field(text).finish(),
+            Self::Error(text) => formatter.debug_tuple("Error").field(text).finish(),
+            Self::Integer(number) => formatter.debug_tuple("Integer").field(number).finish(),
+            Self::Bulk(bytes) => formatter
+                .debug_tuple("Bulk")
+                .field(&String::from_utf8_lossy(bytes))
+                .finish(),
+            Self::Null => formatter.write_str("Null"),
+            Self::Array(items) => formatter.debug_tuple("Array").field(items).finish(),
+            Self::Map(entries) => formatter.debug_tuple("Map").field(entries).finish(),
+        }
+    }
 }
 
 impl Reply {
@@ -152,6 +171,55 @@ impl Client {
     #[track_caller]
     fn expect_reply_to(&mut self, arguments: &[&str], expected: Reply) {
         assert_eq!(self.call(arguments), expected, "{arguments:?}");
+    }
+
+    /// `MSET`：`keys` 都设为 `value`。
+    #[track_caller]
+    fn set_all(&mut self, keys: &[String], value: &str) {
+        let mut arguments = vec!["MSET"];
+        for key in keys {
+            arguments.extend([key.as_str(), value]);
+        }
+        self.expect_reply_to(&arguments, ok());
+    }
+
+    /// `MGET` 读到的值，按 `keys` 的次序。
+    #[track_caller]
+    fn get_all(&mut self, keys: &[String]) -> Vec<Reply> {
+        let mut arguments = vec!["MGET"];
+        arguments.extend(keys.iter().map(String::as_str));
+        match self.call(&arguments) {
+            Reply::Array(values) => values,
+            other => panic!("MGET 回复数组：{other:?}"),
+        }
+    }
+
+    /// `DEL`：删除 `keys`，返回删除的个数。
+    #[track_caller]
+    fn delete_all(&mut self, keys: &[String]) -> i64 {
+        let mut arguments = vec!["DEL"];
+        arguments.extend(keys.iter().map(String::as_str));
+        match self.call(&arguments) {
+            Reply::Integer(deleted) => deleted,
+            other => panic!("DEL 回复整数：{other:?}"),
+        }
+    }
+
+    /// 以一条流水线发出 `MULTI`、`commands` 与 `EXEC`，返回 `EXEC` 回复里各条命令的结果。
+    #[track_caller]
+    fn transaction(&mut self, commands: &[&[&str]]) -> Vec<Reply> {
+        let mut pipeline = vec![&["MULTI"][..]];
+        pipeline.extend_from_slice(commands);
+        pipeline.push(&["EXEC"]);
+        self.send_pipeline(&pipeline);
+        self.expect(ok());
+        for _ in commands {
+            self.expect(Reply::Simple("QUEUED".to_owned()));
+        }
+        match self.read_reply() {
+            Reply::Array(results) => results,
+            other => panic!("EXEC 回复数组：{other:?}"),
+        }
     }
 
     fn read_line(&mut self) -> String {
@@ -489,26 +557,293 @@ fn multi_shard_commands_reply_in_call_order() {
     );
     client.expect_reply_to(&["DEL", k2, k0, &missing], Reply::Integer(2));
 
-    client.send_pipeline(&[
-        &["MULTI"],
-        &["SET", k1, "new"],
-        &["GET", k3],
-        &["GET", k1],
-        &["DEL", k1, k3, k0],
-        &["MGET", k0, k1, k2, k3],
-        &["EXEC"],
-    ]);
-    client.expect(ok());
-    for _ in 0..5 {
-        client.expect(Reply::Simple("QUEUED".to_owned()));
+    assert_eq!(
+        client.transaction(&[
+            &["SET", k1, "new"],
+            &["GET", k3],
+            &["GET", k1],
+            &["DEL", k1, k3, k0],
+            &["MGET", k0, k1, k2, k3],
+        ]),
+        [
+            ok(),
+            Reply::bulk("v3"),
+            Reply::bulk("new"),
+            Reply::Integer(2),
+            Reply::Array(vec![Reply::Null; CORES]),
+        ]
+    );
+}
+
+/// 写入者与读者在各自的线程上同时开始。写入者跑完各自的写入；读者在写入期间反复调用自己的闭包，
+/// 读到的累积在各自的 `T` 里，按读者的次序返回。
+fn read_while_writing<T: Default + Send>(
+    writers: Vec<impl FnOnce() + Send>,
+    readers: Vec<impl FnMut(&mut T) + Send>,
+) -> Vec<T> {
+    let start = Barrier::new(writers.len() + readers.len());
+    let writing = AtomicBool::new(true);
+    thread::scope(|scope| {
+        let (start, writing) = (&start, &writing);
+        let reading: Vec<_> = readers
+            .into_iter()
+            .map(|mut read| {
+                scope.spawn(move || {
+                    start.wait();
+                    let mut accumulated = T::default();
+                    while writing.load(Ordering::Relaxed) {
+                        read(&mut accumulated);
+                    }
+                    accumulated
+                })
+            })
+            .collect();
+        let writing_threads: Vec<_> = writers
+            .into_iter()
+            .map(|write| {
+                scope.spawn(move || {
+                    start.wait();
+                    write();
+                })
+            })
+            .collect();
+        // 写入线程失败时也先让读者停下：作用域要等读取线程结束才返回。
+        let written: Vec<_> = writing_threads
+            .into_iter()
+            .map(|writer| writer.join())
+            .collect();
+        writing.store(false, Ordering::Relaxed);
+        for outcome in written {
+            outcome.expect("写入线程");
+        }
+        reading
+            .into_iter()
+            .map(|reader| reader.join().expect("读取线程"))
+            .collect()
+    })
+}
+
+/// 读者与写入者并发的测试里，每个写入者的写入次数。
+const WRITES: usize = 1_000;
+
+/// 第 `writer` 个写入者第 `index` 次写入的值，各次写入的值互不相同。
+fn value_written(writer: usize, index: usize) -> String {
+    format!("{writer}:{index}")
+}
+
+/// 值出自哪个写入者的第几次写入，与 [`value_written`] 互逆。
+fn write_of(value: &[u8]) -> (usize, usize) {
+    let text = std::str::from_utf8(value).expect("写入的值是 UTF-8");
+    let (writer, index) = text.split_once(':').expect("写入的值带着写入者与序号");
+    (
+        writer.parse().expect("写入者是数字"),
+        index.parse().expect("序号是数字"),
+    )
+}
+
+#[test]
+fn multi_shard_sets_and_deletes_are_never_partially_visible() {
+    // 写入者与读者各占两个核，其中一个有部分落在本核，另一个的部分全在远端。写入者交替 MSET 与
+    // DEL，每个单元都整体写入或删除这两个键。
+    let keys = [key_on(1, "atomic:a"), key_on(2, "atomic:b")];
+    let writers = [0, 1]
+        .map(Client::connect_on)
+        .into_iter()
+        .enumerate()
+        .map(|(writer, mut client)| {
+            let keys = &keys;
+            move || {
+                for index in 0..WRITES {
+                    if index % 2 == 0 {
+                        client.set_all(keys, &value_written(writer, index));
+                        continue;
+                    }
+                    let deleted = client.delete_all(keys);
+                    assert!(
+                        matches!(deleted, 0 | 2),
+                        "跨 shard 的 DEL 原子：两个键同时存在或同时不存在，删除 0 个或 2 个，实际 {deleted} 个"
+                    );
+                }
+            }
+        })
+        .collect();
+    let readers = [2, 3]
+        .map(Client::connect_on)
+        .into_iter()
+        .map(|mut client| {
+            let keys = &keys;
+            move |observed: &mut usize| {
+                let values = client.get_all(keys);
+                assert_eq!(
+                    values[0], values[1],
+                    "多 shard 写入对读者原子：两个值出自同一次 MSET，或者两个键都不存在"
+                );
+                *observed += usize::from(values[0] != Reply::Null);
+            }
+        })
+        .collect();
+
+    let observed: usize = read_while_writing(writers, readers).into_iter().sum();
+    assert!(observed > 0, "读者读到过写入的值");
+}
+
+#[test]
+fn single_shard_reads_see_a_multi_shard_write_as_a_whole() {
+    // 写入者的核上有 `b`：锁点之后 `b` 先于 `a` 写入。读者在第三个核上，先读 `b` 再读 `a`，两条都是
+    // 远端的单 shard 单元：读 `a` 时，写下所读 `b` 的 MSET 要么已经写入 `a`，要么还持有 `a` 上的
+    // 登记，读排在它后面。
+    let keys = [key_on(1, "fastpath:a"), key_on(2, "fastpath:b")];
+    let [a, b] = [&keys[0], &keys[1]].map(String::as_str);
+    let keys = &keys;
+    let mut writer = Client::connect_on(2);
+    let write = move || {
+        for index in 0..WRITES {
+            writer.set_all(keys, &value_written(0, index));
+        }
+    };
+    let mut reader = Client::connect_on(0);
+    let read = move |observed: &mut usize| {
+        // 连接等前一个单元完成才处理下一条命令，读 `a` 的单元在读 `b` 的单元完成之后提交。
+        reader.send_pipeline(&[&["GET", b], &["GET", a]]);
+        let (read_b, read_a) = (reader.read_reply(), reader.read_reply());
+        let index = |value: &Reply| match value {
+            Reply::Bulk(value) => Some(write_of(value).1),
+            Reply::Null => None,
+            other => panic!("GET 回复字符串或 null：{other:?}"),
+        };
+        assert!(
+            index(&read_a) >= index(&read_b),
+            "多 shard 写入对单 shard 读原子：先读 b、再读 a，a 不早于 b 的那次写入：a {read_a:?}，b {read_b:?}"
+        );
+        *observed += usize::from(index(&read_b).is_some());
+    };
+
+    let observed: usize = read_while_writing(vec![write], vec![read])
+        .into_iter()
+        .sum();
+    assert!(observed > 0, "读者读到过写入的值");
+}
+
+#[test]
+fn concurrent_multi_shard_writes_take_effect_in_one_order() {
+    const ROUNDS: usize = 100;
+    // 每个 shard 一个键，每个写入者都有一个部分落在本核：本核的部分最先到达，各 shard 上写入到达
+    // 的次序因此互不相同。每轮各写入者同时发出一条 MSET。
+    let keys: Vec<String> = (0..CORES).map(|shard| key_on(shard, "ordered")).collect();
+    let mut writers = [1, 2, 3].map(Client::connect_on);
+    let mut checker = Client::connect();
+
+    for round in 0..ROUNDS {
+        let values: Vec<String> = (0..writers.len())
+            .map(|writer| value_written(writer, round))
+            .collect();
+        let start = Barrier::new(writers.len());
+        thread::scope(|scope| {
+            for (client, value) in writers.iter_mut().zip(&values) {
+                let (keys, start) = (&keys, &start);
+                scope.spawn(move || {
+                    start.wait();
+                    client.set_all(keys, value);
+                });
+            }
+        });
+
+        let read = checker.get_all(&keys);
+        assert!(
+            read.iter().all(|value| *value == read[0]),
+            "并发的多 shard 写入按同一个次序生效：第 {round} 轮之后各键的值出自同一次 MSET：{read:?}"
+        );
+        assert!(
+            values.iter().any(|value| read[0] == Reply::bulk(value)),
+            "各键的值是第 {round} 轮的某次写入：{read:?}"
+        );
     }
-    client.expect(Reply::Array(vec![
-        ok(),
-        Reply::bulk("v3"),
-        Reply::bulk("new"),
-        Reply::Integer(2),
-        Reply::Array(vec![Reply::Null; CORES]),
-    ]));
+}
+
+#[test]
+fn cross_shard_transactions_are_isolated_and_conserve_elements() {
+    // 两个字符串与一个列表各在一个 shard 上。读者的事务带着 LPOP：只读的部分与含写的部分在同一个
+    // 单元里。
+    let (a, b, list) = (
+        key_on(1, "isolated:a"),
+        key_on(2, "isolated:b"),
+        key_on(3, "isolated:list"),
+    );
+    let writers: Vec<_> = [2, 3]
+        .map(Client::connect_on)
+        .into_iter()
+        .enumerate()
+        .map(|(writer, mut client)| {
+            let (a, b, list) = (&a, &b, &list);
+            move || {
+                for index in 0..WRITES {
+                    let value = value_written(writer, index);
+                    let results = client.transaction(&[
+                        &["SET", a, &value],
+                        &["SET", b, &value],
+                        &["RPUSH", list, &value],
+                    ]);
+                    assert!(
+                        matches!(
+                            &results[..],
+                            [Reply::Simple(first), Reply::Simple(second), Reply::Integer(_)]
+                                if first == "OK" && second == "OK"
+                        ),
+                        "两个 SET 回复 OK，RPUSH 回复列表长度：{results:?}"
+                    );
+                }
+            }
+        })
+        .collect();
+    let writer_count = writers.len();
+    let readers = [0, 1]
+        .map(Client::connect_on)
+        .into_iter()
+        .map(|mut client| {
+            let (a, b, list) = (&a, &b, &list);
+            move |popped: &mut Vec<(usize, usize)>| {
+                let results = client.transaction(&[&["GET", a], &["GET", b], &["LPOP", list]]);
+                let [value, other, element] = &results[..] else {
+                    panic!("EXEC 回复三条命令的结果：{results:?}");
+                };
+                assert_eq!(
+                    value, other,
+                    "跨 shard 事务隔离：两个值出自同一个事务，或者两个键都不存在"
+                );
+                if let Reply::Bulk(element) = element {
+                    let pushed = write_of(element);
+                    let read = match value {
+                        Reply::Bulk(value) => Some(write_of(value)),
+                        _ => None,
+                    };
+                    // 推入元素的事务排在弹出它的事务之前，同一个写入者的事务按先后排列。
+                    assert!(
+                        read.is_some_and(|(writer, index)| writer != pushed.0 || index >= pushed.1),
+                        "跨 shard 事务可串行化：弹出元素的事务读到的值不早于推入它的事务：读到 {read:?}，弹出 {pushed:?}"
+                    );
+                    popped.push(pushed);
+                }
+            }
+        })
+        .collect();
+
+    let mut received: Vec<(usize, usize)> = read_while_writing(writers, readers)
+        .into_iter()
+        .flatten()
+        .collect();
+    assert!(!received.is_empty(), "读者的事务弹出过元素");
+    let mut drainer = Client::connect();
+    while let Reply::Bulk(element) = drainer.call(&["LPOP", &list]) {
+        received.push(write_of(&element));
+    }
+    received.sort_unstable();
+    let pushed: Vec<(usize, usize)> = (0..writer_count)
+        .flat_map(|writer| (0..WRITES).map(move |index| (writer, index)))
+        .collect();
+    assert_eq!(
+        received, pushed,
+        "每个元素恰好交出一次：被读者的事务弹出，或者留在列表里"
+    );
 }
 
 #[test]

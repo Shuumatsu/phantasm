@@ -505,7 +505,7 @@ mod tests {
     }
 
     #[test]
-    fn a_cross_shard_mget_replies_once_both_executed_reports_arrive() {
+    fn a_cross_shard_mget_replies_at_the_lock_point_before_its_departs_arrive() {
         let cores = Cores::new(3);
         let (one, two) = (cores.key_on(1, "one"), cores.key_on(2, "two"));
         assert_eq!(
@@ -524,14 +524,16 @@ mod tests {
         cores.deliver(0, 1);
         cores.deliver(0, 2);
         cores.deliver(1, 0);
-        assert!(!flag.is_set(), "还差 2 号 shard 的结果");
+        assert!(!flag.is_set(), "还差 2 号 shard 的授予");
         client.poll_pending(&mut pending, &flag);
         cores.deliver(2, 0);
-        assert!(flag.is_set());
+        assert!(flag.is_set(), "读随授予带回，只读的单元在锁点回复");
         assert_eq!(
             client.replied(&mut pending),
             b"*2\r\n$1\r\n1\r\n$1\r\n2\r\n"
         );
+        assert!(!cores.are_quiescent(), "单向的 Depart 还在路上");
+        cores.deliver_all();
         assert!(cores.are_quiescent());
     }
 

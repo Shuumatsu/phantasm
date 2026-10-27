@@ -18,6 +18,7 @@ pub mod net;
 pub mod redis;
 pub mod runtime;
 pub mod server;
+pub mod vll;
 
 #[cfg(test)]
 mod simulation;

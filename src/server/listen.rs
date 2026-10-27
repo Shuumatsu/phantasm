@@ -3,6 +3,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
+use std::time::Instant;
 
 use super::per_core::{self, CoreSetup};
 use crate::config::{ConfigError, ServerConfig};
@@ -89,6 +90,7 @@ impl Server {
                 .collect()
         };
         let config = Arc::new(config);
+        let epoch = Instant::now();
         let (exits, first_exit) = mpsc::channel();
         let mut threads = Vec::with_capacity(cores);
         let mut spawn_failure = None;
@@ -100,6 +102,7 @@ impl Server {
                 member,
                 listener,
                 mailbox,
+                epoch,
                 config: Arc::clone(&config),
             };
             let exits = exits.clone();

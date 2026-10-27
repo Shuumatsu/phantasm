@@ -29,4 +29,14 @@ impl UnitAddress {
     pub(super) fn generation(self) -> u32 {
         self.generation
     }
+
+    #[cfg(test)]
+    pub(in crate::engine) fn tag(self) -> UnitTag {
+        UnitTag(self)
+    }
 }
+
+/// 单元在协调者上的地址，测试只拿它比较身份。
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(crate) struct UnitTag(UnitAddress);

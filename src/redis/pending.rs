@@ -10,12 +10,14 @@ use bytes::Bytes;
 use super::reply::{ReplySink, write_blocking_pop};
 use super::unit::UnitReply;
 use crate::engine::Handle;
+#[cfg(test)]
+use crate::engine::testing::UnitTag;
 
 /// 挂起的单元连同它的回复形状。析构即放弃回复：阻塞弹出随之取消等待，其余结果丢弃。
 ///
 /// 阻塞弹出的等待因期限到达或对端关闭写方向而取消，只有第一次取消算数。回复在句柄完成时按结果
-/// 定下：取消先生效时，期限引起的回复 null，对端关闭引起的丢弃回复；shard 上当场的弹出或交接先于
-/// 取消时，回复弹出的元素（当场弹出时键不是列表则是类型错误），与取消的缘由无关。
+/// 定下：取消先生效时，期限引起的回复 null，对端关闭引起的丢弃回复；shard 上的弹出或交接先于
+/// 取消时，回复弹出的元素（弹出时键不是列表则是类型错误），与取消的缘由无关。
 #[must_use = "析构即放弃单元的回复"]
 pub struct Pending<'engine> {
     handle: Handle<'engine>,
@@ -79,6 +81,11 @@ impl<'engine> Pending<'engine> {
     /// 单元在等别的连接，可能一直等下去：阻塞弹出入队了等待者。其余单元的结果总会到齐。
     pub fn waits_for_other_connections(&self) -> bool {
         self.handle.is_waiter()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unit_tag(&self) -> UnitTag {
+        self.handle.unit_tag()
     }
 
     /// `None` 表示一直等；只有阻塞弹出带期限。

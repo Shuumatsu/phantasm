@@ -5,11 +5,12 @@ use std::io;
 use std::mem;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Instant;
 
 use super::RunError;
 use super::connection::{self, ConnectionPermits, ServerState};
 use crate::config::ServerConfig;
-use crate::engine::{Engine, Message};
+use crate::engine::{Engine, Message, MonotonicClock};
 use crate::net::TcpListener;
 use crate::runtime::EventLoop;
 use crate::runtime::cores::{CoreId, Member};
@@ -30,6 +31,8 @@ pub(super) struct CoreSetup {
     pub(super) listener: TcpListener,
     /// 单核部署没有邮箱。
     pub(super) mailbox: Option<CoreMailbox<Message>>,
+    /// 各核排序键的物理时间共用的起点。
+    pub(super) epoch: Instant,
     pub(super) config: Arc<ServerConfig>,
 }
 
@@ -40,6 +43,7 @@ pub(super) fn run(setup: CoreSetup) -> Result<Infallible, RunError> {
         member,
         listener,
         mailbox,
+        epoch,
         config,
     } = setup;
     let core = member.core();
@@ -55,7 +59,8 @@ pub(super) fn run(setup: CoreSetup) -> Result<Infallible, RunError> {
         None => (Engine::new(), None),
         Some(mailbox) => {
             let (mailbox, inbox) = mailbox.attach(&mut event_loop);
-            (Engine::with_mailbox(mailbox), Some(inbox))
+            let clock = Rc::new(MonotonicClock::new(epoch));
+            (Engine::with_mailbox(mailbox, clock), Some(inbox))
         }
     };
     let state = Rc::new(ServerState::new(
@@ -71,7 +76,8 @@ pub(super) fn run(setup: CoreSetup) -> Result<Infallible, RunError> {
     Err(RunError::Accept { core, source })
 }
 
-/// 收件任务把别的核的消息交给本核的 engine，接受循环为本核接受连接。
+/// 收件任务把别的核的消息交给本核的 engine，扫描任务扫描本 shard 的 VLL，接受循环为本核接受
+/// 连接。单核部署没有收件与扫描任务。
 async fn serve(
     listener: TcpListener,
     state: Rc<ServerState>,
@@ -81,6 +87,7 @@ async fn serve(
 ) -> io::Result<Infallible> {
     if let Some(inbox) = inbox {
         spawn(deliver_messages(Rc::clone(&state), inbox)).detach();
+        spawn(sweep_registrations(Rc::clone(&state))).detach();
     }
     accept_loop(listener, state, permits, client_ids).await
 }
@@ -100,6 +107,15 @@ async fn deliver_messages(state: Rc<ServerState>, mut inbox: Inbox<Message>) {
             }
         }
         inbox.ready().await;
+    }
+}
+
+/// 扫描任务：本 shard 需要扫描时，等这一轮其余的任务跑完再扫描一次，每轮至多一次。
+async fn sweep_registrations(state: Rc<ServerState>) {
+    loop {
+        state.engine().sweep_needed().await;
+        yield_now().await;
+        state.engine().sweep();
     }
 }
 

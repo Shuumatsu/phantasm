@@ -28,6 +28,7 @@ impl DeferredWakers {
         self.to_wake.extend(other.to_wake);
     }
 
+    #[cfg(test)]
     pub(in crate::engine) fn is_empty(&self) -> bool {
         self.to_drop.is_empty() && self.to_wake.is_empty()
     }
