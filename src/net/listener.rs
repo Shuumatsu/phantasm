@@ -25,6 +25,8 @@ impl TcpListener {
     fn open(address: SocketAddr, backlog: i32, share_port: bool) -> io::Result<Self> {
         let domain = Domain::for_address(address);
         let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+        // Linux 的新连接继承监听 socket 的 TCP_NODELAY。
+        socket.set_tcp_nodelay(true)?;
         socket.set_reuse_address(true)?;
         if share_port {
             socket.set_reuse_port(true)?;
@@ -68,6 +70,19 @@ mod tests {
             Err(error) => panic!("accept 失败：{error}"),
         })
         .count()
+    }
+
+    #[test]
+    fn accepted_connections_inherit_tcp_nodelay() {
+        for bind in [TcpListener::bind, TcpListener::bind_shared] {
+            for address in ["127.0.0.1:0", "[::1]:0"] {
+                let listener = bind(address.parse().unwrap(), 16).unwrap();
+                let _client = TcpStream::connect(listener.local_address()).unwrap();
+                let (connection, _) = listener.socket.accept().unwrap();
+
+                assert!(connection.tcp_nodelay().unwrap());
+            }
+        }
     }
 
     #[test]

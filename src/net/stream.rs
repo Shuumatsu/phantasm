@@ -28,10 +28,6 @@ impl TcpStream {
             .ok_or_else(|| io::Error::other("对端地址不是 IP 套接字地址"))
     }
 
-    pub fn disable_nagle(&self) -> io::Result<()> {
-        self.socket.set_tcp_nodelay(true)
-    }
-
     /// 同一时刻只能有一个接收端，否则数据会在两者之间随机分配。
     pub fn receiver(&self, unclaimed_buffer_threshold: usize) -> Receiver<'_> {
         Receiver::new(self, unclaimed_buffer_threshold)

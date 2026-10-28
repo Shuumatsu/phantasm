@@ -146,10 +146,6 @@ async fn accept_loop(
         };
 
         let client_id = client_ids.allocate();
-
-        if let Err(error) = stream.disable_nagle() {
-            tracing::warn!(client_id, %error, "无法关闭 Nagle");
-        }
         tracing::debug!(client_id, peer = ?stream.peer_address(), "接受连接");
 
         connection::serve(stream, permit, client_id, &state);
