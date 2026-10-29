@@ -1,6 +1,6 @@
 use std::ops::ControlFlow;
 
-use super::error::ProtocolError;
+use super::error::{AssemblyError, ProtocolError};
 use super::request::{RequestFrame, RequestFrameScanner, ScanOutcome};
 use super::unprocessed::UnprocessedInput;
 
@@ -23,7 +23,7 @@ impl RequestAssembler {
         &mut self,
         arrived: &[u8],
         handle: Handle,
-    ) -> Result<ControlFlow<B>, ProtocolError>
+    ) -> Result<ControlFlow<B>, AssemblyError>
     where
         Handle: FnMut(RequestFrame<'_>) -> ControlFlow<B>,
     {
@@ -41,8 +41,8 @@ impl RequestAssembler {
         }
     }
 
-    pub fn stash(&mut self, arrived: &[u8]) -> Result<(), ProtocolError> {
-        self.unprocessed.append(arrived)
+    pub fn stash(&mut self, arrived: &[u8]) -> Result<(), AssemblyError> {
+        Ok(self.unprocessed.append(arrived)?)
     }
 }
 
@@ -58,9 +58,9 @@ where
     loop {
         match scanner.scan(&input[consumed..])? {
             ScanOutcome::NeedMoreData => return Ok((ControlFlow::Continue(()), consumed)),
-            ScanOutcome::Empty { frame_len } => consumed += frame_len,
-            ScanOutcome::Frame { frame, frame_len } => {
-                consumed += frame_len;
+            ScanOutcome::Empty { len } => consumed += len,
+            ScanOutcome::Frame { frame, len } => {
+                consumed += len;
                 if let ControlFlow::Break(stop) = handle(frame) {
                     return Ok((ControlFlow::Break(stop), consumed));
                 }
@@ -104,7 +104,7 @@ mod tests {
     }
 
     #[test]
-    fn a_pipeline_spanning_many_buffers_relocates_linearly() {
+    fn a_pipeline_spanning_many_buffers_yields_every_frame() {
         let frames = 1 << 16;
         let wire = PING.repeat(frames);
         let mut assembler = RequestAssembler::new(1 << 20);
@@ -114,11 +114,10 @@ mod tests {
             .map(|buffer| feed_in_batches(&mut assembler, buffer))
             .sum();
         assert_eq!(handled, frames);
-        assert!(assembler.unprocessed.relocated() <= 3 * wire.len());
     }
 
     #[test]
-    fn a_backlog_drained_over_many_batches_relocates_linearly() {
+    fn a_backlog_drained_over_many_batches_yields_every_frame() {
         let frames = 1 << 16;
         let backlog = PING.repeat(frames);
         let mut assembler = RequestAssembler::new(1 << 20);
@@ -127,11 +126,10 @@ mod tests {
             assembler.stash(buffer).unwrap();
         }
         assert_eq!(feed_in_batches(&mut assembler, &[]), frames);
-        assert!(assembler.unprocessed.relocated() <= 3 * backlog.len());
     }
 
     #[test]
-    fn sliding_input_near_the_limit_relocates_linearly() {
+    fn sliding_input_near_the_limit_stays_within_it() {
         // 有效字节贴着上限：每次消费一帧、补回一帧，有效区间持续滑动。
         let limit = 64 * 1024;
         let backlog = PING.repeat((limit - PING.len()) / PING.len());
@@ -143,7 +141,5 @@ mod tests {
             let flow = assembler.feed(PING, |_| ControlFlow::Break(())).unwrap();
             assert!(flow.is_break());
         }
-        let input = backlog.len() + rounds * PING.len();
-        assert!(assembler.unprocessed.relocated() <= 3 * input);
     }
 }

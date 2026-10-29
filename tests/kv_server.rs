@@ -1,3 +1,5 @@
+mod common;
+
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::process::Command;
@@ -104,13 +106,9 @@ fn encode_popped(key: &[u8], element: &[u8]) -> Vec<u8> {
 }
 
 fn encode_request(arguments: &[&[u8]]) -> Vec<u8> {
-    let mut encoded = format!("*{}\r\n", arguments.len()).into_bytes();
-    for argument in arguments {
-        encoded.extend_from_slice(format!("${}\r\n", argument.len()).as_bytes());
-        encoded.extend_from_slice(argument);
-        encoded.extend_from_slice(b"\r\n");
-    }
-    encoded
+    let mut wire = Vec::new();
+    common::encode_request(&mut wire, arguments);
+    wire
 }
 
 #[test]

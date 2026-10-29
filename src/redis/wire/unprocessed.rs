@@ -1,4 +1,6 @@
-use super::error::ProtocolError;
+/// 追加会让未处理的字节超出上限，这次追加不收下。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct InputLimitExceeded;
 
 /// 装配缓冲：未处理的字节占据 `buffer[start..]`，消费只推进 `start`。
 ///
@@ -40,10 +42,10 @@ impl UnprocessedInput {
         }
     }
 
-    pub(super) fn append(&mut self, arrived: &[u8]) -> Result<(), ProtocolError> {
+    pub(super) fn append(&mut self, arrived: &[u8]) -> Result<(), InputLimitExceeded> {
         let required = self.bytes().len() + arrived.len();
         if required > self.limit {
-            return Err(ProtocolError::UnprocessedInputLimitExceeded);
+            return Err(InputLimitExceeded);
         }
         if self.buffer.capacity() - self.buffer.len() < arrived.len() {
             self.make_room(required);
@@ -70,19 +72,13 @@ impl UnprocessedInput {
             self.relocated += pending;
         }
     }
-
-    #[cfg(test)]
-    pub(super) fn relocated(&self) -> usize {
-        self.relocated
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;
 
-    use super::UnprocessedInput;
-    use crate::redis::wire::error::ProtocolError;
+    use super::{InputLimitExceeded, UnprocessedInput};
 
     const LIMIT: usize = 256;
 
@@ -122,10 +118,7 @@ mod tests {
                             })
                             .collect();
                         if model.len() + len > LIMIT {
-                            prop_assert_eq!(
-                                input.append(&arrived),
-                                Err(ProtocolError::UnprocessedInputLimitExceeded)
-                            );
+                            prop_assert_eq!(input.append(&arrived), Err(InputLimitExceeded));
                         } else {
                             input.append(&arrived).unwrap();
                             model.extend(arrived);

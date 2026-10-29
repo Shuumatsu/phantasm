@@ -1,6 +1,8 @@
 //! 多核部署的 TCP 集成测试。连接所在的核是 `HELLO` 给出的客户端编号对核数取模，键所在的 shard
 //! 由 `shard_of` 算出，测试据此把连接与键摆到需要的核上。
 
+mod common;
+
 use std::collections::HashSet;
 use std::fmt;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -294,10 +296,7 @@ fn ok() -> Reply {
 fn encode(commands: &[&[&str]]) -> Vec<u8> {
     let mut wire = Vec::new();
     for arguments in commands {
-        wire.extend(format!("*{}\r\n", arguments.len()).bytes());
-        for argument in *arguments {
-            wire.extend(format!("${}\r\n{argument}\r\n", argument.len()).bytes());
-        }
+        common::encode_request(&mut wire, arguments);
     }
     wire
 }

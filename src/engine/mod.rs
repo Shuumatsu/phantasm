@@ -49,8 +49,8 @@
 //! 2. [`Unit`] 与 `Operations`（含它的 `IntoIter`）在生产构建里的全部方法，[`Outcomes`] 取结果的
 //!    `next` 与 `execute`，`Shard::execute`、`Site::execute` 与 `admits_locally` 的
 //!    `inline(always)`：操作留在寄存器里，原因见 `Operations` 的文档。
-//! 3. protocol 层 `redis::unit::issue` 与 `redis::execute::reply_or_pend` 的 `inline(always)`：
-//!    单元与它的结果在命令的处理里就地取用。
+//! 3. protocol 层把命令记到单元、按单元结果编码回复的函数的 `inline(always)`：单元与它的结果在
+//!    命令的处理里就地取用。
 //!
 //! 它们守住的数字：`benches/kv_load.rs`，单核，随机键，一条连接，三轮取中位数。
 //!

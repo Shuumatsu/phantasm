@@ -272,21 +272,20 @@ impl Outbox {
 impl ReplySink for Outbox {
     // 内联进编码回复的调用方，编码时取用的单元结果不必经内存交给另一个函数。
     #[inline(always)]
-    fn reply<R>(&self, encode: impl FnOnce(&mut ResponseEncoder<'_>) -> R) -> R {
-        let (result, written) = {
+    fn reply(&self, encode: impl FnOnce(&mut ResponseEncoder<'_>)) {
+        let written = {
             let mut state = self.state.borrow_mut();
             let before = state.pending.len();
-            let result = encode(&mut ResponseEncoder::new(&mut state.pending));
+            encode(&mut ResponseEncoder::new(&mut state.pending));
             if state.phase == Phase::Aborted {
                 state.pending.truncate(before);
-                return result;
+                return;
             }
             state.open = self.watermarks.next_open(state.open, state.buffered());
-            (result, state.pending.len() - before)
+            state.pending.len() - before
         };
 
         self.core.charge(written);
-        result
     }
 }
 

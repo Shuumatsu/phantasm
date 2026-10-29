@@ -16,7 +16,8 @@ use crate::engine::testing::{Cores, Recorder};
 use crate::redis::testing::{Replies, encode_request};
 use crate::redis::wire::RequestAssembler;
 use crate::redis::{
-    Handled, Pending, ReplyDropped, Session, TransactionQueueLimits, handle_request,
+    BlockingTimeout, Completion, Handled, PendingReply, Session, TransactionQueueLimits,
+    handle_request,
 };
 use crate::runtime::testing::Flag;
 
@@ -68,7 +69,7 @@ struct Live<'e> {
     session: Session,
     assembler: RequestAssembler,
     output: Replies,
-    pending: Option<Pending<'e>>,
+    pending: Option<PendingReply<'e>>,
     /// 挂起的阻塞弹出已经取消过：期限到达，或者对端关闭了写方向。
     cancelled: bool,
     /// 对端已经关闭写方向：此后不再有新的请求。
@@ -105,7 +106,7 @@ impl Live<'_> {
             && self
                 .pending
                 .as_ref()
-                .is_some_and(|pending| pending.deadline().is_some())
+                .is_some_and(|pending| matches!(pending.timeout(), Some(BlockingTimeout::After(_))))
     }
 
     /// 读取任务结束：暂存的请求不再处理，也就没有回复。
@@ -357,7 +358,7 @@ impl<'e> Simulation<'e> {
                     cores.check_invariants();
                     match handled {
                         Handled::Replied => ControlFlow::Continue(()),
-                        Handled::Pending(pending) => ControlFlow::Break(pending),
+                        Handled::Awaiting(pending) => ControlFlow::Break(pending),
                     }
                 })
                 .expect("生成的请求都合法");
@@ -386,8 +387,8 @@ impl<'e> Simulation<'e> {
             Poll::Ready(completed) => {
                 live.pending = None;
                 match completed {
-                    Ok(()) => Polled::Replied,
-                    Err(ReplyDropped) => {
+                    Completion::Replied => Polled::Replied,
+                    Completion::ReplyDropped => {
                         assert!(live.peer_closed, "只有对端关闭写方向之后回复才会丢弃");
                         live.stop_reading();
                         Polled::ReplyDropped

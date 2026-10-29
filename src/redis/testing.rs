@@ -4,7 +4,7 @@ use std::cell::RefCell;
 
 use bytes::BytesMut;
 
-use super::reply::ReplySink;
+use super::sink::ReplySink;
 use super::wire::ResponseEncoder;
 
 /// 把 `arguments` 编码成一帧 RESP 请求，接在 `wire` 后面。
@@ -30,7 +30,7 @@ impl Replies {
 }
 
 impl ReplySink for Replies {
-    fn reply<R>(&self, encode: impl FnOnce(&mut ResponseEncoder<'_>) -> R) -> R {
-        encode(&mut ResponseEncoder::new(&mut self.0.borrow_mut()))
+    fn reply(&self, encode: impl FnOnce(&mut ResponseEncoder<'_>)) {
+        encode(&mut ResponseEncoder::new(&mut self.0.borrow_mut()));
     }
 }

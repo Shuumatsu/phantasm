@@ -1,18 +1,10 @@
+mod common;
+
 use std::convert::Infallible;
 use std::ops::ControlFlow;
 
 use phantasm::redis::wire::{MAX_BULK_LENGTH, RequestAssembler};
 use proptest::prelude::*;
-
-fn encode_request(arguments: &[Vec<u8>]) -> Vec<u8> {
-    let mut encoded = format!("*{}\r\n", arguments.len()).into_bytes();
-    for argument in arguments {
-        encoded.extend_from_slice(format!("${}\r\n", argument.len()).as_bytes());
-        encoded.extend_from_slice(argument);
-        encoded.extend_from_slice(b"\r\n");
-    }
-    encoded
-}
 
 fn assemble_in_chunks(bytes: &[u8], chunk_sizes: &[usize]) -> Result<Vec<Vec<Vec<u8>>>, String> {
     let mut assembler = RequestAssembler::new(MAX_BULK_LENGTH + 1024);
@@ -52,7 +44,7 @@ proptest! {
     ) {
         let mut wire = Vec::new();
         for command in &commands {
-            wire.extend(encode_request(command));
+            common::encode_request(&mut wire, command);
         }
 
         let assembled = assemble_in_chunks(&wire, &chunk_sizes)
@@ -62,6 +54,23 @@ proptest! {
         // 一次性喂入走快路径，分块喂入走拼接路径。
         let all_at_once = assemble_in_chunks(&wire, &[wire.len().max(1)]).unwrap();
         prop_assert_eq!(assembled, all_at_once);
+    }
+
+    #[test]
+    fn bulk_bodies_spanning_many_chunks_assemble_intact(
+        commands in prop::collection::vec(
+            prop::collection::vec(prop::collection::vec(any::<u8>(), 200..600), 1..4),
+            1..4,
+        ),
+    ) {
+        let mut wire = Vec::new();
+        for command in &commands {
+            common::encode_request(&mut wire, command);
+        }
+
+        // 7 字节一块：每个 bulk 体都跨越几十次喂入，跳过 bulk 体的进度在调用之间延续。
+        let assembled = assemble_in_chunks(&wire, &[7]).expect("合法编码不该产生协议错误");
+        prop_assert_eq!(assembled, commands);
     }
 
     #[test]
@@ -78,7 +87,8 @@ proptest! {
         corruption_at in any::<prop::sample::Index>(),
         corruption_byte in any::<u8>(),
     ) {
-        let mut wire = encode_request(&command);
+        let mut wire = Vec::new();
+        common::encode_request(&mut wire, &command);
         if !wire.is_empty() {
             let index = corruption_at.index(wire.len());
             wire[index] = corruption_byte;

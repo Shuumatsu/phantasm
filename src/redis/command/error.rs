@@ -1,8 +1,8 @@
-use crate::redis::ErrorReply;
+use crate::redis::wire::ErrorReply;
 
-/// 可恢复：回一条错误后连接照常使用。致命错误是 [`ProtocolError`](crate::redis::wire::ProtocolError)。
+/// 可恢复：回一条错误后连接照常使用。致命错误是 [`AssemblyError`](crate::redis::wire::AssemblyError)。
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum ParseError {
+pub(in crate::redis) enum ParseError {
     #[error("unknown command '{name}'")]
     UnknownCommand { name: String },
 
@@ -32,13 +32,13 @@ impl ErrorReply for ParseError {
 }
 
 impl ParseError {
-    pub fn unknown_command(name: &[u8]) -> Self {
+    pub(in crate::redis) fn unknown_command(name: &[u8]) -> Self {
         Self::UnknownCommand {
             name: render_untrusted_bytes(name),
         }
     }
 
-    pub fn unsupported_hello_option(option: &[u8]) -> Self {
+    pub(in crate::redis) fn unsupported_hello_option(option: &[u8]) -> Self {
         Self::UnsupportedHelloOption {
             option: render_untrusted_bytes(option),
         }

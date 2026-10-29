@@ -1,5 +1,5 @@
-use super::command::{Borrowed, Command, Owned};
-use super::reply::ErrorReply;
+use super::command::{BorrowedCommand, OwnedCommand};
+use super::wire::ErrorReply;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TransactionQueueLimits {
@@ -17,7 +17,7 @@ impl Default for TransactionQueueLimits {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum TransactionError {
+pub(in crate::redis) enum TransactionError {
     #[error("{command} without MULTI")]
     NotInTransaction { command: &'static str },
 
@@ -43,83 +43,80 @@ impl ErrorReply for TransactionError {
 #[derive(Debug)]
 pub struct Session {
     client_id: u64,
-    transaction_queue_limits: TransactionQueueLimits,
-    transaction: Option<TransactionQueue>,
+    limits: TransactionQueueLimits,
+    transaction: Option<Transaction>,
 }
 
+/// 打开的事务：排队的命令与它们的字节数。
 #[derive(Debug)]
-pub struct TransactionQueue {
-    commands: Vec<Command<Owned>>,
+struct Transaction {
+    commands: Vec<OwnedCommand>,
     queued_bytes: usize,
-    limits: TransactionQueueLimits,
-    poisoned: bool,
+    aborted: bool,
 }
 
 impl Session {
-    pub fn new(client_id: u64, transaction_queue_limits: TransactionQueueLimits) -> Self {
+    pub fn new(client_id: u64, limits: TransactionQueueLimits) -> Self {
         Self {
             client_id,
-            transaction_queue_limits,
+            limits,
             transaction: None,
         }
     }
 
-    pub fn client_id(&self) -> u64 {
+    pub(super) fn client_id(&self) -> u64 {
         self.client_id
     }
 
-    pub fn transaction(&mut self) -> Option<&mut TransactionQueue> {
-        self.transaction.as_mut()
-    }
-
-    pub fn begin_transaction(&mut self) -> Result<(), TransactionError> {
+    pub(super) fn multi(&mut self) -> Result<(), TransactionError> {
         if self.transaction.is_some() {
             return Err(TransactionError::Nested);
         }
-        self.transaction = Some(TransactionQueue {
+        self.transaction = Some(Transaction {
             commands: Vec::new(),
             queued_bytes: 0,
-            limits: self.transaction_queue_limits,
-            poisoned: false,
+            aborted: false,
         });
         Ok(())
     }
 
-    pub fn commit_transaction(&mut self) -> Result<Vec<Command<Owned>>, TransactionError> {
+    pub(super) fn exec(&mut self) -> Result<Vec<OwnedCommand>, TransactionError> {
         match self.transaction.take() {
             None => Err(TransactionError::NotInTransaction { command: "EXEC" }),
-            Some(TransactionQueue { poisoned: true, .. }) => Err(TransactionError::Aborted),
-            Some(TransactionQueue { commands, .. }) => Ok(commands),
+            Some(Transaction { aborted: true, .. }) => Err(TransactionError::Aborted),
+            Some(Transaction { commands, .. }) => Ok(commands),
         }
     }
 
-    pub fn discard_transaction(&mut self) -> Result<(), TransactionError> {
+    pub(super) fn discard(&mut self) -> Result<(), TransactionError> {
         match self.transaction.take() {
             None => Err(TransactionError::NotInTransaction { command: "DISCARD" }),
             Some(_) => Ok(()),
         }
     }
-}
 
-impl TransactionQueue {
-    /// 超限时毒化整个事务：截断执行比整体拒绝危险得多。
-    pub fn push(&mut self, command: Command<Borrowed<'_>>) -> Result<(), TransactionError> {
+    /// 事务打开时把命令排进去：超限时拒绝这一条。`None` 表示没有打开的事务。
+    pub(super) fn enqueue(
+        &mut self,
+        command: BorrowedCommand<'_>,
+    ) -> Option<Result<(), TransactionError>> {
+        let transaction = self.transaction.as_mut()?;
         let size = command.payload_len();
-        if self.commands.len() >= self.limits.commands
-            || self.queued_bytes + size > self.limits.bytes
+        if transaction.commands.len() >= self.limits.commands
+            || transaction.queued_bytes + size > self.limits.bytes
         {
-            self.poison();
-            return Err(TransactionError::QueueFull);
+            return Some(Err(TransactionError::QueueFull));
         }
-
-        self.commands.push(command.into_owned());
-        self.queued_bytes += size;
-        Ok(())
+        transaction.commands.push(command.into_owned());
+        transaction.queued_bytes += size;
+        Some(Ok(()))
     }
 
-    /// 排队期间有命令被拒时，`EXEC` 必须整体拒绝（Redis 语义）。
-    pub fn poison(&mut self) {
-        self.poisoned = true;
+    /// 排队期间有命令被拒：`EXEC` 整体拒绝（Redis 的 EXECABORT 语义）。没有打开的事务时什么也不做。
+    pub(super) fn command_rejected(&mut self) {
+        if let Some(transaction) = &mut self.transaction {
+            transaction.aborted = true;
+        }
     }
 }
 
@@ -129,7 +126,7 @@ mod tests {
     use crate::redis::command::Command;
 
     #[test]
-    fn the_byte_limit_also_poisons() {
+    fn a_rejected_command_is_not_queued() {
         let mut session = Session::new(
             1,
             TransactionQueueLimits {
@@ -137,13 +134,14 @@ mod tests {
                 ..TransactionQueueLimits::default()
             },
         );
-        session.begin_transaction().unwrap();
+        session.multi().unwrap();
         assert_eq!(
-            session.transaction().unwrap().push(Command::Set {
+            session.enqueue(Command::Set {
                 key: b"key",
                 value: b"a-long-enough-value",
             }),
-            Err(TransactionError::QueueFull)
+            Some(Err(TransactionError::QueueFull))
         );
+        assert_eq!(session.exec(), Ok(Vec::new()), "超限的命令不排进事务");
     }
 }

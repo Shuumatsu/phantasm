@@ -2,17 +2,13 @@
 
 mod assembler;
 mod error;
-mod integer;
 mod request;
 mod response;
 mod unprocessed;
 
 pub use assembler::RequestAssembler;
-pub use error::ProtocolError;
+pub use error::{AssemblyError, ProtocolError};
 pub use request::{MAX_BULK_LENGTH, RequestFrame};
-pub use response::ResponseEncoder;
+pub use response::{ErrorReply, ResponseEncoder};
 
-/// 连接上不记录协议版本：客户端须先发 `HELLO 3`，否则会收到读不懂的 RESP3 回复。
-pub const SUPPORTED_PROTOCOL_VERSION: i64 = 3;
-
-pub(crate) const CRLF: &[u8; 2] = b"\r\n";
+const CRLF: &[u8; 2] = b"\r\n";

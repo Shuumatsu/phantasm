@@ -1,14 +1,15 @@
 mod command;
 mod execute;
 mod pending;
-mod reply;
 mod session;
+mod shape;
+mod sink;
 #[cfg(test)]
 pub(crate) mod testing;
-mod unit;
 pub mod wire;
 
+pub use command::BlockingTimeout;
 pub use execute::{Handled, handle_request};
-pub use pending::{Pending, ReplyDropped};
-pub use reply::{ErrorReply, ReplySink, write_error};
+pub use pending::{Completion, PendingReply};
 pub use session::{Session, TransactionQueueLimits};
+pub use sink::{ReplySink, write_error};

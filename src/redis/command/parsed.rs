@@ -1,12 +1,10 @@
-use std::fmt;
-use std::marker::PhantomData;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 
 use super::error::ParseError;
 use super::name::CommandName;
-use crate::redis::wire::SUPPORTED_PROTOCOL_VERSION;
+use crate::redis::wire::ResponseEncoder;
 
 type Arguments<'a> = &'a [&'a [u8]];
 
@@ -28,78 +26,63 @@ impl BlockingTimeout {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Request<'frame> {
+pub(in crate::redis) enum Request<'frame> {
     Transaction(TransactionControl),
-    Command(Command<Borrowed<'frame>>),
+    Command(BorrowedCommand<'frame>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TransactionControl {
+pub(in crate::redis) enum TransactionControl {
     Begin,
     Commit,
     Discard,
 }
 
-pub trait Storage {
-    type Bytes: AsRef<[u8]> + fmt::Debug + Clone + Eq;
-    type List: AsRef<[Self::Bytes]> + fmt::Debug + Clone + Eq;
-}
-
+/// 解析出的命令。`B` 是单个参数的持有方式，`L` 是参数列表的持有方式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Borrowed<'frame>(PhantomData<&'frame [u8]>);
-
-impl<'frame> Storage for Borrowed<'frame> {
-    type Bytes = &'frame [u8];
-    type List = &'frame [&'frame [u8]];
-}
-
-/// 排进事务的命令要活到 `EXEC`，那时请求帧早已归还。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Owned {}
-
-impl Storage for Owned {
-    type Bytes = Bytes;
-    type List = Box<[Bytes]>;
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Command<S: Storage> {
+pub(in crate::redis) enum Command<B, L> {
     Get {
-        key: S::Bytes,
+        key: B,
     },
     Set {
-        key: S::Bytes,
-        value: S::Bytes,
+        key: B,
+        value: B,
     },
     GetMany {
-        keys: S::List,
+        keys: L,
     },
     /// 扁平的 `key, value, key, value…`，长度保证为正偶数。
     SetMany {
-        pairs: S::List,
+        pairs: L,
     },
     Delete {
-        keys: S::List,
+        keys: L,
     },
     PushBack {
-        key: S::Bytes,
-        elements: S::List,
+        key: B,
+        elements: L,
     },
     PopFront {
-        key: S::Bytes,
+        key: B,
     },
     PopFrontBlocking {
-        key: S::Bytes,
+        key: B,
         timeout: BlockingTimeout,
     },
     Ping {
-        message: Option<S::Bytes>,
+        message: Option<B>,
     },
     Hello,
 }
 
-impl<S: Storage> Command<S> {
-    pub fn payload_len(&self) -> usize {
+/// 借自请求帧的命令。
+pub(in crate::redis) type BorrowedCommand<'frame> = Command<&'frame [u8], &'frame [&'frame [u8]]>;
+
+/// 排进事务的命令要活到 `EXEC`，那时请求帧早已归还。
+pub(in crate::redis) type OwnedCommand = Command<Bytes, Box<[Bytes]>>;
+
+impl<B: AsRef<[u8]>, L: AsRef<[B]>> Command<B, L> {
+    pub(in crate::redis) fn payload_len(&self) -> usize {
         fn total<B: AsRef<[u8]>>(items: &[B]) -> usize {
             items.iter().map(|item| item.as_ref().len()).sum()
         }
@@ -115,25 +98,10 @@ impl<S: Storage> Command<S> {
             Self::Hello => 0,
         }
     }
-
-    /// 命令记到单元上的操作数，与 `redis::unit::issue` 记下的一一对应；`PING` 与 `HELLO` 不记
-    /// 操作。
-    pub fn operation_count(&self) -> usize {
-        match self {
-            Self::Get { .. }
-            | Self::Set { .. }
-            | Self::PushBack { .. }
-            | Self::PopFront { .. }
-            | Self::PopFrontBlocking { .. } => 1,
-            Self::GetMany { keys } | Self::Delete { keys } => keys.as_ref().len(),
-            Self::SetMany { pairs } => pairs.as_ref().len() / 2,
-            Self::Ping { .. } | Self::Hello => 0,
-        }
-    }
 }
 
-impl Command<Borrowed<'_>> {
-    pub fn into_owned(self) -> Command<Owned> {
+impl BorrowedCommand<'_> {
+    pub(in crate::redis) fn into_owned(self) -> OwnedCommand {
         let bytes = Bytes::copy_from_slice;
         let list =
             |items: &[&[u8]]| -> Box<[Bytes]> { items.iter().map(|item| bytes(item)).collect() };
@@ -163,7 +131,7 @@ impl Command<Borrowed<'_>> {
     }
 }
 
-pub fn parse_request<'frame>(
+pub(in crate::redis) fn parse_request<'frame>(
     name: &[u8],
     arguments: Arguments<'frame>,
 ) -> Result<Request<'frame>, ParseError> {
@@ -294,7 +262,8 @@ fn parse_blocking_timeout(text: &[u8]) -> Result<BlockingTimeout, ParseError> {
 /// 只认规范十进制写法，其余一律 `NOPROTO`；Redis 对非整数回 `ERR`，此处有意简化。
 fn check_protocol_version(text: &[u8]) -> Result<(), ParseError> {
     let mut canonical = itoa::Buffer::new();
-    if text != canonical.format(SUPPORTED_PROTOCOL_VERSION).as_bytes() {
+    let canonical = canonical.format(ResponseEncoder::PROTOCOL_VERSION);
+    if text != canonical.as_bytes() {
         return Err(ParseError::UnsupportedProtocolVersion);
     }
     Ok(())
@@ -307,7 +276,7 @@ mod tests {
     use rstest::rstest;
 
     use super::{BlockingTimeout, Command, ParseError, Request, parse_request};
-    use crate::redis::ErrorReply;
+    use crate::redis::wire::ErrorReply;
 
     fn words(request: &str) -> Vec<&[u8]> {
         request.split_whitespace().map(str::as_bytes).collect()

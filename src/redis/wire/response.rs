@@ -1,6 +1,15 @@
+use std::fmt;
+use std::fmt::Write;
+
 use bytes::{BufMut, BytesMut};
 
 use super::CRLF;
+
+/// 写成 `-<code> <message>\r\n` 的错误：`message` 取 [`fmt::Display`]，措辞与 Redis 一致，有些客户端会匹配
+/// 错误字符串。
+pub trait ErrorReply: fmt::Display {
+    fn code(&self) -> &'static str;
+}
 
 /// 编码恰好一个顶层 RESP3 值；容器先写头、再写元素。
 ///
@@ -8,17 +17,17 @@ use super::CRLF;
 /// 顶层值多于一个、容器元素数不符、`Drop` 时响应不完整都立即 panic。
 pub struct ResponseEncoder<'output> {
     output: &'output mut BytesMut,
-    #[cfg(debug_assertions)]
-    /// 每层容器还差的元素数，栈底是顶层；空栈表示响应已完整。
-    elements_still_expected: Vec<usize>,
+    accounting: ValueAccounting,
 }
 
 impl<'output> ResponseEncoder<'output> {
+    /// 编码器只写 RESP3。连接上不记录协议版本：客户端须先发 `HELLO 3`，否则会收到读不懂的回复。
+    pub const PROTOCOL_VERSION: i64 = 3;
+
     pub fn new(output: &'output mut BytesMut) -> Self {
         Self {
             output,
-            #[cfg(debug_assertions)]
-            elements_still_expected: vec![1],
+            accounting: ValueAccounting::top_level(),
         }
     }
 
@@ -27,35 +36,35 @@ impl<'output> ResponseEncoder<'output> {
             !text.bytes().any(|byte| byte == b'\r' || byte == b'\n'),
             "简单字符串含 CRLF 会让协议错位: {text:?}"
         );
-        self.account_for_one_value();
+        self.accounting.value_written();
         self.write_marked_line(b'+', text.as_bytes());
     }
 
-    pub fn error(&mut self, code: &str, message: &str) {
-        debug_assert!(
-            !code
-                .bytes()
-                .chain(message.bytes())
-                .any(|byte| byte == b'\r' || byte == b'\n'),
-            "错误文本含 CRLF 会让协议错位: {code} {message}"
-        );
-        self.account_for_one_value();
-        self.output
-            .reserve(1 + code.len() + 1 + message.len() + CRLF.len());
+    pub fn error(&mut self, error: &impl ErrorReply) {
+        self.accounting.value_written();
+        let start = self.output.len();
         self.output.put_u8(b'-');
-        self.output.put_slice(code.as_bytes());
+        self.output.put_slice(error.code().as_bytes());
         self.output.put_u8(b' ');
-        self.output.put_slice(message.as_bytes());
+        write!(self.output, "{error}")
+            .expect("BytesMut 的 fmt::Write 只在长度超出 isize::MAX 时失败");
+        debug_assert!(
+            !self.output[start..]
+                .iter()
+                .any(|&byte| byte == b'\r' || byte == b'\n'),
+            "错误文本含 CRLF 会让协议错位: {}",
+            self.output[start..].escape_ascii()
+        );
         self.output.put_slice(CRLF);
     }
 
     pub fn integer(&mut self, value: i64) {
-        self.account_for_one_value();
+        self.accounting.value_written();
         self.write_marked_integer(b':', value);
     }
 
     pub fn bulk_string(&mut self, bytes: &[u8]) {
-        self.account_for_one_value();
+        self.accounting.value_written();
         let mut length_digits = itoa::Buffer::new();
         let length_digits = length_digits.format(bytes.len()).as_bytes();
 
@@ -69,22 +78,22 @@ impl<'output> ResponseEncoder<'output> {
     }
 
     pub fn null(&mut self) {
-        self.account_for_one_value();
+        self.accounting.value_written();
         self.output.reserve(1 + CRLF.len());
         self.output.put_u8(b'_');
         self.output.put_slice(CRLF);
     }
 
     pub fn array_header(&mut self, element_count: usize) {
-        self.account_for_one_value();
-        self.expect_nested_elements(element_count);
+        self.accounting.value_written();
+        self.accounting.container_opened(element_count);
         self.write_marked_integer(b'*', element_count as i64);
     }
 
     /// `pair_count` 是键值对数：随后紧跟 `2 * pair_count` 个值。
     pub fn map_header(&mut self, pair_count: usize) {
-        self.account_for_one_value();
-        self.expect_nested_elements(pair_count * 2);
+        self.accounting.value_written();
+        self.accounting.container_opened(pair_count * 2);
         self.write_marked_integer(b'%', pair_count as i64);
     }
 
@@ -99,45 +108,63 @@ impl<'output> ResponseEncoder<'output> {
         let mut digits = itoa::Buffer::new();
         self.write_marked_line(marker, digits.format(value).as_bytes());
     }
+}
 
+/// debug 构建里记账每层容器还差的元素数，栈底是顶层，空栈表示响应已完整；生产构建里是零尺寸的
+/// 空操作。
+struct ValueAccounting {
     #[cfg(debug_assertions)]
-    fn account_for_one_value(&mut self) {
-        let Some(remaining) = self.elements_still_expected.last_mut() else {
+    expected: Vec<usize>,
+}
+
+#[cfg(debug_assertions)]
+impl ValueAccounting {
+    fn top_level() -> Self {
+        Self { expected: vec![1] }
+    }
+
+    fn value_written(&mut self) {
+        let Some(remaining) = self.expected.last_mut() else {
             panic!("写入了多于一个顶层 RESP 值，违反「每请求恰好一个响应」不变量");
         };
         debug_assert!(*remaining > 0);
         *remaining -= 1;
-        while self.elements_still_expected.last() == Some(&0) {
-            self.elements_still_expected.pop();
+        while self.expected.last() == Some(&0) {
+            self.expected.pop();
         }
     }
 
-    #[cfg(not(debug_assertions))]
-    #[inline(always)]
-    fn account_for_one_value(&mut self) {}
-
-    #[cfg(debug_assertions)]
-    fn expect_nested_elements(&mut self, count: usize) {
+    fn container_opened(&mut self, count: usize) {
         if count > 0 {
-            self.elements_still_expected.push(count);
+            self.expected.push(count);
         }
     }
+}
 
-    #[cfg(not(debug_assertions))]
+#[cfg(not(debug_assertions))]
+impl ValueAccounting {
     #[inline(always)]
-    fn expect_nested_elements(&mut self, _count: usize) {}
+    fn top_level() -> Self {
+        Self {}
+    }
+
+    #[inline(always)]
+    fn value_written(&mut self) {}
+
+    #[inline(always)]
+    fn container_opened(&mut self, _count: usize) {}
 }
 
 #[cfg(debug_assertions)]
-impl Drop for ResponseEncoder<'_> {
+impl Drop for ValueAccounting {
     fn drop(&mut self) {
         if std::thread::panicking() {
             return;
         }
         assert!(
-            self.elements_still_expected.is_empty(),
+            self.expected.is_empty(),
             "响应不完整：各层容器还差 {:?} 个元素未写",
-            self.elements_still_expected
+            self.expected
         );
     }
 }

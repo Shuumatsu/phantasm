@@ -1,5 +1,5 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum CommandName {
+pub(super) enum CommandName {
     Get,
     Set,
     GetMany,
@@ -19,7 +19,7 @@ pub enum CommandName {
 const MAX_COMMAND_NAME_LENGTH: usize = 16;
 
 impl CommandName {
-    pub fn parse(name: &[u8]) -> Option<Self> {
+    pub(super) fn parse(name: &[u8]) -> Option<Self> {
         if name.len() > MAX_COMMAND_NAME_LENGTH {
             return None;
         }
@@ -46,7 +46,7 @@ impl CommandName {
         })
     }
 
-    pub fn canonical_name(self) -> &'static str {
+    pub(super) fn canonical_name(self) -> &'static str {
         match self {
             Self::Get => "get",
             Self::Set => "set",

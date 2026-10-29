@@ -31,8 +31,8 @@ pub struct Limits {
     /// 读取任务暂停期间内核仍在从共享池取 buffer，没有这个阈值，一个只发不收的客户端
     /// 就能吃光整个池。
     pub per_connection_unclaimed_buffer_threshold: usize,
-    /// 单连接已收到、还没处理的字节上限，超过即关连接。跨越多个 provided buffer 的帧
-    /// 在这里攒齐，所以它也是单个请求帧的大小上限。
+    /// 单连接已收到、还没处理的字节上限，超过即回一条错误后关连接。跨越多个 provided buffer 的帧
+    /// 在这里攒齐，所以它也是单个请求帧的大小上限，可以设得比 `MAX_BULK_LENGTH` 小。
     pub per_connection_unprocessed_input_limit: usize,
     pub transaction_queue: TransactionQueueLimits,
 
@@ -114,13 +114,16 @@ fn at_least_one(name: &'static str, value: usize) -> Result<(), ConfigError> {
     }
 }
 
+/// 最大 bulk 之外还要容纳帧的其余部分：数组头、各参数的长度头与 CRLF。
+const FRAME_OVERHEAD_ALLOWANCE: usize = 1024 * 1024;
+
 impl Default for Limits {
     fn default() -> Self {
         const PER_CONNECTION_OUTPUT: Watermarks = valid(Watermarks::new(256 * 1024, 64 * 1024));
         Self {
             per_connection_output: PER_CONNECTION_OUTPUT,
             per_connection_unclaimed_buffer_threshold: 8,
-            per_connection_unprocessed_input_limit: MAX_BULK_LENGTH + 1024 * 1024,
+            per_connection_unprocessed_input_limit: MAX_BULK_LENGTH + FRAME_OVERHEAD_ALLOWANCE,
             transaction_queue: TransactionQueueLimits::default(),
             max_frames_per_poll: 64,
         }

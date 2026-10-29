@@ -1,20 +1,12 @@
+mod common;
+
 use std::convert::Infallible;
 use std::ops::ControlFlow;
 
-use phantasm::redis::wire::{MAX_BULK_LENGTH, ProtocolError, RequestAssembler, RequestFrame};
+use phantasm::redis::wire::{AssemblyError, MAX_BULK_LENGTH, RequestAssembler, RequestFrame};
 
 const CONTINUE: ControlFlow<Infallible> = ControlFlow::Continue(());
 const STOP: ControlFlow<()> = ControlFlow::Break(());
-
-fn encode(arguments: &[&[u8]]) -> Vec<u8> {
-    let mut encoded = format!("*{}\r\n", arguments.len()).into_bytes();
-    for argument in arguments {
-        encoded.extend_from_slice(format!("${}\r\n", argument.len()).as_bytes());
-        encoded.extend_from_slice(argument);
-        encoded.extend_from_slice(b"\r\n");
-    }
-    encoded
-}
 
 fn assembler() -> RequestAssembler {
     RequestAssembler::new(MAX_BULK_LENGTH + 1024)
@@ -27,7 +19,7 @@ fn words(frame: &RequestFrame<'_>) -> Vec<Vec<u8>> {
         .collect()
 }
 
-fn assemble(chunks: &[&[u8]]) -> Result<Vec<Vec<Vec<u8>>>, ProtocolError> {
+fn assemble(chunks: &[&[u8]]) -> Result<Vec<Vec<Vec<u8>>>, AssemblyError> {
     let mut assembler = assembler();
     let mut collected = Vec::new();
     for chunk in chunks {
@@ -52,8 +44,10 @@ fn fed_frame_names(assembler: &mut RequestAssembler, chunk: &[u8]) -> Vec<Vec<u8
 
 #[track_caller]
 fn assert_at_frame_boundary(assembler: &mut RequestAssembler) {
+    let mut ping = Vec::new();
+    common::encode_request(&mut ping, &["PING"]);
     assert_eq!(
-        fed_frame_names(assembler, &encode(&[b"PING"])),
+        fed_frame_names(assembler, &ping),
         [b"PING".to_vec()],
         "不能有悬着的字节"
     );
@@ -61,8 +55,9 @@ fn assert_at_frame_boundary(assembler: &mut RequestAssembler) {
 
 #[test]
 fn every_split_point_yields_the_same_frames() {
-    let mut wire = encode(&[b"SET", b"key", b"value"]);
-    wire.extend(encode(&[b"GET", b"key"]));
+    let mut wire = Vec::new();
+    common::encode_request(&mut wire, &["SET", "key", "value"]);
+    common::encode_request(&mut wire, &["GET", "key"]);
     let expected = assemble(&[&wire]).unwrap();
 
     for split_at in 0..=wire.len() {
@@ -77,9 +72,10 @@ fn every_split_point_yields_the_same_frames() {
 
 #[test]
 fn pause_retains_unconsumed_bytes_for_the_next_call() {
-    let mut wire = encode(&[b"PING"]);
-    wire.extend(encode(&[b"GET", b"a"]));
-    wire.extend(encode(&[b"GET", b"b"]));
+    let mut wire = Vec::new();
+    common::encode_request(&mut wire, &["PING"]);
+    common::encode_request(&mut wire, &["GET", "a"]);
+    common::encode_request(&mut wire, &["GET", "b"]);
 
     let mut assembler = assembler();
     let mut seen = Vec::new();
@@ -100,9 +96,11 @@ fn pause_retains_unconsumed_bytes_for_the_next_call() {
 
 #[test]
 fn stashed_bytes_wait_behind_the_paused_frame() {
-    let mut wire = encode(&[b"BLPOP", b"list", b"0"]);
-    wire.extend(encode(&[b"GET", b"a"]));
-    let arriving = encode(&[b"PING"]);
+    let mut wire = Vec::new();
+    common::encode_request(&mut wire, &["BLPOP", "list", "0"]);
+    common::encode_request(&mut wire, &["GET", "a"]);
+    let mut arriving = Vec::new();
+    common::encode_request(&mut arriving, &["PING"]);
 
     let mut assembler = assembler();
     let mut seen = Vec::new();
@@ -130,7 +128,7 @@ fn stashing_counts_against_the_input_buffer_limit() {
     assembler.stash(&[b'x'; 64]).unwrap();
     assert_eq!(
         assembler.stash(b"x"),
-        Err(ProtocolError::UnprocessedInputLimitExceeded),
+        Err(AssemblyError::InputLimitExceeded),
         "阻塞中的客户端不能借收下的数据绕过输入上限"
     );
 }
@@ -138,7 +136,8 @@ fn stashing_counts_against_the_input_buffer_limit() {
 #[test]
 fn processed_bytes_do_not_accumulate() {
     // 每帧都被切开，走拼接路径；上限只容得下两帧，处理过的字节不释放就会触顶。
-    let frame = encode(&[b"SET", b"key", b"value"]);
+    let mut frame = Vec::new();
+    common::encode_request(&mut frame, &["SET", "key", "value"]);
     let stream = frame.repeat(1000);
     let mut assembler = RequestAssembler::new(2 * frame.len());
 
@@ -151,11 +150,12 @@ fn processed_bytes_do_not_accumulate() {
 
 #[test]
 fn rejects_requests_beyond_the_input_buffer_limit() {
-    let wire = encode(&[b"SET", b"k", &[b'x'; 100]]);
+    let mut wire = Vec::new();
+    common::encode_request(&mut wire, &["SET", "k", &"x".repeat(100)]);
     let mut assembler = RequestAssembler::new(64);
 
     let error = wire
         .chunks(16)
         .find_map(|chunk| assembler.feed(chunk, |_| CONTINUE).err());
-    assert_eq!(error, Some(ProtocolError::UnprocessedInputLimitExceeded));
+    assert_eq!(error, Some(AssemblyError::InputLimitExceeded));
 }

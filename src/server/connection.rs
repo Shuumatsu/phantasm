@@ -6,13 +6,14 @@ use std::ops::ControlFlow;
 use std::pin::{Pin, pin};
 use std::rc::Rc;
 use std::task::{Poll, Waker};
+use std::time::Instant;
 
 use super::outbox::{Aborted, Outbox, ReaderWait};
 use crate::config::Limits;
 use crate::engine::Engine;
 use crate::net::{Receiver, TcpStream};
-use crate::redis::wire::{ProtocolError, RequestAssembler, RequestFrame};
-use crate::redis::{Handled, Pending, ReplyDropped, Session, handle_request, write_error};
+use crate::redis::wire::{AssemblyError, RequestAssembler, RequestFrame};
+use crate::redis::{Completion, Handled, PendingReply, Session, handle_request, write_error};
 use crate::runtime::executor::{spawn, yield_now};
 use crate::runtime::timers::sleep_until;
 use crate::runtime::uring::ProvidedBufferLease;
@@ -122,11 +123,11 @@ pub fn serve(stream: TcpStream, permit: ConnectionPermit, client_id: u64, state:
 enum Pause<'engine> {
     Yield,
     NoRoom,
-    Pending(Pending<'engine>),
+    Awaiting(PendingReply<'engine>),
 }
 
 enum PendingWake {
-    Completed(Result<(), ReplyDropped>),
+    Completed(Completion),
     Expired,
     Received(io::Result<Option<ProvidedBufferLease>>),
     /// 单元入队成了等待者：下一次循环以等待者的身份停驻。
@@ -135,14 +136,14 @@ enum PendingWake {
 
 enum ReadEnd {
     PeerClosed,
-    Protocol(ProtocolError),
+    Rejected(AssemblyError),
     ReceiveFailed(io::Error),
     Aborted,
 }
 
-impl From<ProtocolError> for ReadEnd {
-    fn from(error: ProtocolError) -> Self {
-        Self::Protocol(error)
+impl From<AssemblyError> for ReadEnd {
+    fn from(error: AssemblyError) -> Self {
+        Self::Rejected(error)
     }
 }
 
@@ -159,8 +160,8 @@ async fn read_loop(connection: Rc<Connection>, state: Rc<ServerState>) {
     } = &*connection;
     match end {
         ReadEnd::PeerClosed => outbox.finish_reading(),
-        ReadEnd::Protocol(error) => {
-            tracing::debug!(client_id, %error, "协议错误，回复后关闭连接");
+        ReadEnd::Rejected(error) => {
+            tracing::debug!(client_id, %error, "请求被拒，回复后关闭连接");
             write_error(outbox, &error);
             outbox.finish_reading();
         }
@@ -218,7 +219,7 @@ impl<'connection> Reader<'connection> {
                             .await?;
                     }
                     Pause::NoRoom => {}
-                    Pause::Pending(pending) => self.wait_for_reply(pending).await?,
+                    Pause::Awaiting(pending) => self.wait_for_reply(pending).await?,
                 }
                 self.outbox.wait_for_room().await?;
                 flow = self.process_frames(&[])?;
@@ -240,7 +241,7 @@ impl<'connection> Reader<'connection> {
     fn process_frames(
         &mut self,
         input: &[u8],
-    ) -> Result<ControlFlow<Pause<'connection>>, ProtocolError> {
+    ) -> Result<ControlFlow<Pause<'connection>>, AssemblyError> {
         let Self {
             assembler,
             session,
@@ -264,13 +265,19 @@ impl<'connection> Reader<'connection> {
     /// 循环都重新判定等的是什么：等待不依赖别的连接的单元完成期间此前的回复暂存，成为等待者之后
     /// 以等待者的身份停驻，此前的回复先冲刷。
     ///
-    /// 对端关闭写方向之后单元不再等别的连接，阻塞弹出随之取消等待，结果见 [`Pending`]：回复丢弃
-    /// 时已收到的请求也不再处理；其余结果与键在本核时一样，回复照常写出，已收到的请求照常处理。
-    async fn wait_for_reply(&mut self, mut pending: Pending<'connection>) -> Result<(), ReadEnd> {
+    /// 对端关闭写方向之后单元不再等别的连接，阻塞弹出随之取消等待，结果见 [`PendingReply`]：回复
+    /// 丢弃时已收到的请求也不再处理；其余结果与键在本核时一样，回复照常写出，已收到的请求照常处理。
+    async fn wait_for_reply(
+        &mut self,
+        mut pending: PendingReply<'connection>,
+    ) -> Result<(), ReadEnd> {
         if self.peer_closed {
             pending.cancel_for_peer_close();
         }
-        let mut timer = pending.deadline().map(sleep_until);
+        let mut timer = pending
+            .timeout()
+            .and_then(|timeout| timeout.deadline_from(Instant::now()))
+            .map(sleep_until);
         loop {
             let waits_for = if pending.waits_for_other_connections() {
                 ReaderWait::OtherConnections
@@ -303,8 +310,10 @@ impl<'connection> Reader<'connection> {
                 outbox.reader_waits(waits_for, waiting).await?
             };
             match wake {
-                PendingWake::Completed(Ok(())) => return Ok(()),
-                PendingWake::Completed(Err(ReplyDropped)) => return Err(ReadEnd::PeerClosed),
+                PendingWake::Completed(Completion::Replied) => return Ok(()),
+                PendingWake::Completed(Completion::ReplyDropped) => {
+                    return Err(ReadEnd::PeerClosed);
+                }
                 PendingWake::BecameWaiter => {}
                 PendingWake::Expired => {
                     timer = None;
@@ -340,8 +349,8 @@ fn handle_frame<'engine>(
     outbox: &Outbox,
     frames_left: &mut usize,
 ) -> ControlFlow<Pause<'engine>> {
-    if let Handled::Pending(pending) = handle_request(&frame, session, engine, outbox) {
-        return ControlFlow::Break(Pause::Pending(pending));
+    if let Handled::Awaiting(pending) = handle_request(&frame, session, engine, outbox) {
+        return ControlFlow::Break(Pause::Awaiting(pending));
     }
     if !outbox.has_room() {
         return ControlFlow::Break(Pause::NoRoom);
@@ -644,7 +653,7 @@ mod tests {
         let outbox = outbox(1 << 20);
         let (handled, flow) = process(&engine, &pipeline, &outbox, 64);
         assert_eq!(handled, 1, "挂起的单元之后的帧要等它写入回复");
-        assert!(matches!(flow, ControlFlow::Break(Pause::Pending(_))));
+        assert!(matches!(flow, ControlFlow::Break(Pause::Awaiting(_))));
         assert!(unsent(&outbox).is_empty(), "挂起时不写回复");
     }
 
