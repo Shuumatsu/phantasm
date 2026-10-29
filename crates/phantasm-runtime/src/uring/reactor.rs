@@ -595,3 +595,627 @@ impl Drop for Reactor {
             .unregister_buf_ring(PROVIDED_BUFFER_GROUP);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::future::Future;
+    use std::io::{self, Read, Write};
+    use std::net::{Ipv4Addr, SocketAddr};
+    use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
+    use std::pin::pin;
+    use std::rc::Rc;
+    use std::sync::{Arc, mpsc};
+    use std::task::{Context, Poll, Wake, Waker};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use io_uring::{IoUring, opcode, types};
+    use phantasm_cores::CoreId;
+    use socket2::{Domain, SockAddr, Socket, Type};
+
+    use super::{
+        DriveError, IoUringConfig, MultiShot, OperationId, OperationState, PROVIDED_BUFFER_GROUP,
+        PendingSubmission, ResultKind, Rings, StableResources, Wait, drive, join, start_multi_shot,
+        start_single_shot, submit_wake, tracked_operation_count, with_reactor,
+    };
+    use crate::executor::yield_now;
+    use crate::testing::spin_until;
+    use crate::uring::WakeError;
+    use crate::uring::operation_table::wake_user_data;
+    use crate::uring::testing::not_a_ring;
+    use crate::{EventLoop, EventLoopError};
+
+    fn event_loop() -> EventLoop {
+        EventLoop::new(&IoUringConfig::default())
+            .expect("内核需要支持 SINGLE_ISSUER + DEFER_TASKRUN")
+    }
+
+    fn next_operation_id() -> OperationId {
+        with_reactor(|reactor| reactor.operations.next_id())
+    }
+
+    fn file_descriptor(socket: &Socket) -> types::Fd {
+        types::Fd(socket.as_raw_fd())
+    }
+
+    fn socket_pair() -> (Socket, Socket) {
+        Socket::pair(Domain::UNIX, Type::STREAM, None).expect("socketpair")
+    }
+
+    fn listening_socket() -> Rc<Socket> {
+        let socket = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+        let loopback = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        socket.bind(&SockAddr::from(loopback)).unwrap();
+        socket.listen(16).unwrap();
+        Rc::new(socket)
+    }
+
+    fn local_address(socket: &Socket) -> SocketAddr {
+        socket.local_addr().unwrap().as_socket().unwrap()
+    }
+
+    fn accept_multi(listener: &Rc<Socket>) -> MultiShot {
+        let entry = opcode::AcceptMulti::new(file_descriptor(listener)).build();
+        // SAFETY: 不带地址输出参数，不引用调用方内存；fd 由随操作保留的租约保持打开；
+        // 非负结果是新连接的 fd。
+        unsafe {
+            start_multi_shot(
+                entry,
+                ResultKind::FileDescriptor,
+                usize::MAX,
+                Rc::clone(listener),
+            )
+        }
+    }
+
+    fn start_nop() -> super::SingleShot<()> {
+        // SAFETY: Nop 不引用任何内存或 fd。
+        unsafe { start_single_shot(opcode::Nop::new().build(), ()) }
+    }
+
+    /// 本核以 `core` 号加入一组 `cores` 个核，返回这组核的环。
+    fn join_group(cores: usize, core: CoreId) -> Arc<Rings> {
+        let rings = Arc::new(Rings::new(cores));
+        join(Arc::clone(&rings), core).unwrap();
+        rings
+    }
+
+    /// 别的核的替身环：不延后完成事件，唤醒随发送方的提交直接可见。
+    fn stand_in_ring() -> (IoUring, OwnedFd) {
+        let ring = IoUring::new(8).unwrap();
+        // SAFETY: 环在借用期间保持打开。
+        let duplicate = unsafe { BorrowedFd::borrow_raw(ring.as_raw_fd()) }
+            .try_clone_to_owned()
+            .unwrap();
+        (ring, duplicate)
+    }
+
+    /// 只由随操作保留的租约持有的多发接收，返回操作的句柄与 socket 对端。
+    fn receive_multi_on_socket_pair() -> (MultiShot, Socket) {
+        let (local, peer) = socket_pair();
+        let local = Rc::new(local);
+        let entry = opcode::RecvMulti::new(file_descriptor(&local), PROVIDED_BUFFER_GROUP).build();
+        // SAFETY: 数据只落进 provided buffer 池；fd 由随操作保留的租约保持打开；非负结果是字节数。
+        let operation =
+            unsafe { start_multi_shot(entry, ResultKind::ByteCount, usize::MAX, local) };
+        (operation, peer)
+    }
+
+    thread_local! {
+        /// 仍有在飞操作的句柄，外部代码从任何地方都够得到。
+        static STRANDED: RefCell<Option<MultiShot>> = const { RefCell::new(None) };
+    }
+
+    fn drop_stranded() {
+        drop(STRANDED.take());
+    }
+
+    /// 析构时 drop [`STRANDED`] 的资源。
+    struct DropsStranded;
+
+    impl Drop for DropsStranded {
+        fn drop(&mut self) {
+            drop_stranded();
+        }
+    }
+
+    // SAFETY: 不含缓冲，内核不持有指向它的指针。
+    unsafe impl StableResources for DropsStranded {}
+
+    /// 唤醒时 drop [`STRANDED`] 的 waker。
+    struct WakeDropsStranded;
+
+    impl Wake for WakeDropsStranded {
+        fn wake(self: Arc<Self>) {
+            drop_stranded();
+        }
+    }
+
+    #[test]
+    fn more_operations_than_the_submission_queue_holds_all_complete() {
+        let config = IoUringConfig {
+            submission_queue_entries: 1,
+            completion_queue_entries: 256,
+            ..IoUringConfig::default()
+        };
+        let mut event_loop = EventLoop::new(&config).unwrap();
+
+        let completed = event_loop
+            .block_on(async {
+                let operations: Vec<_> = (0..64).map(|_| start_nop()).collect();
+                let mut completed = 0;
+                for operation in operations {
+                    operation.await.0.to_result().unwrap();
+                    completed += 1;
+                }
+                completed
+            })
+            .unwrap();
+
+        assert_eq!(completed, 64);
+        assert_eq!(tracked_operation_count(), 0);
+    }
+
+    #[test]
+    fn the_reactor_does_not_block_while_requests_remain_unpublished() {
+        // 两槽的 SQ 只装得下前两个 accept，第三个在发布之后仍留在待发布队列里。
+        let config = IoUringConfig {
+            submission_queue_entries: 2,
+            ..IoUringConfig::default()
+        };
+        let silent = [listening_socket(), listening_socket(), listening_socket()];
+
+        // 安全网：drive 迟迟不返回时给最先进入内核的 accept 送一条连接，让错误路径以
+        // 断言失败结束而不是挂死。
+        let (returned, rescue) = mpsc::channel::<()>();
+        let first_in_kernel = local_address(&silent[0]);
+        let rescuer = thread::spawn(move || {
+            let rescued = rescue.recv_timeout(Duration::from_secs(2)).is_err();
+            if rescued {
+                let _ = std::net::TcpStream::connect(first_in_kernel);
+            }
+            rescued
+        });
+
+        let _event_loop = EventLoop::new(&config).unwrap();
+        let _accepts: Vec<_> = silent.iter().map(accept_multi).collect();
+        drive(Wait::Indefinitely).unwrap();
+        let _ = returned.send(());
+
+        assert!(
+            !rescuer.join().unwrap(),
+            "待发布队列非空时 reactor 仍按等待上限阻塞"
+        );
+        assert_eq!(
+            with_reactor(|reactor| reactor.pending_submissions.len()),
+            1,
+            "发布之后应当仍有 SQ 装不下的请求"
+        );
+    }
+
+    #[test]
+    fn a_cancellation_whose_target_has_ended_is_not_something_to_wait_for() {
+        let _event_loop = event_loop();
+        let ended = next_operation_id();
+        with_reactor(|reactor| {
+            reactor
+                .pending_submissions
+                .push_back(PendingSubmission::Cancellation(ended));
+            let outcome = reactor.publish_and_enter(Wait::Indefinitely);
+            assert!(
+                matches!(outcome, Err(DriveError::NothingToWaitFor)),
+                "{outcome:?}"
+            );
+            assert!(
+                reactor.pending_submissions.is_empty(),
+                "失效的取消请求应当出队"
+            );
+            assert!(
+                reactor.ring.submission().is_empty(),
+                "失效的取消请求不应装进 SQ"
+            );
+        });
+    }
+
+    #[test]
+    fn backpressure_and_consumer_drop_register_one_cancellation() {
+        let _event_loop = EventLoop::new(&IoUringConfig {
+            provided_buffer_count: 16,
+            provided_buffer_size: 1,
+            ..IoUringConfig::default()
+        })
+        .unwrap();
+        let (local, peer) = socket_pair();
+        let local = Rc::new(local);
+        let id = next_operation_id();
+        let entry = opcode::RecvMulti::new(file_descriptor(&local), PROVIDED_BUFFER_GROUP).build();
+        // SAFETY: 数据只落进 provided buffer 池；fd 由资源租约保持打开；非负结果是字节数。
+        let mut operation =
+            unsafe { start_multi_shot(entry, ResultKind::ByteCount, 1, Rc::clone(&local)) };
+        assert_eq!(peer.send(&[1, 2, 3]).unwrap(), 3);
+        drive(Wait::Indefinitely).unwrap();
+
+        {
+            let mut next = pin!(operation.next_event());
+            let Poll::Ready(Some(event)) =
+                next.as_mut().poll(&mut Context::from_waker(Waker::noop()))
+            else {
+                panic!("接收事件已经到达");
+            };
+            assert!(event.buffer.is_some());
+        }
+
+        with_reactor(|reactor| {
+            assert_eq!(reactor.pending_submissions.len(), 1);
+            assert!(matches!(
+                reactor.pending_submissions.front(),
+                Some(PendingSubmission::Cancellation(target)) if *target == id
+            ));
+            assert!(reactor.request_cancel(id).is_none());
+            assert_eq!(reactor.pending_submissions.len(), 1);
+
+            reactor.publish();
+            assert!(reactor.pending_submissions.is_empty());
+            assert!(reactor.request_cancel(id).is_none());
+            assert!(reactor.pending_submissions.is_empty());
+        });
+
+        drop(operation);
+        assert!(with_reactor(|reactor| reactor
+            .pending_submissions
+            .is_empty()));
+        assert_eq!(tracked_operation_count(), 1);
+        assert_eq!(Rc::strong_count(&local), 2, "资源保留到最终完成事件");
+        for _ in 0..1000 {
+            if tracked_operation_count() == 0 {
+                break;
+            }
+            drive(Wait::Never).unwrap();
+        }
+        assert_eq!(tracked_operation_count(), 0);
+        assert_eq!(Rc::strong_count(&local), 1);
+    }
+
+    #[test]
+    fn dropping_a_published_operation_keeps_its_resources_until_its_completion_is_reaped() {
+        let (local, peer) = socket_pair();
+        let mut event_loop = event_loop();
+        let (local, peer) = event_loop
+            .block_on(async move {
+                // 套接字租约兼作探针：计数回到 1 说明资源已经释放。
+                let local = Rc::new(local);
+                let buffer = vec![0_u8; 64];
+                let entry = opcode::Recv::new(
+                    file_descriptor(&local),
+                    buffer.as_ptr().cast_mut(),
+                    buffer.len() as u32,
+                )
+                .build();
+                // SAFETY: 指针指向 buffer 的堆内容；fd 由随操作保留的租约保持打开。
+                let operation = unsafe { start_single_shot(entry, (buffer, Rc::clone(&local))) };
+                // 让出即经过一次 enter：接收进入内核，停在等数据上。
+                yield_now().await;
+
+                drop(operation);
+                assert_eq!(
+                    tracked_operation_count(),
+                    1,
+                    "内核可能仍在使用资源，登记要等完成事件"
+                );
+                assert_eq!(Rc::strong_count(&local), 2, "资源随登记保留");
+
+                spin_until(|| tracked_operation_count() == 0).await;
+                assert_eq!(
+                    Rc::strong_count(&local),
+                    1,
+                    "完成事件收割之后资源随登记释放"
+                );
+                (local, peer)
+            })
+            .unwrap();
+
+        (&peer).write_all(b"after").unwrap();
+        local.set_nonblocking(true).unwrap();
+        let mut received = [0_u8; 8];
+        let length = (&*local).read(&mut received).expect("数据留在本端");
+        assert_eq!(&received[..length], b"after", "被取消的接收没有取走数据");
+    }
+
+    #[test]
+    fn resources_released_by_a_completion_may_cancel_other_operations() {
+        let stranded_listener = listening_socket();
+        let (local, _peer) = socket_pair();
+        let mut event_loop = event_loop();
+        event_loop
+            .block_on(async move {
+                STRANDED.set(Some(accept_multi(&stranded_listener)));
+                let local = Rc::new(local);
+                let buffer = vec![0_u8; 64];
+                let entry = opcode::Recv::new(
+                    file_descriptor(&local),
+                    buffer.as_ptr().cast_mut(),
+                    buffer.len() as u32,
+                )
+                .build();
+                // SAFETY: 指针指向 buffer 的堆内容；fd 由随操作保留的租约保持打开。
+                let receive = unsafe { start_single_shot(entry, (buffer, (local, DropsStranded))) };
+                // 让出即经过一次 enter：两个操作都进入内核，停在等数据与等连接上。
+                yield_now().await;
+
+                // 登记表那一份引用成为最后一份，资源在收割最终 CQE 时释放。
+                drop(receive);
+                spin_until(|| tracked_operation_count() == 0).await;
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn a_waker_called_by_a_completion_may_cancel_other_operations() {
+        let stranded_listener = listening_socket();
+        let listener = listening_socket();
+        let address = local_address(&listener);
+        let mut event_loop = event_loop();
+        event_loop
+            .block_on(async move {
+                STRANDED.set(Some(accept_multi(&stranded_listener)));
+                let mut accepting = accept_multi(&listener);
+                let mut next = pin!(accepting.next_event());
+                let waker = Waker::from(Arc::new(WakeDropsStranded));
+                // 以这个 waker 登记等待，连接到达时由收割唤醒。
+                assert!(
+                    next.as_mut()
+                        .poll(&mut Context::from_waker(&waker))
+                        .is_pending()
+                );
+                let _client = std::net::TcpStream::connect(address).unwrap();
+
+                // 只剩 `accepting`：被 drop 的句柄的 accept 已经取消并收割。
+                spin_until(|| tracked_operation_count() == 1).await;
+                let accepted = next.await.expect("连接已经到达");
+                assert!(accepted.file_descriptor.is_some());
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn a_handle_outliving_its_reactor_leaves_the_next_reactor_alone() {
+        let first = event_loop();
+        let stale_id = next_operation_id();
+        let stale = start_nop();
+        drop(first);
+
+        let _second = event_loop();
+        assert_eq!(next_operation_id(), stale_id, "新 reactor 复用了同一个身份");
+        let _fresh = start_nop();
+        drop(stale);
+        assert_eq!(
+            tracked_operation_count(),
+            1,
+            "旧句柄不能以旧身份取消新 reactor 的操作"
+        );
+    }
+
+    #[test]
+    fn a_published_multi_shot_receive_keeps_its_socket_open_until_it_ends() {
+        // 操作装进 SQ、还没 enter 时连同本地租约一起被 drop。fd 若此时关闭，号码可能交给
+        // 新 socket，SQE 被内核取走时就会作用到新 socket 上。
+        let (local, old_peer) = socket_pair();
+        let mut event_loop = event_loop();
+        let (old_peer, fresh_local, fresh_peer) = event_loop
+            .block_on(async move {
+                let local = Rc::new(local);
+                let entry =
+                    opcode::RecvMulti::new(file_descriptor(&local), PROVIDED_BUFFER_GROUP).build();
+                // SAFETY: 数据只落进 provided buffer 池；fd 由随操作保留的租约保持打开；非负
+                // 结果是字节数。
+                let operation = unsafe {
+                    start_multi_shot(entry, ResultKind::ByteCount, usize::MAX, Rc::clone(&local))
+                };
+                with_reactor(|reactor| reactor.publish());
+                drop(operation);
+                let stale = local.as_raw_fd();
+                drop(local);
+
+                let (fresh_local, fresh_peer) = socket_pair();
+                assert_ne!(fresh_local.as_raw_fd(), stale, "fd 仍由操作的租约占着");
+                assert_ne!(fresh_peer.as_raw_fd(), stale, "fd 仍由操作的租约占着");
+                (&fresh_peer).write_all(b"fresh").unwrap();
+
+                spin_until(|| tracked_operation_count() == 0).await;
+                (old_peer, fresh_local, fresh_peer)
+            })
+            .unwrap();
+
+        old_peer
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        (&old_peer)
+            .read_to_end(&mut Vec::new())
+            .expect("操作结束、最后一份租约释放之后 socket 关闭，对端读到 EOF");
+
+        fresh_local.set_nonblocking(true).unwrap();
+        fresh_peer.set_nonblocking(true).unwrap();
+        let mut received = [0_u8; 16];
+        let length = (&fresh_local).read(&mut received).unwrap();
+        assert_eq!(
+            &received[..length],
+            b"fresh",
+            "新 socket 上的数据没有被读走"
+        );
+        assert_eq!(
+            (&fresh_peer).read(&mut received).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock,
+            "新 socket 上没有写入数据"
+        );
+    }
+
+    #[test]
+    fn an_operation_cancelled_before_publication_is_not_something_to_wait_for() {
+        // 未发布时取消的操作在待发布队列里留下一个失效发布项，但它永远不会产生完成事件。
+        let listener = listening_socket();
+        let mut event_loop = event_loop();
+        let error = event_loop
+            .block_on(async move {
+                drop(accept_multi(&listener));
+                std::future::pending::<()>().await
+            })
+            .expect_err("只剩失效发布项时应当报错而不是挂死");
+        assert!(matches!(error, EventLoopError::Stalled), "{error}");
+    }
+
+    #[test]
+    fn a_stale_publication_does_not_publish_the_operation_that_reused_its_slot() {
+        // SQ 只有一格：一次发布只装得下队列里第一个有效的请求。
+        let config = IoUringConfig {
+            submission_queue_entries: 1,
+            ..IoUringConfig::default()
+        };
+        let listener = listening_socket();
+
+        let mut event_loop = EventLoop::new(&config).unwrap();
+        event_loop
+            .block_on(async move {
+                let cancelled = next_operation_id();
+                let cancelled_operation = accept_multi(&listener);
+                let earlier = next_operation_id();
+                let earlier_operation = start_nop();
+                drop(cancelled_operation);
+                let reuser = next_operation_id();
+                assert!(reuser.same_slot(cancelled), "槽位被复用");
+                let reuser_operation = start_nop();
+
+                with_reactor(|reactor| {
+                    reactor.publish();
+                    assert!(
+                        matches!(
+                            reactor
+                                .operations
+                                .get(earlier)
+                                .map(|operation| &operation.state),
+                            Some(OperationState::PublishedToSq)
+                        ),
+                        "排在前面的请求先装进 SQ"
+                    );
+                    assert!(
+                        matches!(
+                            reactor
+                                .operations
+                                .get(reuser)
+                                .map(|operation| &operation.state),
+                            Some(OperationState::PendingPublication(_))
+                        ),
+                        "复用了槽位的操作不能借失效项提前发布"
+                    );
+                });
+                earlier_operation.await;
+                reuser_operation.await;
+            })
+            .unwrap();
+
+        assert_eq!(tracked_operation_count(), 0);
+    }
+
+    #[test]
+    fn a_peer_wake_bypasses_the_operation_table() {
+        let _event_loop = event_loop();
+        let here = CoreId::new(3);
+        let _rings = join_group(4, here);
+        submit_wake(here);
+
+        drive(Wait::Indefinitely).expect("唤醒结束了内核里的等待");
+        assert_eq!(tracked_operation_count(), 0, "唤醒不进操作表");
+    }
+
+    #[test]
+    fn a_failed_wake_is_reported_with_its_target() {
+        let _event_loop = event_loop();
+        let rings = join_group(6, CoreId::new(0));
+        let target = CoreId::new(5);
+        rings.publish(target, not_a_ring());
+        submit_wake(target);
+
+        let error = drive(Wait::Never).expect_err("唤醒失败");
+        assert!(
+            matches!(
+                &error,
+                DriveError::Wake(WakeError { peer, source })
+                    if *peer == target && source.raw_os_error() == Some(libc::EBADFD)
+            ),
+            "失败的唤醒带着被唤醒的核号与错误码报告：{error}"
+        );
+        assert_eq!(tracked_operation_count(), 0);
+    }
+
+    #[test]
+    fn a_wake_that_failed_for_lack_of_memory_is_resubmitted() {
+        let (mut peer_ring, duplicate) = stand_in_ring();
+        let _event_loop = event_loop();
+        let peer = CoreId::new(1);
+        let rings = join_group(2, CoreId::new(0));
+        rings.publish(peer, duplicate);
+
+        // 内核报告唤醒 1 号核缺内存失败。
+        with_reactor(|reactor| reactor.wake_failed(peer, -libc::ENOMEM)).unwrap();
+        drive(Wait::Never).unwrap();
+        assert_eq!(peer_ring.completion().count(), 1, "暂时失败的唤醒重发");
+        drive(Wait::Never).unwrap();
+        assert_eq!(peer_ring.completion().count(), 0, "重发成功之后不再重发");
+    }
+
+    #[test]
+    fn a_joined_ring_may_wait_without_operations() {
+        let _event_loop = event_loop();
+        assert!(
+            matches!(drive(Wait::Indefinitely), Err(DriveError::NothingToWaitFor)),
+            "加入一组核之前，没有登记的操作就无事可等"
+        );
+
+        let here = CoreId::new(0);
+        let rings = join_group(1, here);
+        let shared = rings.get(here).unwrap().try_clone_to_owned().unwrap();
+        let wake = wake_user_data(here);
+        // 先计时再起线程：唤醒总在计时之后至少 50 ms，下限不受本线程何时被调度影响。
+        let started = Instant::now();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            let mut ring = IoUring::new(4).unwrap();
+            let entry =
+                opcode::MsgRingData::new(types::Fd(shared.as_raw_fd()), 0, wake, None).build();
+            // SAFETY: 唤醒不引用用户内存；目标 fd 在提交期间保持打开。
+            unsafe { ring.submission().push(&entry) }.unwrap();
+            ring.submit_and_wait(1).unwrap();
+        });
+
+        drive(Wait::Indefinitely).expect("加入之后，别的核的唤醒也值得等，且不是本核的唤醒失败");
+        assert!(
+            started.elapsed() >= Duration::from_millis(40),
+            "等到了别的线程的唤醒才返回"
+        );
+    }
+
+    #[test]
+    fn a_dropped_reactor_ends_its_operations_even_if_its_ring_is_shared() {
+        let event_loop = event_loop();
+        let rings = join_group(1, CoreId::new(0));
+        // 多于内核每次进入执行的延后完成，析构要反复冲出。
+        let (receives, peers): (Vec<_>, Vec<_>) =
+            (0..64).map(|_| receive_multi_on_socket_pair()).unzip();
+        drive(Wait::Never).unwrap();
+        assert_eq!(tracked_operation_count(), 64, "接收都已提交给内核");
+
+        drop(event_loop);
+        drop(receives);
+        for peer in &peers {
+            peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            assert_eq!(
+                (&*peer)
+                    .read(&mut [0; 1])
+                    .expect("本端关闭之后对端读到 EOF"),
+                0,
+                "环仍有别的副本，析构的 reactor 也要结束内核里的请求，socket 才能关闭"
+            );
+        }
+        drop(rings);
+    }
+}
