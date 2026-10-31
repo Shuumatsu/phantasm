@@ -308,6 +308,7 @@ mod tests {
                         prop_assert_eq!(handoffs.into_iter().collect::<Vec<_>>(), expected);
                     }
                 }
+                shard.waiters.check();
             }
         }
     }

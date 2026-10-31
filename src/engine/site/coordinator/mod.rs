@@ -19,7 +19,6 @@ use std::mem;
 use std::task::{Poll, Waker};
 
 use bytes::Bytes;
-use slab::Slab;
 
 use super::clock::Clock;
 use super::message::{PopReply, Report, Request};
@@ -32,6 +31,7 @@ use crate::engine::vocabulary::operation::{
 use crate::engine::vocabulary::unit::Operations;
 use crate::engine::vocabulary::unit_address::UnitAddress;
 use crate::runtime::cores::CoreId;
+use crate::slots::Slots;
 use parts::{AdmissionRound, Gathering, Requests};
 use split::Split;
 
@@ -40,12 +40,10 @@ const UNIT_OUTLIVES_HANDLE: &str = "句柄完成或析构之前，它的待定�
 /// 本核的待定单元，按单元地址存取。
 pub(super) struct Coordinator {
     here: CoreId,
-    units: Slab<PendingUnit>,
-    next_generation: u32,
+    units: Slots<PendingUnit>,
 }
 
 struct PendingUnit {
-    generation: u32,
     attachment: Attachment,
     phase: Phase,
 }
@@ -273,8 +271,7 @@ impl Coordinator {
     pub(super) fn new(here: CoreId) -> Self {
         Self {
             here,
-            units: Slab::new(),
-            next_generation: 0,
+            units: Slots::new(),
         }
     }
 
@@ -334,18 +331,11 @@ impl Coordinator {
 
     /// 插入待定单元，随即记下 `Pending`：先于这个单元一切带地址的事件。
     fn insert(&mut self, phase: Phase, observer: &Observer) -> UnitAddress {
-        let generation = self.next_generation;
-        self.next_generation = generation.wrapping_add(1);
-        let slot = self.units.insert(PendingUnit {
-            generation,
+        let ticket = self.units.insert(PendingUnit {
             attachment: Attachment::Attached(None),
             phase,
         });
-        let unit = UnitAddress::new(
-            self.here,
-            u32::try_from(slot).expect("待定单元数超出 u32"),
-            generation,
-        );
+        let unit = UnitAddress::new(self.here, ticket);
         observer.pending(unit);
         unit
     }
@@ -391,8 +381,8 @@ impl Coordinator {
             .expect(UNIT_OUTLIVES_HANDLE)
     }
 
-    /// 在地址所指的待定单元上走一步，之后它脱离句柄、也没有待回复时回收。槽位空着或别的待定
-    /// 单元已复用这个槽位时返回 `None`。
+    /// 在地址所指的待定单元上走一步，之后它脱离句柄、也没有待回复时回收。待定单元已经回收时
+    /// 返回 `None`。
     fn transition<R>(
         &mut self,
         unit: UnitAddress,
@@ -401,23 +391,19 @@ impl Coordinator {
         let pending = self.get_mut(unit)?;
         let result = step(pending);
         if pending.is_reclaimable() {
-            self.units.remove(unit.slot() as usize);
+            self.units.remove(unit.unit());
         }
         Some(result)
     }
 
     fn get(&self, unit: UnitAddress) -> Option<&PendingUnit> {
         debug_assert_eq!(unit.coordinator(), self.here, "待定单元只在协调者上访问");
-        self.units
-            .get(unit.slot() as usize)
-            .filter(|pending| pending.generation == unit.generation())
+        self.units.get(unit.unit())
     }
 
     fn get_mut(&mut self, unit: UnitAddress) -> Option<&mut PendingUnit> {
         debug_assert_eq!(unit.coordinator(), self.here, "待定单元只在协调者上访问");
-        self.units
-            .get_mut(unit.slot() as usize)
-            .filter(|pending| pending.generation == unit.generation())
+        self.units.get_mut(unit.unit())
     }
 
     #[cfg(test)]

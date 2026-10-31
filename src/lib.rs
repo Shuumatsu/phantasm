@@ -20,5 +20,7 @@ pub mod runtime;
 pub mod server;
 pub mod vll;
 
+mod slots;
+
 #[cfg(test)]
 mod simulation;

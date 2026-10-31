@@ -70,8 +70,8 @@ fn sweep<P>(vll: &mut Vll<P>, budget: usize) -> Vec<RegistrationId> {
 
 /// 队列里各登记的排序键、是否已授予与载荷。
 fn queue<P: Clone>(vll: &Vll<P>) -> Vec<(u64, bool, P)> {
-    vll.registrations
-        .iter()
+    vll.order
+        .iter(&vll.registrations)
         .map(|(_, registration)| {
             (
                 registration.key.get(),
@@ -260,7 +260,7 @@ fn only_the_current_id_of_a_slot_reaches_its_registration() {
     let departed = granted(admit(&mut vll, 1, &[(x, WRITE)], 1));
     assert_eq!(depart(&mut vll, departed).payload, 1);
     let reusing = granted(admit(&mut vll, 2, &[(x, WRITE)], 2));
-    assert_eq!(reusing.slot, departed.slot, "槽位复用");
+    assert!(reusing.0.same_slot(departed.0), "槽位复用");
 
     assert_eq!(
         vll.registration(departed),
@@ -304,10 +304,6 @@ enum Step {
     DepartDeparted {
         which: Index,
     },
-    /// 代数从未发出的编号。
-    DepartForged {
-        slot: u32,
-    },
     Sweep {
         budget: usize,
     },
@@ -323,7 +319,6 @@ fn step() -> impl Strategy<Value = Step> {
         3 => accesses().prop_map(|accesses| Step::AdmitAtTail { accesses }),
         5 => any::<Index>().prop_map(|which| Step::Depart { which }),
         1 => any::<Index>().prop_map(|which| Step::DepartDeparted { which }),
-        1 => (0..16u32).prop_map(|slot| Step::DepartForged { slot }),
         2 => budget.prop_map(|budget| Step::Sweep { budget }),
         1 => accesses().prop_map(|accesses| Step::GrantsAtTail { accesses }),
     ]
@@ -426,10 +421,6 @@ impl Harness {
                     self.depart_stale(self.departed[which.index(self.departed.len())])?;
                 }
             }
-            Step::DepartForged { slot } => self.depart_stale(RegistrationId {
-                slot,
-                generation: u32::MAX,
-            })?,
             Step::Sweep { budget } => self.sweep(budget)?,
             Step::GrantsAtTail { accesses } => {
                 let expected = !self
@@ -573,11 +564,11 @@ impl Harness {
         self.vll.check_invariant();
         let actual: Vec<_> = self
             .vll
-            .registrations
-            .iter()
-            .map(|(id, registration)| {
+            .order
+            .iter(&self.vll.registrations)
+            .map(|(ticket, registration)| {
                 (
-                    id,
+                    RegistrationId(ticket),
                     registration.key,
                     registration.phase == Phase::Granted,
                     registration.payload,

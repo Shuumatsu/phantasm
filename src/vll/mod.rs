@@ -5,7 +5,8 @@
 //!
 //! - 访问集：键哈希经乘法移位落进桶，每桶一个访问下标（[`AccessIndices`]）。
 //! - 占用：每个访问下标一个计数，即论文的 C_S 与 C_X；扫描另用一组临时标记，即 D_S 与 D_X。
-//! - 队列：在途的登记按排序键升序排列，以登记编号（[`RegistrationId`]）标识。
+//! - 队列：在途的登记存在槽位表里，按排序键升序串成一条链表，以登记编号（[`RegistrationId`]）
+//!   标识。
 //!
 //! # 不变量
 //!
@@ -25,15 +26,13 @@
 
 mod access;
 mod occupancy;
-mod queue;
 #[cfg(test)]
 mod tests;
 
+use crate::slots::{Linked, List, Slots, Ticket};
 use access::Buckets;
 pub use access::{AccessIndices, Mode};
 use occupancy::{Occupancy, Scratch};
-use queue::Queue;
-pub use queue::RegistrationId;
 
 /// 排序键：登记在队列里的次序。由调用方分配，在途的登记之间互不相同。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -48,6 +47,10 @@ impl SortKey {
         self.0
     }
 }
+
+/// 登记编号，只对发出它的 VLL 有意义。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RegistrationId(Ticket);
 
 /// 登记已经插入队列。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,7 +87,9 @@ pub struct NotOutstanding;
 /// 一个 shard 的 VLL。载荷对 VLL 不透明，登记离开时交还。
 pub struct Vll<P> {
     buckets: Buckets,
-    registrations: Queue<Registration<P>>,
+    registrations: Slots<Linked<Registration<P>>>,
+    /// 队列：在途的登记按排序键升序串起。
+    order: List,
     occupancy: Occupancy,
     scratch: Scratch,
     /// 排队的登记数：离开据此置位待扫描标记，扫描据此提前结束，都不必遍历队列。
@@ -120,7 +125,8 @@ impl<P> Vll<P> {
         let buckets = Buckets::new(bucket_bits);
         Self {
             buckets,
-            registrations: Queue::new(),
+            registrations: Slots::new(),
+            order: List::default(),
             occupancy: Occupancy::new(buckets.index_count()),
             scratch: Scratch::new(buckets.index_count()),
             queued: 0,
@@ -154,7 +160,7 @@ impl<P> Vll<P> {
     ) -> Result<Admitted, Rejected<P>> {
         // 从队尾向前越过后缀；与它冲突的已授予登记里，最先遇到的排序键最大。
         let mut successor = None;
-        for (id, later) in self.registrations.iter_rev() {
+        for (ticket, later) in self.order.iter_rev(&self.registrations) {
             if later.key <= key {
                 debug_assert_ne!(later.key, key, "在途登记的排序键互不相同");
                 break;
@@ -165,7 +171,7 @@ impl<P> Vll<P> {
                     conflict: later.key,
                 });
             }
-            successor = Some(id);
+            successor = Some(ticket);
         }
 
         let phase = if self.conflicts_before(successor, &access) {
@@ -181,16 +187,18 @@ impl<P> Vll<P> {
             phase,
             payload,
         };
-        let id = self.registrations.insert_before(successor, registration);
+        let ticket = self
+            .order
+            .insert_before(&mut self.registrations, successor, registration);
         Ok(Admitted {
-            id,
+            id: RegistrationId(ticket),
             granted: phase == Phase::Granted,
         })
     }
 
     /// `successor` 之前的登记里有没有与 `access` 冲突的。计数是全体在途登记的占用之和，减去从
     /// `successor` 到队尾的后缀所占，剩下的冲突来自前缀。
-    fn conflicts_before(&self, successor: Option<RegistrationId>, access: &AccessIndices) -> bool {
+    fn conflicts_before(&self, successor: Option<Ticket>, access: &AccessIndices) -> bool {
         access.iter().any(|index| {
             let contention = self.occupancy.contention(index);
             contention > 0
@@ -212,7 +220,10 @@ impl<P> Vll<P> {
             access,
             phase,
             payload,
-        } = self.registrations.remove(id).ok_or(NotOutstanding)?;
+        } = self
+            .order
+            .remove(&mut self.registrations, id.0)
+            .ok_or(NotOutstanding)?;
         self.occupancy.release(&access);
         if phase == Phase::Queued {
             self.queued -= 1;
@@ -228,12 +239,13 @@ impl<P> Vll<P> {
     }
 
     fn grant_queued_head(&mut self) -> Option<RegistrationId> {
-        let (id, head) = self.registrations.head_mut()?;
+        let ticket = self.order.head(&self.registrations)?;
+        let head = &mut self.registrations.get_mut(ticket).expect("队首在途").value;
         if head.phase == Phase::Granted {
             return None;
         }
         grant(head, &mut self.queued);
-        Some(id)
+        Some(RegistrationId(ticket))
     }
 
     /// 选择性竞争分析（SCA）：从队首起扫描至多 `budget` 个登记，授予与扫描过的整个前缀都不冲突
@@ -248,24 +260,28 @@ impl<P> Vll<P> {
         let mut scanned = 0;
         // 最后一个排队的登记之后都已授予，扫描到那里为止。
         let mut queued_ahead = self.queued;
-        let mut cursor = self.registrations.head();
-        while let Some(id) = cursor {
+        let mut cursor = self.order.head(&self.registrations);
+        while let Some(ticket) = cursor {
             if scanned == budget || queued_ahead == 0 {
                 break;
             }
             scanned += 1;
-            let registration = self.registrations.get_mut(id).expect("游标指向在途的登记");
+            let registration = &mut self
+                .registrations
+                .get_mut(ticket)
+                .expect("游标指向在途的登记")
+                .value;
             let contended = self.scratch.mark(&registration.access);
             if registration.phase == Phase::Queued {
                 queued_ahead -= 1;
                 if !contended {
                     grant(registration, &mut self.queued);
-                    granted.extend([id]);
+                    granted.extend([RegistrationId(ticket)]);
                 }
             }
-            cursor = self.registrations.next(id);
+            cursor = self.registrations.next(ticket);
         }
-        for (_, registration) in self.registrations.iter().take(scanned) {
+        for (_, registration) in self.order.iter(&self.registrations).take(scanned) {
             self.scratch.clear(&registration.access);
         }
     }
@@ -279,8 +295,8 @@ impl<P> Vll<P> {
     /// 在途登记的排序键与载荷。
     pub fn registration(&self, id: RegistrationId) -> Option<(SortKey, &P)> {
         self.registrations
-            .get(id)
-            .map(|registration| (registration.key, &registration.payload))
+            .get(id.0)
+            .map(|linked| (linked.value.key, &linked.value.payload))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -290,10 +306,14 @@ impl<P> Vll<P> {
     /// 不变量 I 与队首已授予；排序键沿队列严格递增；计数、排队数与临时标记都与队列一致。
     #[cfg(test)]
     pub(crate) fn check_invariant(&self) {
-        self.registrations.check_links();
+        assert_eq!(
+            self.order.check(&self.registrations),
+            self.registrations.len(),
+            "队列串起全部登记"
+        );
         let registrations: Vec<&Registration<P>> = self
-            .registrations
-            .iter()
+            .order
+            .iter(&self.registrations)
             .map(|(_, registration)| registration)
             .collect();
         assert!(
