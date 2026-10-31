@@ -34,6 +34,9 @@ use access::Buckets;
 pub use access::{AccessIndices, Mode};
 use occupancy::{Occupancy, Scratch};
 
+/// 桶数至多为 `2^MAX_BUCKET_BITS`：访问下标要放得进 `u32`。
+pub const MAX_BUCKET_BITS: u32 = 30;
+
 /// 排序键：登记在队列里的次序。由调用方分配，在途的登记之间互不相同。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SortKey(u64);
@@ -120,7 +123,7 @@ fn grant<P>(registration: &mut Registration<P>, queued: &mut usize) {
 
 impl<P> Vll<P> {
     /// 桶数为 `2^bucket_bits`，由调用方按假冲突的概率与计数占用的内存权衡；`bucket_bits` 至多
-    /// 为 30，访问下标才放得进 `u32`。
+    /// 为 [`MAX_BUCKET_BITS`]。
     pub fn new(bucket_bits: u32) -> Self {
         let buckets = Buckets::new(bucket_bits);
         Self {

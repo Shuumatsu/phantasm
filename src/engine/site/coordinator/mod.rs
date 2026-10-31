@@ -9,6 +9,8 @@
 //! 的部分重新 `Admit`，已登记的部分 `Readmit`；裁决未到的部分过时，裁决到达时以本轮的排序键
 //! 补发。协调者不保留操作：重新 `Admit` 用拒绝交还的操作。句柄析构不放弃单元，单元照样走完各轮
 //! 直到完成。
+//!
+//! 排序键时钟与观察者归站点，需要时借来。
 
 mod parts;
 mod split;
@@ -21,15 +23,15 @@ use std::task::{Poll, Waker};
 use bytes::Bytes;
 
 use super::clock::Clock;
-use super::message::{PopReply, Report, Request};
+use super::message::{Report, Request};
 use crate::engine::observe::Observer;
-use crate::engine::shard::WaiterId;
-use crate::engine::vocabulary::deferred_wakers::DeferredWakers;
+use crate::engine::shard::{PopOutcome, WaiterId};
 use crate::engine::vocabulary::operation::{
     BorrowedOperation, OwnedOutcomes, blocking_pop_outcomes,
 };
 use crate::engine::vocabulary::unit::Operations;
 use crate::engine::vocabulary::unit_address::UnitAddress;
+use crate::engine::wakers::{DeferredWakers, WakerSlot};
 use crate::runtime::cores::CoreId;
 use crate::slots::Slots;
 use parts::{AdmissionRound, Gathering, Requests};
@@ -39,6 +41,7 @@ const UNIT_OUTLIVES_HANDLE: &str = "句柄完成或析构之前，它的待定�
 
 /// 本核的待定单元，按单元地址存取。
 pub(super) struct Coordinator {
+    /// 本核的核号：发出的单元地址带着它，存取时据此核对地址指向本核。
     here: CoreId,
     units: Slots<PendingUnit>,
 }
@@ -49,8 +52,8 @@ struct PendingUnit {
 }
 
 enum Attachment {
-    /// 句柄还等着结果；`Some` 是最近一次轮询留下、还没用来唤醒的 waker，唤醒时取走。
-    Attached(Option<Waker>),
+    /// 句柄还等着结果；槽里是最近一次轮询留下、还没用来唤醒的 waker，唤醒时取走。
+    Attached(WakerSlot),
     /// 句柄取走了结果或已析构：结果无人取，也不唤醒谁。
     Detached,
 }
@@ -135,15 +138,15 @@ impl PendingUnit {
                     shard,
                     cancel_requested,
                 },
-                Report::Pop(reply),
+                Report::Pop(outcome),
             ) => {
                 debug_assert_eq!(shard, from, "Pop 来自阻塞弹出交给的 shard");
-                match reply {
+                match outcome {
                     // 当场的弹出先于任何取消。
-                    PopReply::Popped(popped) => {
+                    PopOutcome::Popped(popped) => {
                         self.settle(blocking_pop_outcomes(popped.map(Some)), &mut effects.wakers);
                     }
-                    PopReply::Enqueued(id) => {
+                    PopOutcome::Enqueued(id, ()) => {
                         self.phase = Phase::Waiter {
                             shard,
                             id,
@@ -199,15 +202,10 @@ impl PendingUnit {
             self.detach(&mut wakers);
             return (Poll::Ready(outcomes), wakers);
         }
-        let Attachment::Attached(registered) = &mut self.attachment else {
+        let Attachment::Attached(slot) = &mut self.attachment else {
             unreachable!("句柄只轮询附着的待定单元");
         };
-        if !registered
-            .as_ref()
-            .is_some_and(|registered| registered.will_wake(waker))
-        {
-            wakers.drop_later(registered.replace(waker.clone()));
-        }
+        slot.register(waker, &mut wakers);
         (Poll::Pending, wakers)
     }
 
@@ -252,17 +250,17 @@ impl PendingUnit {
     }
 
     fn wake(&mut self, wakers: &mut DeferredWakers) {
-        if let Attachment::Attached(waker) = &mut self.attachment {
-            wakers.wake_later(waker.take());
+        if let Attachment::Attached(slot) = &mut self.attachment {
+            slot.wake(wakers);
         }
     }
 
     /// 待定单元脱离句柄：句柄留下的 waker 留到借用之外析构。
     fn detach(&mut self, wakers: &mut DeferredWakers) {
-        if let Attachment::Attached(waker) =
+        if let Attachment::Attached(mut slot) =
             mem::replace(&mut self.attachment, Attachment::Detached)
         {
-            wakers.drop_later(waker);
+            slot.discard(wakers);
         }
     }
 }
@@ -273,10 +271,6 @@ impl Coordinator {
             here,
             units: Slots::new(),
         }
-    }
-
-    pub(super) fn here(&self) -> CoreId {
-        self.here
     }
 
     /// 插入附着于句柄的待定单元。操作按 `cores` 拆分成各 shard 上的部分，协议由部分数决定：只有
@@ -332,7 +326,7 @@ impl Coordinator {
     /// 插入待定单元，随即记下 `Pending`：先于这个单元一切带地址的事件。
     fn insert(&mut self, phase: Phase, observer: &Observer) -> UnitAddress {
         let ticket = self.units.insert(PendingUnit {
-            attachment: Attachment::Attached(None),
+            attachment: Attachment::Attached(WakerSlot::default()),
             phase,
         });
         let unit = UnitAddress::new(self.here, ticket);

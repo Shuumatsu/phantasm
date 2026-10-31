@@ -11,11 +11,11 @@ use crate::engine::Unit;
 use crate::engine::observe::Observer;
 use crate::engine::shard::{BlockingPopKey, PopOutcome, Shard, WaiterId};
 use crate::engine::site::clock::{Clock, ManualClock};
-use crate::engine::site::message::{Grant, OwnedOperations, PopReply, Report, Request, Verdict};
-use crate::engine::vocabulary::deferred_wakers::DeferredWakers;
+use crate::engine::site::message::{Grant, OwnedOperations, Report, Request, Verdict};
 use crate::engine::vocabulary::operation::{Outcome, OwnedOutcomes};
 use crate::engine::vocabulary::routing::key_on;
 use crate::engine::vocabulary::unit_address::UnitAddress;
+use crate::engine::wakers::DeferredWakers;
 use crate::runtime::cores::CoreId;
 use crate::runtime::testing::Flag;
 use crate::vll::{RegistrationId, SortKey, Vll};
@@ -80,8 +80,12 @@ fn a_cancel_requested_before_the_waiter_id_is_forwarded_when_it_arrives() {
     assert!(wakers.is_empty());
     assert_eq!(cancel_of(&requests), None, "编号未到，只记下意图");
     let id = waiter_id();
-    let Effects { wakers, requests } =
-        coordinator.accept(SHARD, unit, Report::Pop(PopReply::Enqueued(id)), &mut clock);
+    let Effects { wakers, requests } = coordinator.accept(
+        SHARD,
+        unit,
+        Report::Pop(PopOutcome::Enqueued(id, ())),
+        &mut clock,
+    );
     assert_eq!(
         cancel_of(&requests),
         Some((SHARD, id)),
@@ -121,8 +125,12 @@ fn a_detached_unit_never_wakes_and_is_reclaimed_once_no_replies_are_due() {
     assert!(!flag.is_set(), "析构句柄不唤醒");
 
     let id = waiter_id();
-    let Effects { wakers, requests } =
-        coordinator.accept(SHARD, unit, Report::Pop(PopReply::Enqueued(id)), &mut clock);
+    let Effects { wakers, requests } = coordinator.accept(
+        SHARD,
+        unit,
+        Report::Pop(PopOutcome::Enqueued(id, ())),
+        &mut clock,
+    );
     assert_eq!(cancel_of(&requests), Some((SHARD, id)));
     assert!(wakers.is_empty(), "脱离句柄的待定单元不唤醒");
     assert!(!coordinator.is_empty(), "等交接或取消的回复");
@@ -145,7 +153,7 @@ fn a_ready_unit_is_reclaimed_as_soon_as_it_is_detached() {
     let Effects { wakers, requests } = coordinator.accept(
         SHARD,
         unit,
-        Report::Pop(PopReply::Popped(Ok(Bytes::from_static(b"a")))),
+        Report::Pop(PopOutcome::Popped(Ok(Bytes::from_static(b"a")))),
         &mut clock,
     );
     assert!(wakers.is_empty() && requests.is_empty());

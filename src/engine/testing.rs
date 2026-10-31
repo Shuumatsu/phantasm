@@ -19,10 +19,14 @@ pub(crate) use super::site::{MessageKind, Observed};
 use super::vocabulary::operation::{BorrowedOperation, Operation};
 pub(crate) use super::vocabulary::routing::key_on;
 pub(crate) use super::vocabulary::unit_address::UnitTag;
-use super::{BUCKET_BITS, Elements, Engine, Handle, Message, Outcomes, Submitted, Unit, WrongType};
+use super::{Elements, Engine, Handle, Message, Outcomes, Submitted, Unit, WrongType};
 use crate::runtime::cores::CoreId;
 use crate::runtime::mailbox::SimulatedNetwork;
 use crate::runtime::testing::Flag;
+
+/// 测试部署的桶数：桶足够多，测试里的键几乎不落进同一个桶。少桶的部署经
+/// [`Cores::with_bucket_bits`] 建立。
+pub(crate) const BUCKET_BITS: u32 = 16;
 
 /// 同一线程上模拟的一组核。
 pub(crate) struct Cores {
@@ -32,7 +36,7 @@ pub(crate) struct Cores {
 }
 
 impl Cores {
-    /// 各核的物理时钟都从 0 起，由测试拨动；VLL 取部署的桶数。
+    /// 各核的物理时钟都从 0 起，由测试拨动；VLL 取测试部署的桶数。
     pub(crate) fn new(count: usize) -> Self {
         Self::with_bucket_bits(count, BUCKET_BITS)
     }
@@ -127,7 +131,7 @@ impl Cores {
     }
 }
 
-/// `network` 上 `core` 号核的 engine，物理时钟从 0 起，VLL 取部署的桶数。
+/// `network` 上 `core` 号核的 engine，物理时钟从 0 起，VLL 取测试部署的桶数。
 pub(crate) fn engine_on(network: &Rc<SimulatedNetwork<Message>>, core: usize) -> Engine {
     engine_with(network, core, Rc::new(ManualClock::default()), BUCKET_BITS)
 }

@@ -8,10 +8,10 @@ use std::task::{Context, Poll, ready};
 
 use super::outcomes::Outcomes;
 use super::site::Site;
-use super::vocabulary::deferred_wakers;
 use super::vocabulary::unit_address::UnitAddress;
 #[cfg(test)]
 use super::vocabulary::unit_address::UnitTag;
+use super::wakers;
 
 /// 没有当场完成的单元。完成时给出结果；析构即放弃结果：阻塞弹出随之取消等待，其余单元的
 /// 结果丢弃。
@@ -44,7 +44,7 @@ impl<'e> Handle<'e> {
     pub fn cancel_wait(&mut self) {
         if !self.completed {
             let unit = self.unit;
-            deferred_wakers::transition(self.site, |site| ((), site.cancel_wait(unit)));
+            wakers::transition(self.site, |site| ((), site.cancel_wait(unit)));
         }
     }
 
@@ -60,7 +60,7 @@ impl<'e> Future for Handle<'e> {
     fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
         assert!(!self.completed, "句柄完成之后不能再轮询");
         let Self { site, unit, .. } = *self;
-        let polled = deferred_wakers::transition(site, |site| site.poll(unit, context.waker()));
+        let polled = wakers::transition(site, |site| site.poll(unit, context.waker()));
         let outcomes = ready!(polled);
         self.completed = true;
         Poll::Ready(Outcomes::owned(outcomes))
@@ -71,7 +71,7 @@ impl Drop for Handle<'_> {
     fn drop(&mut self) {
         if !self.completed {
             let unit = self.unit;
-            deferred_wakers::transition(self.site, |site| ((), site.abandon(unit)));
+            wakers::transition(self.site, |site| ((), site.abandon(unit)));
         }
     }
 }

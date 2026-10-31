@@ -6,12 +6,15 @@
 //!   单元给出 [`Handle`]。阻塞弹出能当场定下结果时给出结果，否则给出句柄。
 //! - 句柄与结果（`handle`、`outcomes`）：没有当场完成的单元经 [`Handle`] 给出结果；本核单元的
 //!   [`Outcomes`] 持有站点的借用，取结果时逐个执行操作。
-//! - 词汇（`vocabulary`）：engine 各层共用的单元与操作、单元地址、路由（[`shard_of`]）与延后的
-//!   waker，不依赖 engine 的其他模块。
-//! - 站点（`Site`）：本核的协调者（`coordinator`）与参与者（`participant`），本 shard 的 VLL 与
-//!   本核的排序键时钟（`clock`）。协调者与参与者之间只经站点收发消息：发往本核的排进本核的队列，
-//!   发往别的核的经邮箱；请求、报告、裁决与授予见 `message`。单核是核数为 1 的部署，经同一结构
-//!   运行，VLL 恒空。
+//! - 词汇（`vocabulary`）：engine 各层共用的单元与操作、单元地址与路由（[`shard_of`]），不依赖
+//!   engine 的其他模块。
+//! - 延后的 waker（`wakers`）：状态转移把要析构与唤醒的 waker 交回，放回借用之后再处理；句柄与
+//!   扫描任务留下的 waker 各放在一个槽里。不依赖 engine 的其他模块。
+//! - 站点（`Site`）：本核的协调者（`coordinator`）与参与者（`participant`），以及两者共用的排序键
+//!   时钟（`clock`）与观察者。参与者拥有本 shard 与它的 VLL，也判定本核的单元能否当场准入；协调者
+//!   为没有当场完成的单元保留待定单元。两者之间只经站点收发消息：发往本核的排进本核的队列，发往
+//!   别的核的经邮箱；请求、报告、裁决与授予见 `message`。单核是核数为 1 的部署，经同一结构运行，
+//!   VLL 恒空。
 //! - shard：键值存储与阻塞弹出的等待者。等待者的类型是泛型参数，对 shard 不透明。
 //! - 观察：站点在状态转移的关键位置调用 `observe::Observer`，测试构建把事件写进记录器，生产构建
 //!   是空操作。事件只经观察者记下：新增事件在 `observe` 的两个 impl 块里各加一个方法，并加一个
@@ -47,7 +50,8 @@
 //!    `coordinate` 的 `inline(never)`：当场准入的一支就地构造结果，交给协调者的一支与阻塞弹出
 //!    不拖进调用方的栈帧。
 //! 2. [`Unit`] 与 `Operations`（含它的 `IntoIter`）在生产构建里的全部方法，[`Outcomes`] 取结果的
-//!    `next` 与 `execute`，`Shard::execute`、`Site::execute` 与 `admits_locally` 的
+//!    `next` 与 `execute`，逐层转发到 shard 的 `Site::execute`、`Participant::execute` 与
+//!    `Shard::execute`，判定当场准入的 `Site::admits_locally` 与 `Participant::admits` 的
 //!    `inline(always)`：操作留在寄存器里，原因见 `Operations` 的文档。
 //! 3. protocol 层把命令记到单元、按单元结果编码回复的函数的 `inline(always)`：单元与它的结果在
 //!    命令的处理里就地取用。
@@ -85,6 +89,7 @@ pub(crate) mod testing;
 #[cfg(test)]
 mod tests;
 mod vocabulary;
+mod wakers;
 
 use std::cell::{RefCell, RefMut};
 use std::future::{Future, poll_fn};
@@ -93,9 +98,8 @@ use std::rc::Rc;
 
 pub use handle::Handle;
 pub use outcomes::Outcomes;
-pub use site::{BUCKET_BITS, Message, PhysicalClock};
+pub use site::{Message, PhysicalClock};
 use site::{PopOrPending, Site};
-use vocabulary::deferred_wakers;
 pub use vocabulary::operation::{Elements, WrongType};
 pub use vocabulary::routing::shard_of;
 use vocabulary::unit::Operations;
@@ -123,7 +127,9 @@ impl Engine {
 
     /// `mailbox` 所属的核：键按 [`shard_of`] 路由，远端 shard 的操作经邮箱往返；核号与核数
     /// 取自邮箱。排序键的物理时间取自 `clock`，各核的 `clock` 共用一个起点。本 shard 的 VLL 有
-    /// `2^bucket_bits` 个桶：桶少时不同的键常常落进同一个桶，准入因假冲突更保守。
+    /// `2^bucket_bits` 个桶，桶数由部署决定，`bucket_bits` 至多为
+    /// [`MAX_BUCKET_BITS`](crate::vll::MAX_BUCKET_BITS)：桶少时不同的键常常落进同一个桶，准入因
+    /// 假冲突更保守。
     pub fn with_mailbox(
         mailbox: Rc<dyn Mailbox<Message>>,
         clock: Rc<dyn PhysicalClock>,
@@ -146,7 +152,7 @@ impl Engine {
             return Submitted::Pending(Handle::new(&self.site, coordinate(site, operations)));
         }
         // 操作在取结果时才执行，但借用一直持有到结果析构，其间不穿插别的事件。
-        site.observer().executed(None);
+        site.executing_locally();
         Submitted::Ready(Outcomes::executing(site, operations))
     }
 
@@ -158,8 +164,7 @@ impl Engine {
     // 那一支的寄存器分配与栈帧布局。
     #[inline(never)]
     pub fn pop_front_or_wait(&self, key: &[u8]) -> Submitted<'_, 'static> {
-        let popped_or_pending =
-            deferred_wakers::transition(&self.site, |site| site.pop_front_or_wait(key));
+        let popped_or_pending = wakers::transition(&self.site, |site| site.pop_front_or_wait(key));
         match popped_or_pending {
             PopOrPending::Popped(outcomes) => Submitted::Ready(Outcomes::owned(outcomes)),
             PopOrPending::Pending(unit) => Submitted::Pending(Handle::new(&self.site, unit)),
@@ -169,21 +174,21 @@ impl Engine {
     /// 处理别的核经邮箱发来的一条消息；每个发送核的消息按它发出的次序逐条交来。waker 在借用
     /// 之外唤醒。
     pub fn receive(&self, from: CoreId, message: Message) {
-        deferred_wakers::transition(&self.site, |site| ((), site.receive(from, message)));
+        wakers::transition(&self.site, |site| ((), site.receive(from, message)));
     }
 
     /// 扫描本 shard 的 VLL：授予离开之后变得可授予、却不是队首的排队登记，并在同一步级联处理完：
     /// 单 shard 单元执行，阻塞弹出弹出或入队等待者，多 shard 单元的部分向协调者报告授予。单核
     /// 部署的 VLL 恒空，扫描什么也不做。
     pub fn sweep(&self) {
-        deferred_wakers::transition(&self.site, |site| ((), site.sweep()));
+        wakers::transition(&self.site, |site| ((), site.sweep()));
     }
 
     /// 本 shard 需要扫描时就绪：最近一次离开之后仍有排队的登记，并且此后没有扫描过。每次轮询
     /// 各借用一次 engine，不跨越 await 持有借用。
     pub fn until_sweep_needed(&self) -> impl Future<Output = ()> + '_ {
         poll_fn(|context| {
-            deferred_wakers::transition(&self.site, |site| {
+            wakers::transition(&self.site, |site| {
                 site.poll_until_sweep_needed(context.waker())
             })
         })

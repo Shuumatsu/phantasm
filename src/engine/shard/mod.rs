@@ -26,6 +26,16 @@ pub(in crate::engine) enum PopOutcome<T> {
     Enqueued(WaiterId, T),
 }
 
+impl<T> PopOutcome<T> {
+    /// 去掉等待者本身，只留编号。
+    pub(in crate::engine) fn without_waiter(self) -> PopOutcome<()> {
+        match self {
+            Self::Popped(popped) => PopOutcome::Popped(popped),
+            Self::Enqueued(id, _) => PopOutcome::Enqueued(id, ()),
+        }
+    }
+}
+
 /// 阻塞弹出的键：借来的键到入队等待者时才拷贝；拥有的键入队时直接移入。
 pub(in crate::engine) enum BlockingPopKey<'k> {
     Borrowed(&'k [u8]),

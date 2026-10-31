@@ -1,4 +1,4 @@
-//! 服务的配置：按核、按连接的额度，连同 runtime 与 protocol 层各自定义的参数。只有 serving
+//! 服务的配置：按核、按连接的额度，连同 runtime、protocol 层与 VLL 各自定义的参数。只有 serving
 //! 层读取，下层不依赖这里。
 
 use std::num::NonZeroUsize;
@@ -7,6 +7,7 @@ use crate::redis::TransactionQueueLimits;
 use crate::redis::wire::MAX_BULK_LENGTH;
 use crate::runtime::uring::IoUringConfig;
 use crate::runtime::watermark_gate::{InvertedWatermarks, Watermarks};
+use crate::vll::MAX_BUCKET_BITS;
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -21,6 +22,10 @@ pub struct ServerConfig {
     pub limits: Limits,
     /// 每个核的环与 provided buffer 池各按此建立。
     pub io_uring: IoUringConfig,
+    /// 每个 shard 的 VLL 有 `2^vll_bucket_bits` 个桶，`vll_bucket_bits` 至多为
+    /// [`MAX_BUCKET_BITS`]：桶少时不同的键常常落进同一个桶，准入因假冲突更保守；桶多时计数占更多
+    /// 内存。只有多核部署用到 VLL。
+    pub vll_bucket_bits: u32,
 }
 
 /// 按连接计的限额，各核原样使用。
@@ -59,6 +64,11 @@ pub enum ConfigError {
         cores: usize,
         source: InvertedWatermarks,
     },
+    #[error(
+        "vll_bucket_bits（{vll_bucket_bits}）不能超过 {max}：VLL 的访问下标要放得进 u32",
+        max = MAX_BUCKET_BITS
+    )]
+    VllBucketBitsTooLarge { vll_bucket_bits: u32 },
 }
 
 impl ServerConfig {
@@ -71,6 +81,11 @@ impl ServerConfig {
             return Err(ConfigError::FewerConnectionsThanCores {
                 max_connections: self.max_connections,
                 cores: self.cores,
+            });
+        }
+        if self.vll_bucket_bits > MAX_BUCKET_BITS {
+            return Err(ConfigError::VllBucketBitsTooLarge {
+                vll_bucket_bits: self.vll_bucket_bits,
             });
         }
         self.limits.validate()?;
@@ -150,6 +165,7 @@ impl Default for ServerConfig {
             global_output: GLOBAL_OUTPUT,
             limits: Limits::default(),
             io_uring: IoUringConfig::default(),
+            vll_bucket_bits: 16,
         }
     }
 }
@@ -158,6 +174,7 @@ impl Default for ServerConfig {
 mod tests {
     use super::{ConfigError, ServerConfig};
     use crate::runtime::watermark_gate::{InvertedWatermarks, Watermarks};
+    use crate::vll::MAX_BUCKET_BITS;
 
     fn config(cores: usize, max_connections: usize) -> ServerConfig {
         ServerConfig {
@@ -217,6 +234,26 @@ mod tests {
         assert_eq!(
             config(0, 1).validate(),
             Err(ConfigError::Zero { name: "cores" })
+        );
+    }
+
+    #[test]
+    fn vll_bucket_bits_beyond_the_vll_maximum_are_rejected() {
+        let with_bucket_bits = |vll_bucket_bits| ServerConfig {
+            vll_bucket_bits,
+            ..config(2, 2)
+        };
+        assert_eq!(with_bucket_bits(MAX_BUCKET_BITS).validate(), Ok(()));
+        assert_eq!(
+            with_bucket_bits(MAX_BUCKET_BITS + 1).validate(),
+            Err(ConfigError::VllBucketBitsTooLarge {
+                vll_bucket_bits: MAX_BUCKET_BITS + 1
+            })
+        );
+        assert_eq!(
+            ServerConfig::default().validate(),
+            Ok(()),
+            "缺省配置通过校验"
         );
     }
 

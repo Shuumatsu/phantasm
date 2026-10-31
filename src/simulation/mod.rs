@@ -20,8 +20,7 @@ use std::borrow::Cow;
 use proptest::prelude::*;
 use proptest::sample::Index;
 
-use crate::engine::BUCKET_BITS;
-use crate::engine::testing::Cores;
+use crate::engine::testing::{BUCKET_BITS, Cores};
 use driver::Simulation;
 
 const KEYS: usize = 6;
@@ -194,7 +193,7 @@ fn drain() -> impl Strategy<Value = Drain> {
 
 fn deployment() -> impl Strategy<Value = Deployment> {
     // 半数部署的 VLL 只有几个桶：不同的键常常落进同一个桶，假冲突让单元排队、遭到拒绝与重新
-    // 准入；其余部署取生产的桶数。
+    // 准入；其余部署取测试部署的桶数，假冲突几乎没有。
     let bucket_bits = prop_oneof![0..=FEW_BUCKET_BITS, Just(BUCKET_BITS)];
     (2..=4usize, bucket_bits).prop_flat_map(|(cores, bucket_bits)| {
         (

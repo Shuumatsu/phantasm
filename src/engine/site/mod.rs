@@ -1,15 +1,17 @@
 //! 站点：本核的协调者与参与者，以及两者之间的路由。
 //!
-//! 协调者一侧为本核提交、没有当场完成的单元保留待定单元；参与者一侧经本 shard 的 VLL 准入收到
-//! 的请求，获得授予时执行。两侧之间只经 [`Site::send`] 收发消息：发往本核的排进本核的队列，发往
-//! 别的核的经邮箱。发往同一个核的消息按发出的次序处理，目的地是本核还是别的核都一样。
+//! 协调者（`coordinator`）为本核提交、没有当场完成的单元保留待定单元；参与者（`participant`）拥有
+//! 本 shard 与它的 VLL，经 VLL 准入收到的请求，获得授予时执行，本核的单元能否当场准入也由它判定。
+//! 两侧之间只经 [`Site::send`] 收发消息：发往本核的排进本核的队列，发往别的核的经邮箱。发往同一个
+//! 核的消息按发出的次序处理，目的地是本核还是别的核都一样。
 //!
 //! 每个入口返回之前按次序处理本核的队列，直到队列为空：处理一条消息时再发往本核的消息排在
 //! 队尾，不递归处理。所以入口之间本核的队列总是空的。
 //!
-//! 站点持有本 shard 的 VLL 与本核的排序键时钟。单核是核数为 1 的部署，经同一结构运行，VLL 恒空：
-//! 键都路由到本核，VLL 为空时单元都当场准入，阻塞弹出都当场弹出或入队等待者，协调者只会发出不经
-//! VLL 的取消，所以 VLL 从不出现登记。单核因此从不取排序键，消息也都发往本核，不经邮箱。
+//! 站点持有本核的排序键时钟与观察者，两侧共用，需要时借出。单核是核数为 1 的部署，经同一结构
+//! 运行，VLL 恒空：键都路由到本核，VLL 为空时单元都当场准入，阻塞弹出都当场弹出或入队等待者，
+//! 协调者只会发出不经 VLL 的取消，所以 VLL 从不出现登记。单核因此从不取排序键，消息也都发往本核，
+//! 不经邮箱。
 
 mod clock;
 mod coordinator;
@@ -24,46 +26,43 @@ use std::task::{Poll, Waker};
 use bytes::Bytes;
 
 use super::observe::Observer;
-use super::shard::Shard;
-use super::vocabulary::deferred_wakers::DeferredWakers;
-use super::vocabulary::operation::{BorrowedOperation, Outcome, OwnedOutcomes};
+use super::shard::PopOutcome;
+use super::vocabulary::operation::{
+    BorrowedOperation, Outcome, OwnedOutcomes, blocking_pop_outcomes,
+};
 use super::vocabulary::routing::shard_of;
 use super::vocabulary::unit::Operations;
 use super::vocabulary::unit_address::UnitAddress;
+use super::wakers::{DeferredWakers, WakerSlot};
 use crate::runtime::cores::{CoreId, Mailbox};
-use crate::vll::Vll;
 use clock::Clock;
 #[cfg(test)]
 pub(super) use clock::ManualClock;
 pub use clock::PhysicalClock;
 use coordinator::{Coordinator, Effects};
+use message::Body;
 pub use message::Message;
-use message::{Body, Request};
 #[cfg(test)]
 pub(crate) use message::{MessageKind, Observed};
-use participant::{Participant, Registrant, Reports, accessing, conflict, popping};
+use participant::{Participant, Reports};
 use single_core::{NeverRead, NoPeers};
 
-/// 部署缺省的桶数：每个 shard 的 VLL 取 2^16 = 65,536 个桶，限定假冲突的概率与计数占用的内存。
-pub const BUCKET_BITS: u32 = 16;
-
-/// 本核的 shard、协调者、观察者与本核的队列，核数与通往别的核的邮箱，本 shard 的 VLL 与本核的
-/// 时钟。shard 上的等待者是单元地址。
+/// 本核的协调者与参与者、两侧共用的时钟与观察者、本核的队列，以及核号、核数与通往别的核的邮箱。
 pub(super) struct Site {
-    shard: Shard<UnitAddress>,
-    coordinator: Coordinator,
-    observer: Observer,
-    /// 本核的队列：发往本核、还没处理的消息，按发出的次序。
-    deliveries: VecDeque<Body>,
+    /// 本核的核号，取自邮箱：键在不在本核、消息发不发往本核都据此判定。
+    here: CoreId,
     /// 核数（含本核），取自邮箱：键据此路由到所属的 shard。
     cores: usize,
     mailbox: Rc<dyn Mailbox<Message>>,
-    /// 本 shard 在途的登记。
-    vll: Vll<Registrant>,
+    /// 本核的队列：发往本核、还没处理的消息，按发出的次序。
+    deliveries: VecDeque<Body>,
+    coordinator: Coordinator,
+    participant: Participant,
     /// 本核的排序键时钟，协调者与参与者共用。
     clock: Clock,
+    observer: Observer,
     /// 扫描任务等 VLL 需要扫描时留下的 waker。
-    sweep_waker: Option<Waker>,
+    sweep_waker: WakerSlot,
 }
 
 /// 阻塞弹出当场弹出的结果，或者等结果的待定单元。
@@ -87,31 +86,45 @@ impl Site {
     ) -> Self {
         let (here, cores) = (mailbox.core(), mailbox.cores());
         Self {
-            shard: Shard::new(),
-            coordinator: Coordinator::new(here),
-            observer: Observer::new(here),
-            deliveries: VecDeque::new(),
+            here,
             cores,
             mailbox,
-            vll: Vll::new(bucket_bits),
+            deliveries: VecDeque::new(),
+            coordinator: Coordinator::new(here),
+            participant: Participant::new(bucket_bits),
             clock: Clock::new(here, cores, physical),
-            sweep_waker: None,
+            observer: Observer::new(here),
+            sweep_waker: WakerSlot::default(),
         }
     }
 
+    /// 单元当场准入：键都在本核，并且参与者当场准入它。
     #[inline(always)]
-    pub(super) fn observer(&self) -> &Observer {
-        &self.observer
+    pub(super) fn admits_locally(&self, operations: &Operations<'_>) -> bool {
+        // 只有一个 shard 时键都在本核，VLL 恒空（见模块文档）：不必散列键，也不必判定冲突。
+        if self.cores == 1 {
+            return true;
+        }
+        operations
+            .iter()
+            .all(|operation| shard_of(operation.key(), self.cores) == self.here)
+            && self.participant.admits(operations)
+    }
+
+    /// 本核当场准入的单元开始执行：记下执行。
+    #[inline(always)]
+    pub(super) fn executing_locally(&self) {
+        self.observer.executed(None);
     }
 
     /// 本核单元的一个操作。[`Self::run_remaining`] 执行余下的操作并收尾。
     #[inline(always)]
     pub(super) fn execute(&mut self, operation: BorrowedOperation<'_>) -> Outcome<&[u8]> {
-        self.shard.execute(operation)
+        self.participant.execute(operation)
     }
 
     pub(super) fn has_created_lists(&self) -> bool {
-        self.shard.has_created_lists()
+        self.participant.has_created_lists()
     }
 
     /// 执行本核单元余下的操作，再收尾：把单元新建的列表交接给等待者。
@@ -120,25 +133,10 @@ impl Site {
         remaining: impl IntoIterator<Item = BorrowedOperation<'k>>,
     ) -> DeferredWakers {
         let ((), wakers) = self.enter(|site, _| {
-            let reports = site.participant().run_remaining(remaining);
+            let reports = site.participant.run_remaining(remaining, &site.observer);
             site.send_reports(reports);
         });
         wakers
-    }
-
-    /// 单元当场准入：键都在本核，并且本 shard 的 VLL 为空或与在途的登记都不冲突。
-    #[inline(always)]
-    pub(super) fn admits_locally(&self, operations: &Operations<'_>) -> bool {
-        // 只有一个 shard 时键都在本核，VLL 恒空（见模块文档）：不必散列键，也不必判定冲突。
-        if self.cores == 1 {
-            return true;
-        }
-        let here = self.coordinator.here();
-        operations
-            .iter()
-            .all(|operation| shard_of(operation.key(), self.cores) == here)
-            // 冲突判定只拿到各操作的副本，拿不到 `Operations` 的地址：它才能留在寄存器里。
-            && conflict(&self.vll, || operations.iter().map(accessing)).is_none()
     }
 
     /// 单元不能当场准入：交给协调者，由协调者拆分成各 shard 上的部分并按部分数决定协议，发出的
@@ -163,9 +161,8 @@ impl Site {
     /// 这样做，结果随 `Pop` 回来。本核的当场弹出不插入待定单元。
     pub(super) fn pop_front_or_wait(&mut self, key: &[u8]) -> (PopOrPending, DeferredWakers) {
         self.enter(|site, wakers| {
-            let here = site.coordinator.here();
             let shard = shard_of(key, site.cores);
-            if shard != here || conflict(&site.vll, || [popping(key)]).is_some() {
+            if shard != site.here || !site.participant.admits_pop(key) {
                 let key = Bytes::copy_from_slice(key);
                 let (unit, effects) =
                     site.coordinator
@@ -173,11 +170,26 @@ impl Site {
                 site.follow(unit, effects, wakers);
                 return PopOrPending::Pending(unit);
             }
-            let (participant, coordinator, observer) = site.split();
-            let (popped_or_pending, reports) = participant
-                .pop_locally(key, || coordinator.insert_pop_front_or_wait(here, observer));
+            // 参与者入队等待者的同一步，向协调者插入等待者的待定单元。
+            let Self {
+                here,
+                participant,
+                coordinator,
+                observer,
+                ..
+            } = site;
+            let (outcome, reports) = participant.pop_locally(
+                key,
+                || coordinator.insert_pop_front_or_wait(*here, observer),
+                observer,
+            );
             site.send_reports(reports);
-            popped_or_pending
+            match outcome {
+                PopOutcome::Popped(popped) => {
+                    PopOrPending::Popped(blocking_pop_outcomes(popped.map(Some)))
+                }
+                PopOutcome::Enqueued(_, unit) => PopOrPending::Pending(unit),
+            }
         })
     }
 
@@ -221,7 +233,7 @@ impl Site {
     /// 扫描本 shard 的 VLL：授予离开之后变得可授予的排队登记，在同一步处理完。
     pub(super) fn sweep(&mut self) -> DeferredWakers {
         let ((), wakers) = self.enter(|site, _| {
-            let reports = site.participant().sweep();
+            let reports = site.participant.sweep(&site.observer);
             site.send_reports(reports);
         });
         wakers
@@ -231,17 +243,11 @@ impl Site {
     /// `waker`，入口返回之前需要扫描时唤醒它；换下的 waker 留到借用之外析构。
     pub(super) fn poll_until_sweep_needed(&mut self, waker: &Waker) -> (Poll<()>, DeferredWakers) {
         let mut wakers = DeferredWakers::default();
-        let registered = &mut self.sweep_waker;
-        if self.vll.needs_sweep() {
-            wakers.drop_later(registered.take());
+        if self.participant.needs_sweep() {
+            self.sweep_waker.discard(&mut wakers);
             return (Poll::Ready(()), wakers);
         }
-        if !registered
-            .as_ref()
-            .is_some_and(|registered| registered.will_wake(waker))
-        {
-            wakers.drop_later(registered.replace(waker.clone()));
-        }
+        self.sweep_waker.register(waker, &mut wakers);
         (Poll::Pending, wakers)
     }
 
@@ -260,56 +266,29 @@ impl Site {
     /// 按发出的次序处理本核的队列，直到队列为空。登记只在入口之内离开，所以入口返回之前 VLL
     /// 需要扫描时唤醒扫描任务。
     fn drain(&mut self, wakers: &mut DeferredWakers) {
-        let here = self.coordinator.here();
         while let Some(body) = self.deliveries.pop_front() {
-            self.handle(here, body, wakers);
+            self.handle(self.here, body, wakers);
         }
-        if self.vll.needs_sweep() {
-            wakers.wake_later(self.sweep_waker.take());
+        if self.participant.needs_sweep() {
+            self.sweep_waker.wake(wakers);
         }
     }
 
-    /// `from` 发来的一条消息：请求由参与者一侧处理，报告交给协调者那里的待定单元。
+    /// `from` 发来的一条消息：请求交给参与者，报告交给协调者那里的待定单元。
     fn handle(&mut self, from: CoreId, body: Body, wakers: &mut DeferredWakers) {
         match body {
             Body::Request { unit, request } => {
                 debug_assert_eq!(unit.coordinator(), from, "请求来自单元的协调者");
-                self.serve(unit, request);
+                let reports =
+                    self.participant
+                        .serve(unit, request, &mut self.clock, &self.observer);
+                self.send_reports(reports);
             }
             Body::Report { unit, report } => {
                 let effects = self.coordinator.accept(from, unit, report, &mut self.clock);
                 self.follow(unit, effects, wakers);
             }
         }
-    }
-
-    /// 参与者一侧：请求经 VLL 准入，报告发回单元的协调者。取消只动等待者，不经 VLL。
-    fn serve(&mut self, unit: UnitAddress, request: Request) {
-        let participant = self.participant();
-        let reports = match request {
-            Request::Execute(operations) => participant.execute(unit, operations),
-            Request::PopFrontOrWait { key } => participant.pop_front_or_wait(unit, key),
-            Request::Admit { key, operations } => participant.admit(unit, key, operations),
-            Request::Readmit { registration, key } => participant.readmit(registration, key),
-            Request::Proceed(registration) => participant.proceed(registration),
-            Request::Depart(registration) => participant.depart(registration),
-            Request::Cancel(id) => participant.cancel(unit, id),
-        };
-        self.send_reports(reports);
-    }
-
-    /// 本核的参与者，借用 shard、VLL、时钟与观察者。
-    fn participant(&mut self) -> Participant<'_> {
-        self.split().0
-    }
-
-    /// 参与者、协调者与观察者的拆借用：本核的阻塞弹出在参与者入队等待者的同一步，向协调者插入
-    /// 等待者的待定单元。
-    fn split(&mut self) -> (Participant<'_>, &mut Coordinator, &Observer) {
-        let observer = &self.observer;
-        let participant =
-            Participant::new(&mut self.shard, &mut self.vll, &mut self.clock, observer);
-        (participant, &mut self.coordinator, observer)
     }
 
     /// 参与者的报告按次序发往各自单元的协调者。
@@ -329,7 +308,7 @@ impl Site {
 
     /// 发往本核的消息排进本核的队列，发往别的核的经邮箱。
     fn send(&mut self, to: CoreId, body: Body) {
-        if to == self.coordinator.here() {
+        if to == self.here {
             self.deliveries.push_back(body);
         } else {
             self.mailbox.send(to, Message(body));
@@ -338,19 +317,16 @@ impl Site {
 
     #[cfg(test)]
     pub(super) fn is_quiescent(&self) -> bool {
-        self.deliveries.is_empty()
-            && self.coordinator.is_empty()
-            && !self.shard.has_waiters()
-            && self.vll.is_empty()
+        self.deliveries.is_empty() && self.coordinator.is_empty() && self.participant.is_quiescent()
     }
 
     #[cfg(test)]
     pub(super) fn check_invariants(&self) {
-        self.vll.check_invariant();
+        self.participant.check_invariants();
     }
 
     #[cfg(test)]
     pub(super) fn needs_sweep(&self) -> bool {
-        self.vll.needs_sweep()
+        self.participant.needs_sweep()
     }
 }
