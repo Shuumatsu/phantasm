@@ -1,22 +1,25 @@
+//! 一帧请求的处理：解析之后事务打开时交给会话排队，否则按 [`plan`] 执行；当场完成的写回复，
+//! 没有当场完成的交回挂起的回复。
+
 use super::command::{BorrowedCommand, OwnedCommand, Request, TransactionControl, parse_request};
 use super::pending::PendingReply;
-use super::session::{Session, TransactionError};
-use super::shape::{
-    UnitReply, unit_for, unit_for_transaction, write_blocking_pop, write_hello, write_pong,
-};
+use super::reply::{write_blocking_pop, write_engine_free, write_outcomes};
+use super::session::{Enqueued, Session, TransactionError};
 use super::sink::{ReplySink, write_error};
+use super::translate::{Plan, UnitReply, plan, unit_for_transaction};
 use super::wire::{ErrorReply, RequestFrame};
 use crate::engine::{Engine, Submitted};
 
 #[must_use = "等待中的回复要等它写入，否则回复丢失"]
-pub enum Handled<'engine> {
+pub(crate) enum Handled<'engine> {
     Replied,
     /// 单元没有当场完成：调用方在帧处理之外等它完成；等待期间不得处理该连接的后续请求，否则
     /// 回复乱序。
     Awaiting(PendingReply<'engine>),
 }
 
-pub fn handle_request<'engine>(
+/// 处理一帧请求：当场完成时回复已经写进 `sink`，否则交回挂起的回复。
+pub(crate) fn handle_request<'engine>(
     frame: &RequestFrame<'_>,
     session: &mut Session,
     engine: &'engine Engine,
@@ -30,37 +33,31 @@ pub fn handle_request<'engine>(
         Err(error) => return reject(session, sink, &error),
     };
 
-    if let Some(queued) = session.enqueue(command) {
-        return match queued {
-            Ok(()) => {
-                sink.reply(|encoder| encoder.simple_string("QUEUED"));
-                Handled::Replied
-            }
-            Err(error) => reject(session, sink, &error),
-        };
+    match session.enqueue(command) {
+        Enqueued::NoTransaction => run(&command, session.client_id(), engine, sink),
+        Enqueued::Queued => {
+            sink.reply(|encoder| encoder.simple_string("QUEUED"));
+            Handled::Replied
+        }
+        Enqueued::Rejected(error) => reject(session, sink, &error),
     }
-
-    run(command, session.client_id(), engine, sink)
 }
 
 fn run<'engine>(
-    command: BorrowedCommand<'_>,
+    command: &BorrowedCommand<'_>,
     client_id: u64,
     engine: &'engine Engine,
     sink: &impl ReplySink,
 ) -> Handled<'engine> {
-    match command {
-        BorrowedCommand::Ping { message } => {
-            sink.reply(|encoder| write_pong(encoder, message));
+    match plan(command, client_id) {
+        Plan::EngineFree(reply) => {
+            sink.reply(|encoder| write_engine_free(encoder, &reply));
             Handled::Replied
         }
 
-        BorrowedCommand::Hello => {
-            sink.reply(|encoder| write_hello(encoder, client_id));
-            Handled::Replied
-        }
+        Plan::Unit(unit, reply) => reply_or_pend(engine.submit(unit), reply, sink),
 
-        BorrowedCommand::PopFrontBlocking { key, timeout } => match engine.pop_front_or_wait(key) {
+        Plan::BlockingPop { key, timeout } => match engine.pop_front_or_wait(key) {
             Submitted::Ready(mut outcomes) => {
                 sink.reply(|encoder| write_blocking_pop(encoder, key, outcomes.popped()));
                 Handled::Replied
@@ -69,11 +66,6 @@ fn run<'engine>(
                 Handled::Awaiting(PendingReply::blocking_pop(handle, key, timeout))
             }
         },
-
-        keyed => {
-            let (unit, shape) = unit_for(&keyed, client_id);
-            reply_or_pend(engine.submit(unit), UnitReply::Command(shape), sink)
-        }
     }
 }
 
@@ -100,11 +92,11 @@ fn exec_queued<'engine>(
     engine: &'engine Engine,
     sink: &impl ReplySink,
 ) -> Handled<'engine> {
-    let (unit, shapes) = unit_for_transaction(queued, client_id);
-    reply_or_pend(engine.submit(unit), UnitReply::Transaction(shapes), sink)
+    let (unit, reply) = unit_for_transaction(queued, client_id);
+    reply_or_pend(engine.submit(unit), reply, sink)
 }
 
-/// 单元当场完成时立即写回复，否则连同回复形状交给调用方等待。
+/// 单元当场完成时立即写回复，否则连同回复的形状交给调用方等待。
 // 内联进调用方，提交的结果就地取用，不必整体搬进另一个栈帧。
 #[inline(always)]
 fn reply_or_pend<'engine>(
@@ -114,7 +106,7 @@ fn reply_or_pend<'engine>(
 ) -> Handled<'engine> {
     match submitted {
         Submitted::Ready(mut outcomes) => {
-            sink.reply(|encoder| reply.write(&mut outcomes, encoder));
+            sink.reply(|encoder| write_outcomes(encoder, &reply, &mut outcomes));
             Handled::Replied
         }
         Submitted::Pending(handle) => Handled::Awaiting(PendingReply::outcomes(handle, reply)),
@@ -148,7 +140,7 @@ mod tests {
     use crate::engine::testing::Cores;
     use crate::redis::testing::{Replies, encode_request};
     use crate::redis::wire::RequestAssembler;
-    use crate::redis::{BlockingTimeout, Completion, Session, TransactionQueueLimits};
+    use crate::redis::{BlockingTimeout, ReplyFate, Session, TransactionQueueLimits};
 
     struct Peer<'engine> {
         engine: &'engine Engine,
@@ -192,7 +184,7 @@ mod tests {
         fn replied(&mut self, pending: &mut PendingReply<'engine>) -> Vec<u8> {
             assert_eq!(
                 pending.poll_reply(&mut Context::from_waker(Waker::noop()), &self.output),
-                Poll::Ready(Completion::Replied),
+                Poll::Ready(ReplyFate::Replied),
                 "单元应当已经完成并回复"
             );
             self.output.take()
@@ -203,7 +195,7 @@ mod tests {
         fn dropped(&mut self, pending: &mut PendingReply<'engine>) {
             assert_eq!(
                 pending.poll_reply(&mut Context::from_waker(Waker::noop()), &self.output),
-                Poll::Ready(Completion::ReplyDropped),
+                Poll::Ready(ReplyFate::Dropped),
                 "回复应当已经丢弃"
             );
             assert!(self.output.take().is_empty(), "丢弃的回复不写出");

@@ -7,8 +7,9 @@ use std::task::{Context, Poll, ready};
 use bytes::Bytes;
 
 use super::command::BlockingTimeout;
-use super::shape::{UnitReply, write_blocking_pop};
+use super::reply::{write_blocking_pop, write_outcomes};
 use super::sink::ReplySink;
+use super::translate::UnitReply;
 use crate::engine::Handle;
 
 /// 挂起的回复。析构即放弃回复：阻塞弹出随之取消等待，其余结果丢弃。
@@ -17,7 +18,7 @@ use crate::engine::Handle;
 /// 定下：取消先生效时，期限引起的回复 null，对端关闭引起的丢弃回复；shard 上的弹出或交接先于
 /// 取消时，回复弹出的元素（弹出时键不是列表则是类型错误），与取消的缘由无关。
 #[must_use = "析构即放弃单元的回复"]
-pub struct PendingReply<'engine> {
+pub(crate) struct PendingReply<'engine> {
     handle: Handle<'engine>,
     awaiting: Awaiting,
 }
@@ -44,11 +45,11 @@ enum CancelCause {
 
 /// 句柄完成时回复的去向。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Completion {
+pub(crate) enum ReplyFate {
     /// 回复已写入 sink。
     Replied,
     /// 对端关闭写方向引起的取消先生效：回复丢弃。
-    ReplyDropped,
+    Dropped,
 }
 
 impl<'engine> PendingReply<'engine> {
@@ -75,12 +76,12 @@ impl<'engine> PendingReply<'engine> {
     }
 
     /// 单元在等别的连接，可能一直等下去：阻塞弹出入队了等待者。其余单元的结果总会到齐。
-    pub fn waits_for_other_connections(&self) -> bool {
+    pub(crate) fn waits_for_other_connections(&self) -> bool {
         matches!(self.awaiting, Awaiting::BlockingPop { .. }) && self.handle.is_waiter()
     }
 
     /// 阻塞弹出的超时；其余单元没有。期限由调用方按自己的时钟从超时算出。
-    pub fn timeout(&self) -> Option<BlockingTimeout> {
+    pub(crate) fn timeout(&self) -> Option<BlockingTimeout> {
         match self.awaiting {
             Awaiting::BlockingPop { timeout, .. } => Some(timeout),
             Awaiting::Outcomes { .. } => None,
@@ -89,13 +90,13 @@ impl<'engine> PendingReply<'engine> {
 
     /// 期限已到：取消阻塞弹出的等待，回复见 [`PendingReply`]。调用方随后再轮询
     /// [`Self::poll_reply`] 写入回复。
-    pub fn expire(&mut self) {
+    pub(crate) fn expire(&mut self) {
         self.cancel_for(CancelCause::Expired);
     }
 
     /// 对端关闭了写方向，不再等别的连接：阻塞弹出随之取消等待，回复见 [`PendingReply`]；其余
     /// 单元不等别的连接，照常完成。调用方随后再轮询 [`Self::poll_reply`]。
-    pub fn cancel_for_peer_close(&mut self) {
+    pub(crate) fn cancel_for_peer_close(&mut self) {
         self.cancel_for(CancelCause::PeerClosed);
     }
 
@@ -112,11 +113,11 @@ impl<'engine> PendingReply<'engine> {
     }
 
     /// 句柄完成时把回复写进 `sink`，恰好一次；对端关闭引起的取消先生效时不写，回复丢弃。
-    pub fn poll_reply(
+    pub(crate) fn poll_reply(
         &mut self,
         context: &mut Context<'_>,
         sink: &impl ReplySink,
-    ) -> Poll<Completion> {
+    ) -> Poll<ReplyFate> {
         let mut outcomes = ready!(Pin::new(&mut self.handle).poll(context));
         match &self.awaiting {
             Awaiting::BlockingPop { key, cancelled, .. } => {
@@ -124,14 +125,14 @@ impl<'engine> PendingReply<'engine> {
                 // 阻塞弹出只在取消先生效时结果为空。
                 if matches!(popped, Ok(None)) && matches!(cancelled, Some(CancelCause::PeerClosed))
                 {
-                    return Poll::Ready(Completion::ReplyDropped);
+                    return Poll::Ready(ReplyFate::Dropped);
                 }
                 sink.reply(|encoder| write_blocking_pop(encoder, key, popped));
             }
             Awaiting::Outcomes { reply } => {
-                sink.reply(|encoder| reply.write(&mut outcomes, encoder));
+                sink.reply(|encoder| write_outcomes(encoder, reply, &mut outcomes));
             }
         }
-        Poll::Ready(Completion::Replied)
+        Poll::Ready(ReplyFate::Replied)
     }
 }

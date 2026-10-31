@@ -41,7 +41,7 @@ impl ErrorReply for TransactionError {
 }
 
 #[derive(Debug)]
-pub struct Session {
+pub(crate) struct Session {
     client_id: u64,
     limits: TransactionQueueLimits,
     transaction: Option<Transaction>,
@@ -55,8 +55,20 @@ struct Transaction {
     aborted: bool,
 }
 
+/// 命令交给会话之后的去向。
+#[derive(Debug, PartialEq, Eq)]
+#[must_use = "没有排进事务的命令由调用方执行"]
+pub(super) enum Enqueued {
+    /// 没有打开的事务：命令不排队，由调用方执行。
+    NoTransaction,
+    /// 排进了打开的事务，`EXEC` 时执行。
+    Queued,
+    /// 打开的事务已到排队上限：拒绝这一条，不排进事务。
+    Rejected(TransactionError),
+}
+
 impl Session {
-    pub fn new(client_id: u64, limits: TransactionQueueLimits) -> Self {
+    pub(crate) fn new(client_id: u64, limits: TransactionQueueLimits) -> Self {
         Self {
             client_id,
             limits,
@@ -95,21 +107,20 @@ impl Session {
         }
     }
 
-    /// 事务打开时把命令排进去：超限时拒绝这一条。`None` 表示没有打开的事务。
-    pub(super) fn enqueue(
-        &mut self,
-        command: BorrowedCommand<'_>,
-    ) -> Option<Result<(), TransactionError>> {
-        let transaction = self.transaction.as_mut()?;
+    /// 事务打开时把命令排进去，超限时拒绝这一条。
+    pub(super) fn enqueue(&mut self, command: BorrowedCommand<'_>) -> Enqueued {
+        let Some(transaction) = &mut self.transaction else {
+            return Enqueued::NoTransaction;
+        };
         let size = command.payload_len();
         if transaction.commands.len() >= self.limits.commands
             || transaction.queued_bytes + size > self.limits.bytes
         {
-            return Some(Err(TransactionError::QueueFull));
+            return Enqueued::Rejected(TransactionError::QueueFull);
         }
         transaction.commands.push(command.into_owned());
         transaction.queued_bytes += size;
-        Some(Ok(()))
+        Enqueued::Queued
     }
 
     /// 排队期间有命令被拒：`EXEC` 整体拒绝（Redis 的 EXECABORT 语义）。没有打开的事务时什么也不做。
@@ -122,8 +133,24 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
-    use super::{Session, TransactionError, TransactionQueueLimits};
+    use super::{Enqueued, Session, TransactionError, TransactionQueueLimits};
     use crate::redis::command::Command;
+
+    #[test]
+    fn only_an_open_transaction_queues_commands() {
+        let mut session = Session::new(1, TransactionQueueLimits::default());
+        let ping = Command::Ping { message: None };
+        assert_eq!(session.enqueue(ping), Enqueued::NoTransaction);
+
+        session.multi().unwrap();
+        assert_eq!(session.enqueue(ping), Enqueued::Queued);
+        assert_eq!(session.exec(), Ok(vec![ping.into_owned()]));
+        assert_eq!(
+            session.enqueue(ping),
+            Enqueued::NoTransaction,
+            "EXEC 关闭了事务"
+        );
+    }
 
     #[test]
     fn a_rejected_command_is_not_queued() {
@@ -140,7 +167,7 @@ mod tests {
                 key: b"key",
                 value: b"a-long-enough-value",
             }),
-            Some(Err(TransactionError::QueueFull))
+            Enqueued::Rejected(TransactionError::QueueFull)
         );
         assert_eq!(session.exec(), Ok(Vec::new()), "超限的命令不排进事务");
     }

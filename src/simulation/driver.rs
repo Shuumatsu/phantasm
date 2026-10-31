@@ -16,7 +16,7 @@ use crate::engine::testing::{Cores, Recorder};
 use crate::redis::testing::{Replies, encode_request};
 use crate::redis::wire::RequestAssembler;
 use crate::redis::{
-    BlockingTimeout, Completion, Handled, PendingReply, Session, TransactionQueueLimits,
+    BlockingTimeout, Handled, PendingReply, ReplyFate, Session, TransactionQueueLimits,
     handle_request,
 };
 use crate::runtime::testing::Flag;
@@ -387,8 +387,8 @@ impl<'e> Simulation<'e> {
             Poll::Ready(completed) => {
                 live.pending = None;
                 match completed {
-                    Completion::Replied => Polled::Replied,
-                    Completion::ReplyDropped => {
+                    ReplyFate::Replied => Polled::Replied,
+                    ReplyFate::Dropped => {
                         assert!(live.peer_closed, "只有对端关闭写方向之后回复才会丢弃");
                         live.stop_reading();
                         Polled::ReplyDropped

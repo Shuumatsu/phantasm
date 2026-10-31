@@ -4,7 +4,7 @@ mod error;
 mod name;
 mod parsed;
 
-pub use parsed::BlockingTimeout;
+pub(crate) use parsed::BlockingTimeout;
 pub(super) use parsed::{
     BorrowedCommand, Command, OwnedCommand, Request, TransactionControl, parse_request,
 };

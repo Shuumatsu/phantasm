@@ -21,9 +21,6 @@ pub struct ResponseEncoder<'output> {
 }
 
 impl<'output> ResponseEncoder<'output> {
-    /// 编码器只写 RESP3。连接上不记录协议版本：客户端须先发 `HELLO 3`，否则会收到读不懂的回复。
-    pub const PROTOCOL_VERSION: i64 = 3;
-
     pub fn new(output: &'output mut BytesMut) -> Self {
         Self {
             output,

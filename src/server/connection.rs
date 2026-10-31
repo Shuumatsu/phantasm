@@ -13,7 +13,7 @@ use crate::config::Limits;
 use crate::engine::Engine;
 use crate::net::{Receiver, TcpStream};
 use crate::redis::wire::{AssemblyError, RequestAssembler, RequestFrame};
-use crate::redis::{Completion, Handled, PendingReply, Session, handle_request, write_error};
+use crate::redis::{Handled, PendingReply, ReplyFate, Session, handle_request, write_error};
 use crate::runtime::executor::{spawn, yield_now};
 use crate::runtime::timers::sleep_until;
 use crate::runtime::uring::ProvidedBufferLease;
@@ -127,7 +127,7 @@ enum Pause<'engine> {
 }
 
 enum PendingWake {
-    Completed(Completion),
+    Completed(ReplyFate),
     Expired,
     Received(io::Result<Option<ProvidedBufferLease>>),
     /// 单元入队成了等待者：下一次循环以等待者的身份停驻。
@@ -310,8 +310,8 @@ impl<'connection> Reader<'connection> {
                 outbox.reader_waits(waits_for, waiting).await?
             };
             match wake {
-                PendingWake::Completed(Completion::Replied) => return Ok(()),
-                PendingWake::Completed(Completion::ReplyDropped) => {
+                PendingWake::Completed(ReplyFate::Replied) => return Ok(()),
+                PendingWake::Completed(ReplyFate::Dropped) => {
                     return Err(ReadEnd::PeerClosed);
                 }
                 PendingWake::BecameWaiter => {}

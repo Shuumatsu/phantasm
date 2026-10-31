@@ -4,20 +4,20 @@ use bytes::Bytes;
 
 use super::error::ParseError;
 use super::name::CommandName;
-use crate::redis::wire::ResponseEncoder;
+use crate::redis::wire::PROTOCOL_VERSION;
 
 type Arguments<'a> = &'a [&'a [u8]];
 
 /// Redis 的 `timeout 0` 表示永久阻塞，故单列 `Forever`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BlockingTimeout {
+pub(crate) enum BlockingTimeout {
     Forever,
     After(Duration),
 }
 
 impl BlockingTimeout {
     /// `None` 表示一直等；超出 `Instant` 范围的截止时刻同样视为一直等。
-    pub fn deadline_from(self, now: Instant) -> Option<Instant> {
+    pub(crate) fn deadline_from(self, now: Instant) -> Option<Instant> {
         match self {
             Self::Forever => None,
             Self::After(duration) => now.checked_add(duration),
@@ -262,7 +262,7 @@ fn parse_blocking_timeout(text: &[u8]) -> Result<BlockingTimeout, ParseError> {
 /// 只认规范十进制写法，其余一律 `NOPROTO`；Redis 对非整数回 `ERR`，此处有意简化。
 fn check_protocol_version(text: &[u8]) -> Result<(), ParseError> {
     let mut canonical = itoa::Buffer::new();
-    let canonical = canonical.format(ResponseEncoder::PROTOCOL_VERSION);
+    let canonical = canonical.format(PROTOCOL_VERSION);
     if text != canonical.as_bytes() {
         return Err(ParseError::UnsupportedProtocolVersion);
     }
