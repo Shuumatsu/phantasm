@@ -12,9 +12,8 @@ use std::rc::Rc;
 use std::sync::atomic::{Ordering, fence};
 use std::task::{Poll, Waker};
 
-use super::Mailbox;
 use super::channel::{Consumer, Producer, channel};
-use crate::runtime::cores::CoreId;
+use crate::runtime::cores::{CoreId, Mailbox};
 use crate::runtime::{EventLoop, Poller};
 
 /// 一个核的邮箱端：发往各核与来自各核的通道。在一个线程上一起建立，各自移到所属核的线程上挂到
@@ -282,8 +281,8 @@ mod tests {
     use io_uring::IoUring;
 
     use super::{CoreMailbox, Inbox};
-    use crate::runtime::cores::{CoreId, StandIn, WakeError, group};
-    use crate::runtime::mailbox::Mailbox;
+    use crate::runtime::cores::{CoreId, Mailbox, WakeError};
+    use crate::runtime::group::{StandIn, group};
     use crate::runtime::uring::IoUringConfig;
     use crate::runtime::uring::testing::not_a_ring;
     use crate::runtime::{EventLoop, EventLoopError};
@@ -390,8 +389,8 @@ mod tests {
         assert!(
             matches!(
                 &error,
-                EventLoopError::Wake(WakeError { peer, error })
-                    if *peer == PEER && error.raw_os_error() == Some(libc::EBADFD)
+                EventLoopError::Wake(WakeError { peer, source })
+                    if *peer == PEER && source.raw_os_error() == Some(libc::EBADFD)
             ),
             "{error}"
         );

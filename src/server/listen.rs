@@ -10,7 +10,8 @@ use crate::config::{ConfigError, ServerConfig};
 use crate::engine::Message;
 use crate::net::TcpListener;
 use crate::runtime::EventLoopError;
-use crate::runtime::cores::{self, CoreId, Shutdown};
+use crate::runtime::cores::CoreId;
+use crate::runtime::group::{Shutdown, group};
 use crate::runtime::mailbox::CoreMailbox;
 
 const LISTEN_BACKLOG: i32 = 1024;
@@ -80,7 +81,7 @@ impl Server {
         let Self { config, listeners } = self;
         let cores = listeners.len();
         let cpus = per_core::allowed_cpus();
-        let (members, shutdown) = cores::group(cores);
+        let (members, shutdown) = group(cores);
         let mailboxes: Vec<Option<CoreMailbox<Message>>> = if cores == 1 {
             vec![None]
         } else {
@@ -143,7 +144,7 @@ fn stop_all(shutdown: &Shutdown, threads: Vec<JoinHandle<()>>) {
         .stop()
         .into_iter()
         .map(|failure| {
-            tracing::error!(core = %failure.peer, error = %failure.error, "无法唤醒核，它留在后台运行");
+            tracing::error!(core = %failure.peer, error = %failure.source, "无法唤醒核，它留在后台运行");
             failure.peer
         })
         .collect();

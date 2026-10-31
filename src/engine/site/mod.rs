@@ -30,8 +30,7 @@ use super::vocabulary::operation::{BorrowedOperation, Outcome, OwnedOutcomes};
 use super::vocabulary::routing::shard_of;
 use super::vocabulary::unit::Operations;
 use super::vocabulary::unit_address::UnitAddress;
-use crate::runtime::cores::CoreId;
-use crate::runtime::mailbox::Mailbox;
+use crate::runtime::cores::{CoreId, Mailbox};
 use crate::vll::Vll;
 use clock::Clock;
 #[cfg(test)]

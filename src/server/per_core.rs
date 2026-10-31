@@ -13,8 +13,9 @@ use crate::config::ServerConfig;
 use crate::engine::{BUCKET_BITS, Engine, Message, PhysicalClock};
 use crate::net::TcpListener;
 use crate::runtime::EventLoop;
-use crate::runtime::cores::{CoreId, Member};
+use crate::runtime::cores::CoreId;
 use crate::runtime::executor::{spawn, yield_now};
+use crate::runtime::group::Member;
 use crate::runtime::mailbox::{CoreMailbox, Inbox};
 
 /// 每个核的多发 accept 在待取连接到达此值时被取消，取尽之后才重新提交，其余连接留在 backlog。它只

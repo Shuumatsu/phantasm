@@ -4,7 +4,8 @@ use std::io;
 use std::rc::Rc;
 use std::time::Instant;
 
-use crate::runtime::cores::{CoreId, Member, Parking, WakeError};
+use crate::runtime::cores::{CoreId, WakeError};
+use crate::runtime::group::Member;
 use crate::runtime::uring::{self, DriveError, IoUringConfig, Wait};
 use crate::runtime::{executor, timers};
 
@@ -25,10 +26,7 @@ impl From<DriveError> for EventLoopError {
         match error {
             DriveError::NothingToWaitFor => Self::Stalled,
             DriveError::Io(error) => Self::Io(error),
-            DriveError::Wake { core, error } => Self::Wake(WakeError {
-                peer: CoreId::new(core),
-                error,
-            }),
+            DriveError::Wake(error) => Self::Wake(error),
         }
     }
 }
@@ -48,7 +46,7 @@ pub(crate) trait Poller {
 pub struct EventLoop {
     /// 卸载时最先放下，见 [`EventLoop`] 的 `Drop`。
     reactor: Option<uring::ReactorGuard>,
-    parking: Parking,
+    member: Member,
     pollers: Vec<Rc<dyn Poller>>,
 }
 
@@ -66,30 +64,30 @@ impl EventLoop {
     /// 不在任何核组里的事件循环：别的线程唤醒不了它，无事可等时以 [`EventLoopError::Stalled`]
     /// 结束。
     pub fn new(config: &IoUringConfig) -> io::Result<Self> {
-        Self::with_parking(config, Parking::alone())
+        Self::with_member(config, Member::alone())
     }
 
     /// 作为 `member` 那个核的事件循环：发布本核的环供同组的核唤醒，进入内核等待之前停泊并复查。
     pub fn join(config: &IoUringConfig, member: Member) -> io::Result<Self> {
-        let event_loop = Self::with_parking(config, Parking::from(member))?;
-        event_loop.parking.publish_ring()?;
+        let event_loop = Self::with_member(config, member)?;
+        event_loop.member.publish_ring()?;
         Ok(event_loop)
     }
 
-    fn with_parking(config: &IoUringConfig, parking: Parking) -> io::Result<Self> {
+    fn with_member(config: &IoUringConfig, member: Member) -> io::Result<Self> {
         Ok(Self {
             reactor: Some(uring::install(config)?),
-            parking,
+            member,
             pollers: Vec::new(),
         })
     }
 
     pub fn core(&self) -> CoreId {
-        self.parking.core()
+        self.member.core()
     }
 
     pub fn cores(&self) -> usize {
-        self.parking.cores()
+        self.member.cores()
     }
 
     pub(crate) fn add_poller(&mut self, poller: Rc<dyn Poller>) {
@@ -134,7 +132,7 @@ impl EventLoop {
                 (false, None) => Wait::Indefinitely,
             };
             self.enter_kernel(max_wait)?;
-            if self.parking.stopping() {
+            if self.member.stopping() {
                 return Err(EventLoopError::Stopped);
             }
         }
@@ -144,12 +142,12 @@ impl EventLoop {
     /// 已经置位或者 poller 有工作时不阻塞。
     fn enter_kernel(&self, max_wait: Wait) -> Result<(), EventLoopError> {
         for poller in &self.pollers {
-            poller.wake_peers(&mut |peer| self.parking.claim(peer));
+            poller.wake_peers(&mut |peer| self.member.claim(peer));
         }
         let blocks = !matches!(max_wait, Wait::Never);
         let max_wait = if blocks
             && !self
-                .parking
+                .member
                 .park(|| self.pollers.iter().any(|poller| poller.has_work()))
         {
             Wait::Never
@@ -157,7 +155,7 @@ impl EventLoop {
             max_wait
         };
         let driven = uring::drive(max_wait);
-        self.parking.unpark();
+        self.member.unpark();
         Ok(driven?)
     }
 }

@@ -4,16 +4,15 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 
-use super::Mailbox;
-use crate::runtime::cores::CoreId;
+use crate::runtime::cores::{CoreId, Mailbox};
 
-pub(crate) struct InProcessNetwork<M> {
+pub(crate) struct SimulatedNetwork<M> {
     cores: usize,
     /// 第 `from × cores + to` 条是 `from` 发往 `to` 的通道。
     channels: RefCell<Vec<VecDeque<M>>>,
 }
 
-impl<M> InProcessNetwork<M> {
+impl<M> SimulatedNetwork<M> {
     pub(crate) fn new(cores: usize) -> Rc<Self> {
         Rc::new(Self {
             cores,
@@ -21,9 +20,9 @@ impl<M> InProcessNetwork<M> {
         })
     }
 
-    pub(crate) fn mailbox(self: &Rc<Self>, core: CoreId) -> InProcessMailbox<M> {
+    pub(crate) fn mailbox(self: &Rc<Self>, core: CoreId) -> SimulatedMailbox<M> {
         assert!(core.index() < self.cores, "核号 {core} 超出核数");
-        InProcessMailbox {
+        SimulatedMailbox {
             network: Rc::clone(self),
             core,
         }
@@ -60,12 +59,12 @@ impl<M> InProcessNetwork<M> {
 }
 
 /// 一个模拟核的邮箱端。
-pub(crate) struct InProcessMailbox<M> {
-    network: Rc<InProcessNetwork<M>>,
+pub(crate) struct SimulatedMailbox<M> {
+    network: Rc<SimulatedNetwork<M>>,
     core: CoreId,
 }
 
-impl<M> Mailbox<M> for InProcessMailbox<M> {
+impl<M> Mailbox<M> for SimulatedMailbox<M> {
     fn core(&self) -> CoreId {
         self.core
     }
@@ -83,12 +82,12 @@ impl<M> Mailbox<M> for InProcessMailbox<M> {
 
 #[cfg(test)]
 mod tests {
-    use super::{CoreId, InProcessNetwork, Mailbox};
+    use super::{CoreId, Mailbox, SimulatedNetwork};
 
     #[test]
     fn each_channel_delivers_in_send_order() {
         let core = CoreId::new;
-        let network = InProcessNetwork::new(3);
+        let network = SimulatedNetwork::new(3);
         let mailboxes: Vec<_> = (0..3).map(|index| network.mailbox(core(index))).collect();
         assert_eq!((mailboxes[2].core(), mailboxes[2].cores()), (core(2), 3));
 

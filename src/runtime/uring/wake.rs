@@ -9,6 +9,7 @@ use io_uring::types::Fd;
 use io_uring::{IoUring, opcode, squeue};
 
 use super::operation_table::{Completer, completer, wake_user_data};
+use crate::runtime::cores::{CoreId, WakeError};
 
 /// 一组核的环，按核号排列。每个核加入时发布自己的环的副本，副本活到最后一个持有者放下：投递唤醒
 /// 的 reactor 与停机句柄各持有一份，SQE 里的 fd 号在提交之前不会交给别的文件。
@@ -19,23 +20,19 @@ impl Rings {
         Self((0..cores).map(|_| OnceLock::new()).collect())
     }
 
-    pub(crate) fn publish(&self, core: usize, ring: OwnedFd) {
-        let published = self.0[core].set(ring);
+    pub(crate) fn publish(&self, core: CoreId, ring: OwnedFd) {
+        let published = self.0[core.index()].set(ring);
         assert!(published.is_ok(), "核 {core} 的环只发布一次");
     }
 
-    pub(crate) fn get(&self, core: usize) -> Option<BorrowedFd<'_>> {
-        self.0[core].get().map(AsFd::as_fd)
+    pub(crate) fn get(&self, core: CoreId) -> Option<BorrowedFd<'_>> {
+        self.0[core.index()].get().map(AsFd::as_fd)
     }
-}
-
-pub(super) fn core_number(core: usize) -> u32 {
-    u32::try_from(core).expect("核号放得进 user_data 的一半")
 }
 
 /// 唤醒以 `ring` 为环的 `core` 号核：目标核收到带同样 `user_data` 的完成事件；发送方以同样的
 /// `user_data` 收到结果，由此认出唤醒的是哪个核。
-pub(super) fn entry(ring: RawFd, core: u32) -> squeue::Entry {
+pub(super) fn entry(ring: RawFd, core: CoreId) -> squeue::Entry {
     let user_data = wake_user_data(core);
     opcode::MsgRingData::new(Fd(ring), 0, user_data, None)
         .build()
@@ -46,15 +43,19 @@ pub(super) fn entry(ring: RawFd, core: u32) -> squeue::Entry {
 const OUTSIDE_WAKE_ATTEMPTS: usize = 3;
 
 /// 不经本线程的 reactor 唤醒 `rings` 里每个已经发布了环的核：建一个临时环逐个投递，收齐全部结果，
-/// 返回失败的核号与错误。暂时失败（`ENOMEM`、`EAGAIN`）的唤醒重发；目标环的属主线程已经退出
+/// 返回唤醒失败的核。暂时失败（`ENOMEM`、`EAGAIN`）的唤醒重发；目标环的属主线程已经退出
 /// （`EOWNERDEAD`）不算失败，那个核已经停下。
-pub(crate) fn wake_from_outside(rings: &Rings) -> Vec<(usize, io::Error)> {
+pub(crate) fn wake_from_outside(rings: &Rings) -> Vec<WakeError> {
     let mut pending: Vec<_> = rings
         .0
         .iter()
         .enumerate()
-        .filter_map(|(core, ring)| Some((ring.get()?.as_raw_fd(), core_number(core))))
+        .filter_map(|(core, ring)| Some((ring.get()?.as_raw_fd(), CoreId::new(core))))
         .collect();
+    let failed = |peer, errno| WakeError {
+        peer,
+        source: io::Error::from_raw_os_error(errno),
+    };
     let mut failures = Vec::new();
     for attempt in 1..=OUTSIDE_WAKE_ATTEMPTS {
         if pending.is_empty() {
@@ -65,7 +66,7 @@ pub(crate) fn wake_from_outside(rings: &Rings) -> Vec<(usize, io::Error)> {
             Ok(results) => results,
             Err(error) => {
                 let errno = error.raw_os_error().unwrap_or(libc::EIO);
-                failures.extend(pending.iter().map(|&(_, core)| (core, -errno)));
+                failures.extend(pending.iter().map(|&(_, core)| failed(core, errno)));
                 break;
             }
         };
@@ -81,15 +82,12 @@ pub(crate) fn wake_from_outside(rings: &Rings) -> Vec<(usize, io::Error)> {
                             .filter(|&(_, target)| target == core),
                     );
                 }
-                _ => failures.push((core, result)),
+                errno => failures.push(failed(core, errno)),
             }
         }
         pending = retry;
     }
     failures
-        .into_iter()
-        .map(|(core, result)| (core as usize, io::Error::from_raw_os_error(-result)))
-        .collect()
 }
 
 /// 一个临时环投递一轮唤醒，收齐每个目标的结果。
@@ -97,7 +95,7 @@ pub(crate) fn wake_from_outside(rings: &Rings) -> Vec<(usize, io::Error)> {
 /// # Safety
 ///
 /// 每个目标环的 fd 必须在调用期间保持打开。
-unsafe fn wake_once(targets: &[(RawFd, u32)]) -> io::Result<Vec<(u32, i32)>> {
+unsafe fn wake_once(targets: &[(RawFd, CoreId)]) -> io::Result<Vec<(CoreId, i32)>> {
     let entries = u32::try_from(targets.len()).expect("核数放得进 u32");
     let mut ring = IoUring::new(entries)?;
     for &(target, core) in targets {
@@ -112,7 +110,7 @@ unsafe fn wake_once(targets: &[(RawFd, u32)]) -> io::Result<Vec<(u32, i32)>> {
             Err(error) => return Err(error),
         }
         results.extend(ring.completion().map(|event| {
-            let Completer::Wake { core } = completer(event.user_data()) else {
+            let Completer::Wake(core) = completer(event.user_data()) else {
                 unreachable!("临时环上只有唤醒")
             };
             (core, event.result())

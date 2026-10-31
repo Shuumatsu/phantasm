@@ -3,8 +3,7 @@
 
 use super::clock::PhysicalClock;
 use super::message::Message;
-use crate::runtime::cores::CoreId;
-use crate::runtime::mailbox::Mailbox;
+use crate::runtime::cores::{CoreId, Mailbox};
 
 /// 只有本核的邮箱。
 pub(super) struct NoPeers;

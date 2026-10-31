@@ -17,9 +17,10 @@ use std::time::{Duration, Instant};
 
 use io_uring::types::{Fd, SubmitArgs, Timespec};
 use io_uring::{IoUring, opcode, squeue};
-use phantasm::runtime::cores::{CoreId, Member, group};
+use phantasm::runtime::cores::{CoreId, Mailbox};
 use phantasm::runtime::executor::{spawn, yield_now};
-use phantasm::runtime::mailbox::{CoreMailbox, Inbox, Mailbox};
+use phantasm::runtime::group::{Member, group};
+use phantasm::runtime::mailbox::{CoreMailbox, Inbox};
 use phantasm::runtime::timers::sleep_until;
 use phantasm::runtime::uring::IoUringConfig;
 use phantasm::runtime::{EventLoop, EventLoopError};

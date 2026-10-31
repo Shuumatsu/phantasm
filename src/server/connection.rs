@@ -417,7 +417,7 @@ mod tests {
     use crate::redis::wire::RequestAssembler;
     use crate::runtime::EventLoop;
     use crate::runtime::executor::{spawn, yield_now};
-    use crate::runtime::mailbox::InProcessNetwork;
+    use crate::runtime::mailbox::SimulatedNetwork;
     use crate::runtime::timers::sleep_until;
     use crate::runtime::uring::{IoUringConfig, tracked_operation_count};
     use crate::runtime::watermark_gate::{WatermarkGate, Watermarks};
@@ -501,7 +501,7 @@ mod tests {
 
     #[test]
     fn a_non_waiter_pending_holds_earlier_replies_for_one_send() {
-        let network = InProcessNetwork::new(2);
+        let network = SimulatedNetwork::new(2);
         let remote = engine_on(&network, 1);
         let key = key_on(2, 1, "key");
 
@@ -817,7 +817,7 @@ mod tests {
 
     #[test]
     fn a_remote_blocking_pop_that_pops_on_its_shard_replies_to_a_half_closed_peer() {
-        let network = InProcessNetwork::new(2);
+        let network = SimulatedNetwork::new(2);
         let remote = engine_on(&network, 1);
         let list = key_on(2, 1, "list");
         push(&remote, list.as_bytes(), &[b"x"]);

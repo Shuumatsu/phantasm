@@ -6,6 +6,7 @@ use slab::Slab;
 
 use super::multi_shot::MultiShotShared;
 use super::single_shot::SingleShotShared;
+use crate::runtime::cores::CoreId;
 
 /// 取消请求的 `user_data`。它解码出的槽位是 `u32::MAX`，与 [`WAKE_SLOT`] 一样不会与任何
 /// [`OperationId`] 相撞。
@@ -16,7 +17,8 @@ pub(super) const UNTRACKED: u64 = u64::MAX;
 const WAKE_SLOT: u32 = u32::MAX - 1;
 
 /// 唤醒 `core` 号核的 `user_data`。
-pub(super) fn wake_user_data(core: u32) -> u64 {
+pub(super) fn wake_user_data(core: CoreId) -> u64 {
+    let core = u32::try_from(core.index()).expect("核号放得进 user_data 的一半");
     u64::from(core) << 32 | u64::from(WAKE_SLOT)
 }
 
@@ -24,10 +26,8 @@ pub(super) fn wake_user_data(core: u32) -> u64 {
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Completer {
     Operation(OperationId),
-    /// 核间唤醒：别的核唤醒本核，或者本核唤醒 `core` 号核失败。
-    Wake {
-        core: u32,
-    },
+    /// 核间唤醒，带着被唤醒的核：别的核唤醒本核，或者本核唤醒那个核失败。
+    Wake(CoreId),
     Untracked,
 }
 
@@ -35,9 +35,7 @@ pub(super) fn completer(user_data: u64) -> Completer {
     if user_data == UNTRACKED {
         Completer::Untracked
     } else if user_data as u32 == WAKE_SLOT {
-        Completer::Wake {
-            core: (user_data >> 32) as u32,
-        }
+        Completer::Wake(CoreId::new((user_data >> 32) as usize))
     } else {
         Completer::Operation(OperationId(user_data))
     }
@@ -152,11 +150,12 @@ impl OperationTable {
 #[cfg(test)]
 mod tests {
     use super::{Completer, OperationId, UNTRACKED, WAKE_SLOT, completer, wake_user_data};
+    use crate::runtime::cores::CoreId;
 
     #[test]
     fn wake_user_data_never_decodes_as_an_operation() {
-        for core in [0, 1, 10, u32::MAX] {
-            assert_eq!(completer(wake_user_data(core)), Completer::Wake { core });
+        for core in [0, 1, 10, u32::MAX as usize].map(CoreId::new) {
+            assert_eq!(completer(wake_user_data(core)), Completer::Wake(core));
         }
         assert_eq!(completer(UNTRACKED), Completer::Untracked);
         for (slot, generation) in [(0, 0), (7, u32::MAX), (WAKE_SLOT as usize - 1, 3)] {

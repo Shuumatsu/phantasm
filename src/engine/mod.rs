@@ -102,8 +102,7 @@ use vocabulary::unit::Operations;
 pub use vocabulary::unit::Unit;
 use vocabulary::unit_address::UnitAddress;
 
-use crate::runtime::cores::CoreId;
-use crate::runtime::mailbox::Mailbox;
+use crate::runtime::cores::{CoreId, Mailbox};
 
 /// 本核的 engine 门面。
 pub struct Engine {

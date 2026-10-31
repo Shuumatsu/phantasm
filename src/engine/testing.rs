@@ -1,4 +1,4 @@
-//! 测试用的部署与观察夹具。同一线程上的 N 个核共用一个进程内网络，每核一个 engine 与一个手动的
+//! 测试用的部署与观察夹具。同一线程上的 N 个核共用一个模拟的网络，每核一个 engine 与一个手动的
 //! 物理时钟，消息由测试逐条投递，每次投递之后检查接收方的 VLL 不变量。句柄的完成以标志 waker
 //! 观察；重入 waker 检查 waker 是否在借用之外唤醒与析构。事件的词汇与记录器在 `observe`，这里
 //! 再导出。
@@ -21,12 +21,12 @@ pub(crate) use super::vocabulary::routing::key_on;
 pub(crate) use super::vocabulary::unit_address::UnitTag;
 use super::{BUCKET_BITS, Elements, Engine, Handle, Message, Outcomes, Submitted, Unit, WrongType};
 use crate::runtime::cores::CoreId;
-use crate::runtime::mailbox::InProcessNetwork;
+use crate::runtime::mailbox::SimulatedNetwork;
 use crate::runtime::testing::Flag;
 
 /// 同一线程上模拟的一组核。
 pub(crate) struct Cores {
-    network: Rc<InProcessNetwork<Message>>,
+    network: Rc<SimulatedNetwork<Message>>,
     clocks: Box<[Rc<ManualClock>]>,
     engines: Box<[Engine]>,
 }
@@ -39,7 +39,7 @@ impl Cores {
 
     /// 同 [`Self::new`]，各核的 VLL 有 `2^bucket_bits` 个桶：桶少时不同的键常常落进同一个桶。
     pub(crate) fn with_bucket_bits(count: usize, bucket_bits: u32) -> Self {
-        let network = InProcessNetwork::new(count);
+        let network = SimulatedNetwork::new(count);
         let clocks: Box<[Rc<ManualClock>]> = (0..count)
             .map(|_| Rc::new(ManualClock::default()))
             .collect();
@@ -68,7 +68,7 @@ impl Cores {
         &self.clocks[core]
     }
 
-    pub(crate) fn network(&self) -> &InProcessNetwork<Message> {
+    pub(crate) fn network(&self) -> &SimulatedNetwork<Message> {
         &self.network
     }
 
@@ -128,13 +128,13 @@ impl Cores {
 }
 
 /// `network` 上 `core` 号核的 engine，物理时钟从 0 起，VLL 取部署的桶数。
-pub(crate) fn engine_on(network: &Rc<InProcessNetwork<Message>>, core: usize) -> Engine {
+pub(crate) fn engine_on(network: &Rc<SimulatedNetwork<Message>>, core: usize) -> Engine {
     engine_with(network, core, Rc::new(ManualClock::default()), BUCKET_BITS)
 }
 
 /// `network` 上 `core` 号核的 engine，物理时钟取 `clock`，VLL 有 `2^bucket_bits` 个桶。
 fn engine_with(
-    network: &Rc<InProcessNetwork<Message>>,
+    network: &Rc<SimulatedNetwork<Message>>,
     core: usize,
     clock: Rc<ManualClock>,
     bucket_bits: u32,
@@ -150,7 +150,7 @@ fn engine_with(
 /// 定义在入口的边界上，投递是一次完整的入口。返回投递之前看到的种类与单元；通道为空时返回
 /// `None`。
 pub(crate) fn deliver(
-    network: &InProcessNetwork<Message>,
+    network: &SimulatedNetwork<Message>,
     from: usize,
     to: usize,
     engine: &Engine,
