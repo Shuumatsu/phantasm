@@ -96,7 +96,8 @@ impl<'engine> Sequencer<'engine> {
             ControlFlow::Break(Stop::Paused(pause)) => Processed::Paused(pause),
             ControlFlow::Break(Stop::Awaiting(mut pending)) => {
                 if self.half_closed {
-                    pending.cancel_for_peer_close();
+                    // 生来就取消的等待经 `wait_timeout` 为 `None` 可见，不另行报告。
+                    let _ = pending.cancel_for_peer_close();
                 }
                 self.pending = Some(pending);
                 Processed::Awaiting

@@ -94,7 +94,7 @@ pub(super) fn plan<'c>(command: &'c BorrowedCommand<'_>, client_id: u64) -> Plan
     }
     let mut unit = Unit::with_capacity(operation_count(command));
     match issue(command, &mut unit, client_id) {
-        Shape::EngineFree(reply) => Plan::EngineFree(reply),
+        Shape::EngineFree(reply) if unit.is_empty() => Plan::EngineFree(reply),
         shape => Plan::Unit(unit, UnitReply::Command(shape)),
     }
 }
@@ -227,7 +227,7 @@ mod tests {
         assert_eq!(unit.len(), operation_count(&command));
         assert_eq!(
             matches!(shape, Shape::EngineFree(_)),
-            unit.len() == 0,
+            unit.is_empty(),
             "{request:?} 不记操作当且仅当回复不取结果"
         );
     }

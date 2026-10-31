@@ -52,6 +52,11 @@ impl<'k> Unit<'k> {
         self.operations
     }
 
+    #[inline(always)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.operations.len() == 0
+    }
+
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.operations.len()

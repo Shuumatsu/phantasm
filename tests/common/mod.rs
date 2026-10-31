@@ -215,21 +215,22 @@ impl Client {
         let line = self.read_line();
         let (kind, rest) = line.split_at(1);
         let number = || rest.parse::<i64>().expect("回复里的数字");
+        let length = || usize::try_from(number()).expect("回复里的长度不为负");
         match kind {
             "+" => Reply::Simple(rest.to_owned()),
             "-" => Reply::Error(rest.to_owned()),
             ":" => Reply::Integer(number()),
             "_" => Reply::Null,
             "$" => {
-                let mut bulk = vec![0; number() as usize + 2];
+                let mut bulk = vec![0; length() + 2];
                 self.reader.read_exact(&mut bulk).expect("读取字符串");
                 let terminator = bulk.split_off(bulk.len() - 2);
                 assert_eq!(terminator, b"\r\n", "字符串之后不是 CRLF");
                 Reply::Bulk(bulk)
             }
-            "*" => Reply::Array((0..number()).map(|_| self.read_reply()).collect()),
+            "*" => Reply::Array((0..length()).map(|_| self.read_reply()).collect()),
             "%" => Reply::Map(
-                (0..number())
+                (0..length())
                     .map(|_| (self.read_reply(), self.read_reply()))
                     .collect(),
             ),

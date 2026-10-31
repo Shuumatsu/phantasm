@@ -31,12 +31,10 @@ pub(crate) mod testing;
 mod translate;
 pub mod wire;
 
-// 本层之外只有测试按名字用到它们。
+// 本层之外只有测试按名字用到它。
 #[cfg(test)]
 pub(crate) use command::BlockingTimeout;
-#[cfg(test)]
-pub(crate) use pending::Cancellation;
-pub(crate) use pending::ReplyFate;
+pub(crate) use pending::{Cancellation, ReplyFate};
 pub(crate) use sequencer::{Processed, Sequencer};
 pub use session::TransactionQueueLimits;
 pub(crate) use sink::{ReplySink, write_error};

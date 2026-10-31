@@ -13,7 +13,7 @@ use crate::config::ConnectionLimits;
 use crate::engine::Engine;
 use crate::net::{Receiver, TcpStream};
 use crate::redis::wire::AssemblyError;
-use crate::redis::{Processed, ReplyFate, Sequencer, write_error};
+use crate::redis::{Cancellation, Processed, ReplyFate, Sequencer, write_error};
 use crate::runtime::executor::{spawn, yield_now};
 use crate::runtime::timers::sleep_until;
 use crate::runtime::uring::ProvidedBufferLease;
@@ -50,8 +50,8 @@ pub(super) fn serve(
     spawn(read_loop(connection, Rc::clone(engine), limits)).detach();
 }
 
-/// 读取任务停驻时等的是什么。此前编码的回复能不能继续暂存，由它唯一决定；等输出额度的停驻归
-/// [`Outbox::wait_for_room`]。
+/// 读取任务停驻时等的是什么，据此选出交给 outbox 的 [`HoldPolicy`]：此前编码的回复先冲刷还是
+/// 继续暂存。等输出额度的停驻归 [`Outbox::wait_for_room`]。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReaderWait {
     /// 对端的下一批字节：对端可能等回复才继续发。
@@ -258,12 +258,15 @@ impl<'connection> Reader<'connection> {
                 PendingWake::BecameWaiter => {}
                 PendingWake::Expired => {
                     timer = None;
-                    self.sequencer.expire();
+                    // 取消算不算数由序列器记着，读取任务接下来照样等回复。
+                    let _ = self.sequencer.expire();
                 }
                 PendingWake::Received(result) => match received(result) {
                     Ok(buffer) => self.sequencer.stash(&buffer)?,
                     Err(ReadEnd::PeerClosed) => {
-                        self.sequencer.half_close();
+                        if self.sequencer.half_close() == Cancellation::Issued {
+                            timer = None;
+                        }
                     }
                     Err(end) => return Err(end),
                 },

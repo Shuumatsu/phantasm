@@ -45,6 +45,7 @@ enum CancelCause {
 
 /// 一次取消的去向。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use = "这次取消算不算数只由它报告"]
 pub(crate) enum Cancellation {
     /// 阻塞弹出的第一次取消：交给句柄取消等待。
     Issued,

@@ -1,10 +1,12 @@
 use super::command::{BorrowedCommand, OwnedCommand};
 use super::wire::ErrorReply;
 
+/// 一个事务排队的上限：排进来会超出任一上限的命令被拒，`EXEC` 随之整体拒绝。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TransactionQueueLimits {
-    pub(super) commands: usize,
-    pub(super) bytes: usize,
+    pub commands: usize,
+    /// 排队的命令持有的字节数合计。
+    pub bytes: usize,
 }
 
 impl Default for TransactionQueueLimits {

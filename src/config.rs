@@ -23,8 +23,8 @@ pub struct ServerConfig {
     /// 每个核的环与 provided buffer 池各按此建立。
     pub io_uring: IoUringConfig,
     /// 每个 shard 的 VLL 有 `2^vll_bucket_bits` 个桶，`vll_bucket_bits` 至多为
-    /// `MAX_BUCKET_BITS`：桶少时不同的键常常落进同一个桶，准入因假冲突更保守；桶多时计数占更多
-    /// 内存。只有多核部署用到 VLL。
+    /// [`MAX_BUCKET_BITS`]：桶少时不同的键常常落进同一个桶，准入因假冲突更保守；桶多时计数占
+    /// 更多内存。只有多核部署用到 VLL。
     pub vll_bucket_bits: u32,
 }
 

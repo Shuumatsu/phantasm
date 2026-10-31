@@ -22,11 +22,11 @@ impl UnitAddress {
         self.unit
     }
 
-    /// 测试不经协调者、直接交给参与者的地址：协调者为 `coordinator`，票据取固定的位模式，不出自
-    /// 任何表。
+    /// 测试不经协调者、直接交给参与者的地址：协调者为 `coordinator`，票据取槽位 0、代数
+    /// `u32::MAX`。一张表第 2^32 次插入才发出这个代数，测试里的表发不出这样的票据。
     #[cfg(test)]
     pub(in crate::engine) fn fabricated(coordinator: CoreId) -> Self {
-        let unit = Ticket::from_bits(0).expect("槽位 0 是票据");
+        let unit = Ticket::from_bits(u64::from(u32::MAX) << 32).expect("槽位 0 是票据");
         Self::new(coordinator, unit)
     }
 

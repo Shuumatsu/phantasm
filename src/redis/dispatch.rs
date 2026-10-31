@@ -426,12 +426,12 @@ mod tests {
             timed_out.wait_timeout(),
             Some(BlockingTimeout::After(_))
         ));
-        timed_out.expire();
+        assert_eq!(timed_out.expire(), Cancellation::Issued);
         assert_eq!(waiter.replied(&mut timed_out), b"_\r\n");
 
         let mut handed_off = waiter.pend("BLPOP list 1");
         pusher.run("RPUSH list a");
-        handed_off.expire();
+        assert_eq!(handed_off.expire(), Cancellation::Issued);
         assert_eq!(
             waiter.replied(&mut handed_off),
             b"*2\r\n$4\r\nlist\r\n$1\r\na\r\n",
@@ -500,7 +500,7 @@ mod tests {
         let mut client = Peer::new(&engine);
         let mut blocked = client.pend("BLPOP list 0");
 
-        blocked.cancel_for_peer_close();
+        assert_eq!(blocked.cancel_for_peer_close(), Cancellation::Issued);
         client.dropped(&mut blocked);
         let mut pusher = Peer::new(&engine);
         assert_eq!(pusher.run("RPUSH list a"), b":1\r\n");
@@ -545,7 +545,7 @@ mod tests {
         assert_eq!(blocked.wait_timeout(), Some(BlockingTimeout::Forever));
 
         assert_eq!(pusher.run("RPUSH list a"), b":1\r\n");
-        blocked.cancel_for_peer_close();
+        assert_eq!(blocked.cancel_for_peer_close(), Cancellation::Issued);
         assert_eq!(
             client.replied(&mut blocked),
             b"*2\r\n$4\r\nlist\r\n$1\r\na\r\n",

@@ -345,6 +345,8 @@ impl<'e> Simulation<'e> {
                             "刚挂起的阻塞弹出恰在对端已经关闭写方向时取消了等待"
                         );
                         if cancelled {
+                            // engine 记下的 `Cancelled` 可能已随 `account_frame` 先行重放，模型到
+                            // 这里才记下取消：单元的编号要等 `account_frame` 给出。
                             self.model.request_cancel(unit, CancelCause::PeerClosed);
                         }
                     }
