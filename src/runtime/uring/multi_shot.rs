@@ -23,19 +23,19 @@ use super::operation_table::OperationId;
 use super::provided_buffers::ProvidedBufferLease;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ResultKind {
+pub(crate) enum ResultKind {
     ByteCount,
     FileDescriptor,
 }
 
 #[derive(Debug)]
-pub struct MultiShotEvent {
-    pub completion: Completion,
-    pub buffer: Option<ProvidedBufferLease>,
-    pub file_descriptor: Option<OwnedFd>,
+pub(crate) struct MultiShotEvent {
+    pub(crate) completion: Completion,
+    pub(crate) buffer: Option<ProvidedBufferLease>,
+    pub(crate) file_descriptor: Option<OwnedFd>,
 }
 
-pub(crate) struct MultiShotShared<R: ?Sized> {
+pub(super) struct MultiShotShared<R: ?Sized> {
     result_kind: ResultKind,
     state: RefCell<State>,
     /// 让 SQE 引用的 fd 保持打开，直到最终完成事件被收割。
@@ -51,7 +51,7 @@ struct State {
     consumer_dropped: bool,
 }
 
-pub(crate) enum Delivered {
+pub(super) enum Delivered {
     Queued {
         waker: Option<Waker>,
         should_cancel: bool,
@@ -61,7 +61,7 @@ pub(crate) enum Delivered {
 }
 
 impl MultiShotShared<dyn Any> {
-    pub(crate) fn new(
+    pub(super) fn new(
         result_kind: ResultKind,
         unclaimed_event_threshold: usize,
         resources: impl Any,
@@ -83,7 +83,7 @@ impl MultiShotShared<dyn Any> {
         })
     }
 
-    pub(crate) fn deliver(
+    pub(super) fn deliver(
         &self,
         completion: Completion,
         buffer: Option<ProvidedBufferLease>,
@@ -143,13 +143,13 @@ impl MultiShotShared<dyn Any> {
     }
 }
 
-pub struct MultiShot {
+pub(crate) struct MultiShot {
     shared: Rc<MultiShotShared<dyn Any>>,
     id: OperationId,
 }
 
 impl MultiShot {
-    pub(crate) fn new(shared: Rc<MultiShotShared<dyn Any>>, id: OperationId) -> Self {
+    pub(super) fn new(shared: Rc<MultiShotShared<dyn Any>>, id: OperationId) -> Self {
         Self { shared, id }
     }
 
@@ -176,8 +176,7 @@ mod tests {
     use std::os::unix::net::UnixStream;
     use std::task::{Poll, Waker};
 
-    use super::{Delivered, MultiShotEvent, MultiShotShared, ResultKind};
-    use crate::runtime::uring::Completion;
+    use super::{Completion, Delivered, MultiShotEvent, MultiShotShared, ResultKind};
 
     fn deliver(shared: &MultiShotShared<dyn Any>, result: i32, is_last: bool) -> Delivered {
         shared.deliver(Completion { result, flags: 0 }, None, is_last)

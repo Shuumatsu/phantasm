@@ -31,7 +31,7 @@ struct Connection {
 /// 写出必须独立于读取：读取任务会在输出空间、挂起的单元、接收上等待任意久，已产出的响应
 /// 不能被这些等待拖住，否则客户端等响应、服务端等请求，形成死锁。`core_output` 是本核全部
 /// 连接共用的输出闸门。
-pub fn serve(
+pub(super) fn serve(
     stream: TcpStream,
     permit: ConnectionPermit,
     client_id: u64,

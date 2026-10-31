@@ -21,11 +21,11 @@ pub fn sleep_until(deadline: Instant) -> Sleep {
     }
 }
 
-pub fn next_deadline() -> Option<Instant> {
+pub(super) fn next_deadline() -> Option<Instant> {
     TIMERS.with_borrow_mut(|timers| timers.next_deadline())
 }
 
-pub fn wake_expired(now: Instant) -> usize {
+pub(super) fn wake_expired(now: Instant) -> usize {
     let expired = TIMERS.with_borrow_mut(|timers| timers.take_expired(now));
     let woken = expired.len();
     // 在借用之外唤醒：waker 可能重入定时器队列。
@@ -38,12 +38,6 @@ pub fn wake_expired(now: Instant) -> usize {
 pub struct Sleep {
     deadline: Instant,
     state: Option<Rc<TimerState>>,
-}
-
-impl Sleep {
-    pub fn deadline(&self) -> Instant {
-        self.deadline
-    }
 }
 
 impl Future for Sleep {
@@ -236,7 +230,7 @@ mod tests {
 
         let entries = entry_count();
         assert!(entries <= 4, "死条目必须被移除，实际残留 {entries} 个");
-        assert_eq!(next_deadline(), Some(live.deadline()));
+        assert_eq!(next_deadline(), Some(live.deadline));
     }
 
     #[test]

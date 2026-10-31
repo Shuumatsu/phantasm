@@ -38,12 +38,14 @@ use crate::runtime::cores::{CoreId, Mailbox};
 use clock::Clock;
 #[cfg(test)]
 pub(super) use clock::ManualClock;
-pub use clock::PhysicalClock;
+pub(crate) use clock::PhysicalClock;
 use coordinator::{Coordinator, Effects};
 use message::Body;
-pub use message::Message;
+pub(crate) use message::Message;
 #[cfg(test)]
-pub(crate) use message::{MessageKind, Observed};
+pub(crate) use message::MessageKind;
+#[cfg(test)]
+pub(super) use message::Observed;
 use participant::{Participant, Reports};
 use single_core::{NeverRead, NoPeers};
 

@@ -21,10 +21,10 @@ use std::os::fd::AsRawFd;
 use io_uring::types;
 use socket2::Socket;
 
-pub use acceptor::Acceptor;
-pub use listener::TcpListener;
-pub use receiver::Receiver;
-pub use stream::TcpStream;
+use acceptor::Acceptor;
+pub(crate) use listener::TcpListener;
+pub(crate) use receiver::Receiver;
+pub(crate) use stream::TcpStream;
 
 fn file_descriptor(socket: &Socket) -> types::Fd {
     types::Fd(socket.as_raw_fd())

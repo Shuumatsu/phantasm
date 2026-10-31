@@ -31,6 +31,11 @@ clap = { version = "4.6", features = ["derive"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 anyhow = "1.0"
 
+# `pub` 只用于经 lib.rs 可达的对外接口，其余的项以最窄的可见性写明作用范围；外部到不了的 `pub`
+# 由这条 lint 拒绝。
+[lints.rust]
+unreachable_pub = "deny"
+
 # RefCell 借用跨越 await 只会在运行时随机 panic，这三条 lint 把它变成编译错误；内含借用的
 # 类型列在 clippy.toml。
 [lints.clippy]

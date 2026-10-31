@@ -29,7 +29,7 @@ use crate::engine::vocabulary::unit_address::UnitTag;
 use crate::vll::{RegistrationId, SortKey};
 
 /// 核间消息，内容只由 engine 解读，只含拥有的数据。
-pub struct Message(pub(super) Body);
+pub(crate) struct Message(pub(super) Body);
 
 // 消息交给别的核的线程。
 const _: () = {
@@ -110,7 +110,7 @@ pub(super) enum Verdict {
 #[cfg(test)]
 pub(crate) struct Observed {
     pub(crate) kind: MessageKind,
-    pub(crate) unit: UnitTag,
+    pub(in crate::engine) unit: UnitTag,
 }
 
 /// `Verdict` 按裁决分为三种。

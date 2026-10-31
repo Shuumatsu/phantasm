@@ -14,8 +14,8 @@ use std::thread;
 use bytes::Bytes;
 
 pub(crate) use super::observe::{Event, EventKind, Recorder};
-use super::site::ManualClock;
-pub(crate) use super::site::{MessageKind, Observed};
+pub(crate) use super::site::MessageKind;
+use super::site::{ManualClock, Observed};
 use super::vocabulary::operation::{BorrowedOperation, Operation};
 pub(crate) use super::vocabulary::unit_address::UnitTag;
 use super::{Elements, Engine, Handle, Message, Outcomes, Submitted, Unit, WrongType, key_on};

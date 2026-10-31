@@ -5,7 +5,7 @@ use smallvec::{SmallVec, smallvec};
 
 /// 追加到列表的元素，按调用方的存放方式借来：`&[u8]` 或 `Bytes`。
 #[derive(Debug, Clone, Copy)]
-pub enum Elements<'k> {
+pub(crate) enum Elements<'k> {
     Slices(&'k [&'k [u8]]),
     Bytes(&'k [Bytes]),
 }
@@ -19,7 +19,7 @@ pub(in crate::engine) enum AccessMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("key holds a value of another type")]
-pub struct WrongType;
+pub(crate) struct WrongType;
 
 /// 单元上记下的一个操作，只带一个键。`B` 是键与值的持有方式，`L` 是追加的元素的持有方式。
 #[derive(Debug, Clone, Copy)]

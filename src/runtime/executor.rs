@@ -26,7 +26,7 @@ fn schedule(runnable: Runnable) {
 /// 取消本线程排队的全部任务：反复取空让出队列与运行队列，在借用之外析构，析构中再排进来的任务
 /// 下一轮取走。放下 waker 可能让任务最后一次排进运行队列；放下 `Runnable` 即取消任务，析构它的
 /// future。事件循环卸载时调用，此后线程退出时不再从队列里析构任务。
-pub(crate) fn cancel_queued_tasks() {
+pub(super) fn cancel_queued_tasks() {
     loop {
         let yielded = YIELDED.with_borrow_mut(mem::take);
         let queued = RUN_QUEUE.with_borrow_mut(mem::take);
@@ -52,12 +52,12 @@ where
 /// 截断就绪任务极多或反复自我唤醒的一轮，让事件循环及时提交并收割 I/O。
 const MAX_TASK_RUNS_PER_ROUND: usize = 8192;
 
-pub fn has_tasks_for_next_round() -> bool {
+pub(super) fn has_tasks_for_next_round() -> bool {
     RUN_QUEUE.with_borrow(|queue| !queue.is_empty())
         || YIELDED.with_borrow(|yielded| !yielded.is_empty())
 }
 
-pub fn requeue_yielded_tasks() -> usize {
+pub(super) fn requeue_yielded_tasks() -> usize {
     let yielded = YIELDED.with_borrow_mut(std::mem::take);
     let count = yielded.len();
     for waker in yielded {
@@ -66,7 +66,7 @@ pub fn requeue_yielded_tasks() -> usize {
     count
 }
 
-pub fn run_ready_tasks() -> usize {
+pub(crate) fn run_ready_tasks() -> usize {
     let mut executed = 0;
 
     while executed < MAX_TASK_RUNS_PER_ROUND {

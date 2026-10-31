@@ -1,13 +1,13 @@
 use std::io;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Completion {
-    pub result: i32,
-    pub flags: u32,
+pub(crate) struct Completion {
+    pub(crate) result: i32,
+    pub(super) flags: u32,
 }
 
 impl Completion {
-    pub fn to_result(self) -> io::Result<u32> {
+    pub(crate) fn to_result(self) -> io::Result<u32> {
         if self.result < 0 {
             Err(io::Error::from_raw_os_error(-self.result))
         } else {

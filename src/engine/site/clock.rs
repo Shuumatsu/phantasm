@@ -8,7 +8,7 @@ use crate::runtime::cores::CoreId;
 use crate::vll::SortKey;
 
 /// 排序键的物理时间：各核共用一个起点的微秒数。
-pub trait PhysicalClock {
+pub(crate) trait PhysicalClock {
     fn micros(&self) -> u64;
 }
 

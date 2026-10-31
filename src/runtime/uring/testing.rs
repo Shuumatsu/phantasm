@@ -3,7 +3,7 @@
 use std::os::fd::{FromRawFd, OwnedFd};
 
 /// 不是环的 fd：向它投递的唤醒必然失败。
-pub(crate) fn not_a_ring() -> OwnedFd {
+pub(in crate::runtime) fn not_a_ring() -> OwnedFd {
     // SAFETY: 参数都是合法值，返回值立即检查。
     let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC) };
     assert!(fd >= 0, "eventfd 失败");

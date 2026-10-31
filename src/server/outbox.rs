@@ -20,7 +20,7 @@ use crate::runtime::watermark_gate::{WatermarkGate, Watermarks};
 ///
 /// 优雅关闭（[`finish_reading`](Self::finish_reading)）时写出任务冲干剩余字节后退出；
 /// 中止（[`abort`](Self::abort)）时清空响应缓冲，两个任务从各自的等待中醒来退出。
-pub struct Outbox {
+pub(super) struct Outbox {
     state: RefCell<State>,
     /// 本连接的输出闸门。
     connection: WatermarkGate,
@@ -29,7 +29,7 @@ pub struct Outbox {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Aborted;
+pub(super) struct Aborted;
 
 /// 读取任务停驻时，此前编码、还没交给写出任务的回复怎样处置。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,7 +86,7 @@ enum Phase {
 }
 
 impl Outbox {
-    pub fn new(watermarks: Watermarks, core: Rc<WatermarkGate>) -> Self {
+    pub(super) fn new(watermarks: Watermarks, core: Rc<WatermarkGate>) -> Self {
         Self {
             state: RefCell::new(State {
                 pending: BytesMut::new(),
@@ -101,7 +101,7 @@ impl Outbox {
         }
     }
 
-    pub fn has_room(&self) -> bool {
+    pub(super) fn has_room(&self) -> bool {
         self.state.borrow().phase != Phase::Aborted
             && self.connection.is_open()
             && self.core.is_open()
@@ -109,7 +109,7 @@ impl Outbox {
 
     /// 必须在执行下一个命令之前调用：已经执行的命令必须产出响应。停驻之前冲刷：暂存的字节本身
     /// 计入闸门，不冲刷就自锁。
-    pub async fn wait_for_room(&self) -> Result<(), Aborted> {
+    pub(super) async fn wait_for_room(&self) -> Result<(), Aborted> {
         self.reader_waits(HoldPolicy::FlushBeforeParking, async {
             // 只有读取任务会增加本连接占用，所以等本核闸门期间本连接闸门不会关闭。
             self.connection.wait_for_admission().await;
@@ -137,7 +137,7 @@ impl Outbox {
 
     /// 读取任务的每次停驻都经这里。等待当场完成时读取任务没有停驻，回复继续暂存；第一次返回
     /// Pending 即将停驻，按 `hold` 决定是否先冲刷。
-    pub async fn reader_waits<F: Future>(
+    pub(super) async fn reader_waits<F: Future>(
         &self,
         hold: HoldPolicy,
         future: F,
@@ -161,7 +161,7 @@ impl Outbox {
     }
 
     /// 写出任务的每次停驻都经这里：发送期间被中止时放下这次 send。
-    pub async fn writer_waits<F: Future>(&self, future: F) -> Result<F::Output, Aborted> {
+    pub(super) async fn writer_waits<F: Future>(&self, future: F) -> Result<F::Output, Aborted> {
         self.unless_aborted(Side::Writer, future).await
     }
 
@@ -184,11 +184,11 @@ impl Outbox {
 
     /// 短写的剩余优先，否则在冲刷请求或读取结束之后一次取走全部累积字节，一批响应因此合并成
     /// 一次 send。`None` 表示写出任务该退出。
-    pub fn next_to_send(&self) -> impl Future<Output = Option<Bytes>> + '_ {
+    pub(super) fn next_to_send(&self) -> impl Future<Output = Option<Bytes>> + '_ {
         NextToSend { outbox: self }
     }
 
-    pub fn confirm_sent(&self, bytes: usize) {
+    pub(super) fn confirm_sent(&self, bytes: usize) {
         {
             let mut state = self.state.borrow_mut();
             // 中止时已经连同这些字节一起归还了额度。
@@ -202,7 +202,7 @@ impl Outbox {
         self.core.release(bytes);
     }
 
-    pub fn finish_reading(&self) {
+    pub(super) fn finish_reading(&self) {
         let writer = {
             let mut state = self.state.borrow_mut();
             if state.phase == Phase::Reading {
@@ -215,7 +215,7 @@ impl Outbox {
         }
     }
 
-    pub fn abort(&self) {
+    pub(super) fn abort(&self) {
         let wakers = {
             let mut state = self.state.borrow_mut();
             if state.phase == Phase::Aborted {

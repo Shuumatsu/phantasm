@@ -32,7 +32,7 @@ impl From<DriveError> for EventLoopError {
 }
 
 /// 别的核经共享内存交来的工作：没有完成事件报告它，事件循环每轮轮询。
-pub(crate) trait Poller {
+pub(super) trait Poller {
     /// 每轮开头：把交来的工作转给等着它的任务，把本核积压的写进共享内存。
     fn poll(&self);
 
@@ -63,7 +63,8 @@ impl Drop for EventLoop {
 impl EventLoop {
     /// 不在任何核组里的事件循环：别的线程唤醒不了它，无事可等时以 [`EventLoopError::Stalled`]
     /// 结束。
-    pub fn new(config: &IoUringConfig) -> io::Result<Self> {
+    #[cfg(test)]
+    pub(crate) fn new(config: &IoUringConfig) -> io::Result<Self> {
         Self::with_member(config, Member::alone())
     }
 
@@ -82,15 +83,15 @@ impl EventLoop {
         })
     }
 
-    pub fn core(&self) -> CoreId {
+    pub(super) fn core(&self) -> CoreId {
         self.member.core()
     }
 
-    pub fn cores(&self) -> usize {
+    pub(super) fn cores(&self) -> usize {
         self.member.cores()
     }
 
-    pub(crate) fn add_poller(&mut self, poller: Rc<dyn Poller>) {
+    pub(super) fn add_poller(&mut self, poller: Rc<dyn Poller>) {
         self.pollers.push(poller);
     }
 

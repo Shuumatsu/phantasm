@@ -11,7 +11,7 @@ use super::operation_table::OperationId;
 ///
 /// SQE 在资源移入共享状态之前构造，内核保存的是那时取得的裸指针。移动 `Self` 不得
 /// 移动内核所指向的内存：堆上的缓冲满足，内联数组不满足。
-pub unsafe trait StableResources: 'static {}
+pub(crate) unsafe trait StableResources: 'static {}
 
 // SAFETY: 内容在堆上，移动句柄不移动内容。
 unsafe impl StableResources for bytes::Bytes {}
@@ -26,7 +26,7 @@ unsafe impl StableResources for () {}
 // SAFETY: 两个分量各自满足。
 unsafe impl<A: StableResources, B: StableResources> StableResources for (A, B) {}
 
-pub(crate) struct SingleShotShared<R: ?Sized> {
+pub(super) struct SingleShotShared<R: ?Sized> {
     state: RefCell<State>,
     resources: R,
 }
@@ -37,7 +37,7 @@ enum State {
 }
 
 impl<R: StableResources> SingleShotShared<R> {
-    pub(crate) fn new(resources: R) -> Rc<Self> {
+    pub(super) fn new(resources: R) -> Rc<Self> {
         Rc::new(Self {
             state: RefCell::new(State::Waiting(None)),
             resources,
@@ -46,7 +46,7 @@ impl<R: StableResources> SingleShotShared<R> {
 }
 
 impl<R: ?Sized> SingleShotShared<R> {
-    pub(crate) fn complete(&self, completion: Completion) -> Option<Waker> {
+    pub(super) fn complete(&self, completion: Completion) -> Option<Waker> {
         match self.state.replace(State::Ready(completion)) {
             State::Waiting(waker) => waker,
             State::Ready(_) => {
@@ -75,13 +75,13 @@ impl<R: ?Sized> SingleShotShared<R> {
     }
 }
 
-pub struct SingleShot<R: StableResources> {
+pub(crate) struct SingleShot<R: StableResources> {
     id: OperationId,
     shared: Option<Rc<SingleShotShared<R>>>,
 }
 
 impl<R: StableResources> SingleShot<R> {
-    pub(crate) fn new(id: OperationId, shared: Rc<SingleShotShared<R>>) -> Self {
+    pub(super) fn new(id: OperationId, shared: Rc<SingleShotShared<R>>) -> Self {
         Self {
             id,
             shared: Some(shared),

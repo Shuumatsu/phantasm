@@ -49,7 +49,7 @@ impl Default for IoUringConfig {
     }
 }
 
-pub(crate) fn install(config: &IoUringConfig) -> io::Result<ReactorGuard> {
+pub(in crate::runtime) fn install(config: &IoUringConfig) -> io::Result<ReactorGuard> {
     let reactor = Reactor::new(config)?;
     REACTOR.with_borrow_mut(|slot| {
         assert!(slot.is_none(), "当前线程已经安装了 reactor");
@@ -58,7 +58,7 @@ pub(crate) fn install(config: &IoUringConfig) -> io::Result<ReactorGuard> {
     Ok(ReactorGuard)
 }
 
-pub(crate) struct ReactorGuard;
+pub(in crate::runtime) struct ReactorGuard;
 
 impl Drop for ReactorGuard {
     fn drop(&mut self) {
@@ -111,7 +111,7 @@ pub(crate) unsafe fn start_multi_shot(
 }
 
 /// 在 drop 路径上调用，所以容忍 reactor 已经卸载：环不在了，操作也就不在了。
-pub(crate) fn request_cancel(id: OperationId) {
+pub(super) fn request_cancel(id: OperationId) {
     let removed = REACTOR.try_with(|slot| {
         slot.borrow_mut()
             .as_mut()
@@ -128,7 +128,7 @@ fn cancellation(id: OperationId) -> squeue::Entry {
 
 /// 加入一组核：在 `rings` 里发布本核环的副本，供别的核投递唤醒；此后没有登记的操作时也可以阻塞，
 /// 等别的核唤醒。
-pub(crate) fn join(rings: Arc<Rings>, core: CoreId) -> io::Result<()> {
+pub(in crate::runtime) fn join(rings: Arc<Rings>, core: CoreId) -> io::Result<()> {
     with_reactor(|reactor| {
         assert!(reactor.rings.is_none(), "本核只加入一组核");
         // SAFETY: 环在借用期间保持打开。
@@ -142,7 +142,7 @@ pub(crate) fn join(rings: Arc<Rings>, core: CoreId) -> io::Result<()> {
 
 /// 唤醒同组的 `core` 号核，随本核下一次进入内核提交；SQ 满时按序留到之后提交。暂时失败
 /// （`ENOMEM`、`EAGAIN`）的唤醒由 reactor 重发，别的失败由 [`drive`] 报告。
-pub(crate) fn submit_wake(core: CoreId) {
+pub(in crate::runtime) fn submit_wake(core: CoreId) {
     with_reactor(|reactor| {
         reactor
             .pending_submissions
@@ -162,14 +162,14 @@ pub(crate) fn leased_provided_buffer_count() -> usize {
 
 /// 一次 [`drive`] 最多等多久；reactor 可能按自身状态收紧。
 #[derive(Debug, Clone, Copy)]
-pub(crate) enum Wait {
+pub(in crate::runtime) enum Wait {
     Never,
     Indefinitely,
     Until(Instant),
 }
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum DriveError {
+pub(in crate::runtime) enum DriveError {
     #[error("没有登记的操作可等")]
     NothingToWaitFor,
     #[error("io_uring_enter 失败：{0}")]
@@ -179,7 +179,7 @@ pub(crate) enum DriveError {
 }
 
 /// 收割完本次进入内核得到的全部完成事件之后，才报告其中第一个失败的唤醒。
-pub(crate) fn drive(max_wait: Wait) -> Result<(), DriveError> {
+pub(in crate::runtime) fn drive(max_wait: Wait) -> Result<(), DriveError> {
     with_reactor(|reactor| reactor.publish_and_enter(max_wait))?;
     let mut failed_wake = None;
     while let Some(effects) = with_reactor(|reactor| reactor.reap_one(&mut failed_wake)) {

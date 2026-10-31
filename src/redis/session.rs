@@ -3,8 +3,8 @@ use super::wire::ErrorReply;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TransactionQueueLimits {
-    pub commands: usize,
-    pub bytes: usize,
+    pub(super) commands: usize,
+    pub(super) bytes: usize,
 }
 
 impl Default for TransactionQueueLimits {

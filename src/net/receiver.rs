@@ -11,7 +11,7 @@ use crate::runtime::uring::{
 /// 池的放行闸门重新提交；停下期间的数据留在 socket 缓冲里，调用方看到的字节流连续。阈值只触发
 /// 停止：取消生效之前内核可能又成批交出 buffer，一条连接的占用以阈值加内核的一批为界，最坏是
 /// 整个池。
-pub struct Receiver<'stream> {
+pub(crate) struct Receiver<'stream> {
     receives: RearmingMultiShot<Receive<'stream>>,
 }
 
@@ -26,7 +26,7 @@ impl<'stream> Receiver<'stream> {
     }
 
     /// `Ok(None)` 表示对端已关闭写方向。取消安全：drop 未完成的 future 不丢数据。
-    pub async fn receive(&mut self) -> io::Result<Option<ProvidedBufferLease>> {
+    pub(crate) async fn receive(&mut self) -> io::Result<Option<ProvidedBufferLease>> {
         let event = self.receives.next_event().await?;
         if event.completion.result == 0 {
             return Ok(None);

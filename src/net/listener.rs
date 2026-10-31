@@ -6,19 +6,19 @@ use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
 use super::Acceptor;
 
-pub struct TcpListener {
+pub(crate) struct TcpListener {
     socket: Socket,
     local_address: SocketAddr,
 }
 
 impl TcpListener {
-    pub fn bind(address: SocketAddr, backlog: i32) -> io::Result<Self> {
+    pub(crate) fn bind(address: SocketAddr, backlog: i32) -> io::Result<Self> {
         Self::open(address, backlog, false)
     }
 
     /// 与本进程的其他监听共用端口：绑定之前设置 `SO_REUSEPORT`，内核按四元组哈希把新连接分给
     /// 各个监听。同一用户的其他进程也能加入这个端口。
-    pub fn bind_shared(address: SocketAddr, backlog: i32) -> io::Result<Self> {
+    pub(crate) fn bind_shared(address: SocketAddr, backlog: i32) -> io::Result<Self> {
         Self::open(address, backlog, true)
     }
 
@@ -44,11 +44,11 @@ impl TcpListener {
         })
     }
 
-    pub fn local_address(&self) -> SocketAddr {
+    pub(crate) fn local_address(&self) -> SocketAddr {
         self.local_address
     }
 
-    pub fn acceptor(self, unclaimed_connection_threshold: usize) -> Acceptor {
+    pub(crate) fn acceptor(self, unclaimed_connection_threshold: usize) -> Acceptor {
         Acceptor::new(Rc::new(self.socket), unclaimed_connection_threshold)
     }
 }

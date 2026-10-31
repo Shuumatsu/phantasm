@@ -14,7 +14,7 @@
 //!
 //! - [`Vll::admit`] 授予与前缀都不冲突的新登记；后缀里有与它冲突的已授予登记时拒绝它。
 //! - [`Vll::depart`] 授予排队的新队首。
-//! - [`Vll::sweep`] 授予与扫描过的整个前缀都不冲突的登记。
+//! - `Vll::sweep` 授予与扫描过的整个前缀都不冲突的登记。
 //!
 //! 由此，已授予的登记两两不冲突；队首总是已授予：插入队首的登记前缀为空，其余登记经离开成为
 //! 队首。
@@ -35,7 +35,7 @@ pub use access::{AccessIndices, Mode};
 use occupancy::{Occupancy, Scratch};
 
 /// 桶数至多为 `2^MAX_BUCKET_BITS`：访问下标要放得进 `u32`。
-pub const MAX_BUCKET_BITS: u32 = 30;
+pub(crate) const MAX_BUCKET_BITS: u32 = 30;
 
 /// 排序键：登记在队列里的次序。由调用方分配，在途的登记之间互不相同。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -46,7 +46,7 @@ impl SortKey {
         Self(value)
     }
 
-    pub const fn get(self) -> u64 {
+    pub(crate) const fn get(self) -> u64 {
         self.0
     }
 }
@@ -60,24 +60,24 @@ pub struct RegistrationId(Ticket);
 pub struct Admitted {
     pub id: RegistrationId,
     /// 随准入获得授予；否则排队，授予日后由 [`Vll::depart`] 或 [`Vll::sweep`] 报告。
-    pub granted: bool,
+    pub(crate) granted: bool,
 }
 
 /// 后缀里有与之冲突的已授予登记：VLL 不变，载荷交还。
 #[derive(Debug)]
 pub struct Rejected<P> {
-    pub payload: P,
+    pub(crate) payload: P,
     /// 与之冲突的已授予登记中最大的排序键。
-    pub conflict: SortKey,
+    pub(crate) conflict: SortKey,
 }
 
 /// 离开的登记交还排序键、载荷与访问集：以新的排序键重新准入时不必重新计算访问集。
 #[must_use = "新队首的授予只随这次离开交回一次"]
 #[derive(Debug)]
 pub struct Departed<P> {
-    pub key: SortKey,
-    pub payload: P,
-    pub access: AccessIndices,
+    pub(crate) key: SortKey,
+    pub(crate) payload: P,
+    pub(crate) access: AccessIndices,
     /// 由排队转为授予的新队首。
     pub granted: Option<RegistrationId>,
 }
@@ -123,7 +123,7 @@ fn grant<P>(registration: &mut Registration<P>, queued: &mut usize) {
 
 impl<P> Vll<P> {
     /// 桶数为 `2^bucket_bits`，由调用方按假冲突的概率与计数占用的内存权衡；`bucket_bits` 至多
-    /// 为 [`MAX_BUCKET_BITS`]。
+    /// 为 `MAX_BUCKET_BITS`。
     pub fn new(bucket_bits: u32) -> Self {
         let buckets = Buckets::new(bucket_bits);
         Self {
@@ -258,7 +258,7 @@ impl<P> Vll<P> {
     /// 待扫描标记在扫描之前清除，这里授予的登记随后离开、仍有排队的登记时重新置位。预算截断时
     /// 同样清除：以同样的预算重新扫描没有变化的队列不会授予新的登记；预算之外的登记等下一次
     /// 离开，活性由离开时对队首的授予保证。
-    pub fn sweep(&mut self, budget: usize, granted: &mut impl Extend<RegistrationId>) {
+    pub(crate) fn sweep(&mut self, budget: usize, granted: &mut impl Extend<RegistrationId>) {
         self.departed_since_sweep = false;
         let mut scanned = 0;
         // 最后一个排队的登记之后都已授予，扫描到那里为止。
@@ -291,18 +291,18 @@ impl<P> Vll<P> {
 
     /// 待扫描标记：最近一次离开之后仍有排队的登记，并且此后没有扫描过。只有离开会让排队的登记
     /// 变得可授予，其中不是队首的只有扫描能找出；准入从不置位它。
-    pub fn needs_sweep(&self) -> bool {
+    pub(crate) fn needs_sweep(&self) -> bool {
         self.departed_since_sweep
     }
 
     /// 在途登记的排序键与载荷。
-    pub fn registration(&self, id: RegistrationId) -> Option<(SortKey, &P)> {
+    pub(crate) fn registration(&self, id: RegistrationId) -> Option<(SortKey, &P)> {
         self.registrations
             .get(id.0)
             .map(|linked| (linked.value.key, &linked.value.payload))
     }
 
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.registrations.is_empty()
     }
 

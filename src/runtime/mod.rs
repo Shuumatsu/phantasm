@@ -29,5 +29,5 @@ mod event_loop;
 pub(crate) mod testing;
 pub mod uring;
 
-pub(crate) use event_loop::Poller;
+use event_loop::Poller;
 pub use event_loop::{EventLoop, EventLoopError};

@@ -8,42 +8,42 @@ use super::operation::{BorrowedOperation, Elements, Operation};
 /// [`Engine::submit`](crate::engine::Engine::submit) 之后才执行；提交之前析构，记下的操作随之
 /// 丢弃。
 #[must_use = "单元提交之后才执行"]
-pub struct Unit<'k> {
+pub(crate) struct Unit<'k> {
     operations: Operations<'k>,
 }
 
 impl<'k> Unit<'k> {
     /// 记下 `operations` 个操作不必分配。
     #[inline(always)]
-    pub fn with_capacity(operations: usize) -> Self {
+    pub(crate) fn with_capacity(operations: usize) -> Self {
         Self {
             operations: Operations::with_capacity(operations),
         }
     }
 
     #[inline(always)]
-    pub fn get(&mut self, key: &'k [u8]) {
+    pub(crate) fn get(&mut self, key: &'k [u8]) {
         self.operations.push(Operation::Get { key });
     }
 
     #[inline(always)]
-    pub fn set(&mut self, key: &'k [u8], value: &'k [u8]) {
+    pub(crate) fn set(&mut self, key: &'k [u8], value: &'k [u8]) {
         self.operations.push(Operation::Set { key, value });
     }
 
     #[inline(always)]
-    pub fn delete(&mut self, key: &'k [u8]) {
+    pub(crate) fn delete(&mut self, key: &'k [u8]) {
         self.operations.push(Operation::Delete { key });
     }
 
     /// 零个元素合法：键是列表时长度不变，键不存在时不新建列表。
     #[inline(always)]
-    pub fn push_back(&mut self, key: &'k [u8], elements: Elements<'k>) {
+    pub(crate) fn push_back(&mut self, key: &'k [u8], elements: Elements<'k>) {
         self.operations.push(Operation::PushBack { key, elements });
     }
 
     #[inline(always)]
-    pub fn pop_front(&mut self, key: &'k [u8]) {
+    pub(crate) fn pop_front(&mut self, key: &'k [u8]) {
         self.operations.push(Operation::PopFront { key });
     }
 

@@ -10,7 +10,7 @@ use socket2::Socket;
 use super::{Receiver, file_descriptor};
 use crate::runtime::uring;
 
-pub struct TcpStream {
+pub(crate) struct TcpStream {
     socket: Rc<Socket>,
 }
 
@@ -21,7 +21,7 @@ impl TcpStream {
         }
     }
 
-    pub fn peer_address(&self) -> io::Result<SocketAddr> {
+    pub(crate) fn peer_address(&self) -> io::Result<SocketAddr> {
         self.socket
             .peer_addr()?
             .as_socket()
@@ -29,7 +29,7 @@ impl TcpStream {
     }
 
     /// 同一时刻只能有一个接收端，否则数据会在两者之间随机分配。
-    pub fn receiver(&self, unclaimed_buffer_threshold: usize) -> Receiver<'_> {
+    pub(crate) fn receiver(&self, unclaimed_buffer_threshold: usize) -> Receiver<'_> {
         Receiver::new(self, unclaimed_buffer_threshold)
     }
 
@@ -37,7 +37,7 @@ impl TcpStream {
     ///
     /// drop 即放弃结果，未完成的发送随之取消：已发布时 payload 可能已部分写出且无从得知，
     /// 此后只能关闭这条流。
-    pub async fn send(&self, payload: Bytes) -> (io::Result<usize>, Bytes) {
+    pub(crate) async fn send(&self, payload: Bytes) -> (io::Result<usize>, Bytes) {
         debug_assert!(!payload.is_empty(), "空发送没有意义，且无法区分于对端关闭");
 
         let entry = opcode::Send::new(

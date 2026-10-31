@@ -39,6 +39,6 @@ pub trait Mailbox<M> {
 #[derive(Debug, thiserror::Error)]
 #[error("唤醒核 {peer} 失败：{source}")]
 pub struct WakeError {
-    pub peer: CoreId,
-    pub source: io::Error,
+    pub(crate) peer: CoreId,
+    pub(crate) source: io::Error,
 }

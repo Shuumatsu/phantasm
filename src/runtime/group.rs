@@ -62,28 +62,29 @@ struct Parked(AtomicBool);
 
 impl Member {
     /// 不在任何组里：自成一个核，不发布环，别的线程唤醒不了它，停止标志也无从置位。
-    pub(crate) fn alone() -> Self {
+    #[cfg(test)]
+    pub(super) fn alone() -> Self {
         let (mut members, _) = group(1);
         members.pop().expect("一个核的组有一个成员")
     }
 
-    pub fn core(&self) -> CoreId {
+    pub(crate) fn core(&self) -> CoreId {
         self.core
     }
 
-    pub fn cores(&self) -> usize {
+    pub(super) fn cores(&self) -> usize {
         self.shared.parked.len()
     }
 
     /// 发布本核的环供别的核投递唤醒，必须在本核第一次停泊之前：停泊标志以 Release 写入，认领者
     /// 以 Acquire 认领，由此看得见环。
-    pub(crate) fn publish_ring(&self) -> io::Result<()> {
+    pub(super) fn publish_ring(&self) -> io::Result<()> {
         uring::join(Arc::clone(&self.shared.rings), self.core)
     }
 
     /// 即将阻塞：置停泊标志，过栅栏，再复查停止标志与 `has_work`。返回 `false` 表示有事可做，
     /// 不该阻塞。
-    pub(crate) fn park(&self, has_work: impl FnOnce() -> bool) -> bool {
+    pub(super) fn park(&self, has_work: impl FnOnce() -> bool) -> bool {
         let parked = self.own();
         parked.store(true, Ordering::Release);
         fence(Ordering::SeqCst);
@@ -96,7 +97,7 @@ impl Member {
     }
 
     /// 从内核返回：撤回停泊。
-    pub(crate) fn unpark(&self) {
+    pub(super) fn unpark(&self) {
         let parked = self.own();
         if parked.load(Ordering::Relaxed) {
             parked.store(false, Ordering::Relaxed);
@@ -105,7 +106,7 @@ impl Member {
 
     /// 认领 `peer` 的停泊标志，认领到时唤醒它：同一次停泊只有一个认领者。调用方写下 `peer` 要
     /// 看见的数据之后，先过一道 SeqCst 栅栏再认领。
-    pub(crate) fn claim(&self, peer: CoreId) {
+    pub(super) fn claim(&self, peer: CoreId) {
         debug_assert_ne!(peer, self.core, "本核之内不经唤醒");
         let parked = &self.shared.parked[peer.index()].0;
         if parked.load(Ordering::Relaxed) && parked.swap(false, Ordering::Acquire) {
@@ -114,7 +115,7 @@ impl Member {
     }
 
     /// 停止标志已经置位：事件循环不再继续。
-    pub(crate) fn stopping(&self) -> bool {
+    pub(super) fn stopping(&self) -> bool {
         self.shared.stopping.load(Ordering::Relaxed)
     }
 
@@ -124,7 +125,7 @@ impl Member {
 
     /// 不运行事件循环的核：以 `ring` 当作它的环发布，停泊标志由测试摆布。
     #[cfg(test)]
-    pub(crate) fn stand_in(self, ring: OwnedFd) -> StandIn {
+    pub(super) fn stand_in(self, ring: OwnedFd) -> StandIn {
         self.shared.rings.publish(self.core, ring);
         StandIn(self)
     }
@@ -144,15 +145,15 @@ impl Shutdown {
 }
 
 #[cfg(test)]
-pub(crate) struct StandIn(Member);
+pub(super) struct StandIn(Member);
 
 #[cfg(test)]
 impl StandIn {
-    pub(crate) fn park(&self) {
+    pub(super) fn park(&self) {
         self.0.own().store(true, Ordering::Release);
     }
 
-    pub(crate) fn is_parked(&self) -> bool {
+    pub(super) fn is_parked(&self) -> bool {
         self.0.own().load(Ordering::Relaxed)
     }
 }

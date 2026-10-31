@@ -13,7 +13,7 @@ use super::vocabulary::unit::{self, Operations};
 ///
 /// 本核单元的 `got` 读到的值借自存储，所以析构之前一直持有站点的借用。析构时执行余下的操作，
 /// 再收尾：把单元新建的列表交接给等待者。提交之后单元执行到底，与有没有取结果无关。
-pub struct Outcomes<'e, 'k>(Source<'e, 'k>);
+pub(crate) struct Outcomes<'e, 'k>(Source<'e, 'k>);
 
 enum Source<'e, 'k> {
     Executing(Execution<'e, 'k>),
@@ -48,7 +48,7 @@ impl<'e, 'k> Outcomes<'e, 'k> {
     }
 
     #[inline]
-    pub fn got(&mut self) -> Result<Option<&[u8]>, WrongType> {
+    pub(crate) fn got(&mut self) -> Result<Option<&[u8]>, WrongType> {
         match self.next() {
             Outcome::Get(value) => value,
             _ => mismatched(),
@@ -56,7 +56,7 @@ impl<'e, 'k> Outcomes<'e, 'k> {
     }
 
     #[inline]
-    pub fn stored(&mut self) {
+    pub(crate) fn stored(&mut self) {
         match self.next() {
             Outcome::Set => {}
             _ => mismatched(),
@@ -64,7 +64,7 @@ impl<'e, 'k> Outcomes<'e, 'k> {
     }
 
     #[inline]
-    pub fn deleted(&mut self) -> bool {
+    pub(crate) fn deleted(&mut self) -> bool {
         match self.next() {
             Outcome::Delete(removed) => removed,
             _ => mismatched(),
@@ -72,7 +72,7 @@ impl<'e, 'k> Outcomes<'e, 'k> {
     }
 
     #[inline]
-    pub fn pushed(&mut self) -> Result<usize, WrongType> {
+    pub(crate) fn pushed(&mut self) -> Result<usize, WrongType> {
         match self.next() {
             Outcome::PushBack(length) => length,
             _ => mismatched(),
@@ -80,7 +80,7 @@ impl<'e, 'k> Outcomes<'e, 'k> {
     }
 
     #[inline]
-    pub fn popped(&mut self) -> Result<Option<Bytes>, WrongType> {
+    pub(crate) fn popped(&mut self) -> Result<Option<Bytes>, WrongType> {
         match self.next() {
             Outcome::PopFront(element) => element,
             _ => mismatched(),

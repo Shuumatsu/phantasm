@@ -15,8 +15,8 @@ pub struct Watermarks {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("低水位 {low} 必须低于高水位 {high}")]
 pub struct InvertedWatermarks {
-    pub high: usize,
-    pub low: usize,
+    pub(crate) high: usize,
+    pub(crate) low: usize,
 }
 
 impl Watermarks {

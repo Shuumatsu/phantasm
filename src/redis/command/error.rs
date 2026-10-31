@@ -32,13 +32,13 @@ impl ErrorReply for ParseError {
 }
 
 impl ParseError {
-    pub(in crate::redis) fn unknown_command(name: &[u8]) -> Self {
+    pub(super) fn unknown_command(name: &[u8]) -> Self {
         Self::UnknownCommand {
             name: render_untrusted_bytes(name),
         }
     }
 
-    pub(in crate::redis) fn unsupported_hello_option(option: &[u8]) -> Self {
+    pub(super) fn unsupported_hello_option(option: &[u8]) -> Self {
         Self::UnsupportedHelloOption {
             option: render_untrusted_bytes(option),
         }

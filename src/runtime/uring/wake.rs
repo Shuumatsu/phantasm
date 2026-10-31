@@ -13,19 +13,19 @@ use crate::runtime::cores::{CoreId, WakeError};
 
 /// 一组核的环，按核号排列。每个核加入时发布自己的环的副本，副本活到最后一个持有者放下：投递唤醒
 /// 的 reactor 与停机句柄各持有一份，SQE 里的 fd 号在提交之前不会交给别的文件。
-pub(crate) struct Rings(Box<[OnceLock<OwnedFd>]>);
+pub(in crate::runtime) struct Rings(Box<[OnceLock<OwnedFd>]>);
 
 impl Rings {
-    pub(crate) fn new(cores: usize) -> Self {
+    pub(in crate::runtime) fn new(cores: usize) -> Self {
         Self((0..cores).map(|_| OnceLock::new()).collect())
     }
 
-    pub(crate) fn publish(&self, core: CoreId, ring: OwnedFd) {
+    pub(in crate::runtime) fn publish(&self, core: CoreId, ring: OwnedFd) {
         let published = self.0[core.index()].set(ring);
         assert!(published.is_ok(), "核 {core} 的环只发布一次");
     }
 
-    pub(crate) fn get(&self, core: CoreId) -> Option<BorrowedFd<'_>> {
+    pub(super) fn get(&self, core: CoreId) -> Option<BorrowedFd<'_>> {
         self.0[core.index()].get().map(AsFd::as_fd)
     }
 }
@@ -45,7 +45,7 @@ const OUTSIDE_WAKE_ATTEMPTS: usize = 3;
 /// 不经本线程的 reactor 唤醒 `rings` 里每个已经发布了环的核：建一个临时环逐个投递，收齐全部结果，
 /// 返回唤醒失败的核。暂时失败（`ENOMEM`、`EAGAIN`）的唤醒重发；目标环的属主线程已经退出
 /// （`EOWNERDEAD`）不算失败，那个核已经停下。
-pub(crate) fn wake_from_outside(rings: &Rings) -> Vec<WakeError> {
+pub(in crate::runtime) fn wake_from_outside(rings: &Rings) -> Vec<WakeError> {
     let mut pending: Vec<_> = rings
         .0
         .iter()

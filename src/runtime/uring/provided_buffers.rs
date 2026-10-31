@@ -11,12 +11,12 @@ use io_uring::types::BufRingEntry;
 
 use crate::runtime::watermark_gate::{WatermarkGate, Watermarks};
 
-pub const PROVIDED_BUFFER_GROUP: u16 = 0;
+pub(crate) const PROVIDED_BUFFER_GROUP: u16 = 0;
 
 /// 内核允许的最大环长。
 const MAX_BUFFER_COUNT: u16 = 1 << 15;
 
-pub(crate) struct ProvidedBufferPool {
+pub(super) struct ProvidedBufferPool {
     ring: MappedMemory,
     contents: MappedMemory,
     buffer_size: u32,
@@ -26,7 +26,7 @@ pub(crate) struct ProvidedBufferPool {
 }
 
 impl ProvidedBufferPool {
-    pub(crate) fn new(buffer_count: u16, buffer_size: usize) -> io::Result<Self> {
+    pub(super) fn new(buffer_count: u16, buffer_size: usize) -> io::Result<Self> {
         if !buffer_count.is_power_of_two() || buffer_count > MAX_BUFFER_COUNT {
             return Err(invalid_input(format!(
                 "provided buffer 个数必须是不超过 {MAX_BUFFER_COUNT} 的 2 的幂，实际为 {buffer_count}"
@@ -63,24 +63,24 @@ impl ProvidedBufferPool {
         Ok(pool)
     }
 
-    pub(crate) fn ring_address(&self) -> u64 {
+    pub(super) fn ring_address(&self) -> u64 {
         self.ring.start.as_ptr() as u64
     }
 
-    pub(crate) fn buffer_count(&self) -> u16 {
+    pub(super) fn buffer_count(&self) -> u16 {
         self.index_mask + 1
     }
 
     #[cfg(test)]
-    pub(crate) fn leased_count(&self) -> usize {
+    pub(super) fn leased_count(&self) -> usize {
         self.leased.used()
     }
 
-    pub(crate) fn wait_for_admission(&self) -> impl Future<Output = ()> + '_ {
+    pub(super) fn wait_for_admission(&self) -> impl Future<Output = ()> + '_ {
         self.leased.wait_for_admission()
     }
 
-    pub(crate) fn lease(self: &Rc<Self>, id: u16, len: u32) -> ProvidedBufferLease {
+    pub(super) fn lease(self: &Rc<Self>, id: u16, len: u32) -> ProvidedBufferLease {
         debug_assert!(id <= self.index_mask, "内核交回了池外的 buffer id {id}");
         debug_assert!(len <= self.buffer_size, "写入长度 {len} 超过 buffer 大小");
         self.leased.charge(1);
@@ -130,7 +130,7 @@ impl ProvidedBufferPool {
     }
 }
 
-pub struct ProvidedBufferLease {
+pub(crate) struct ProvidedBufferLease {
     pool: Rc<ProvidedBufferPool>,
     id: u16,
     len: u32,

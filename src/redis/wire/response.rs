@@ -7,7 +7,7 @@ use super::CRLF;
 
 /// 写成 `-<code> <message>\r\n` 的错误：`message` 取 [`fmt::Display`]，措辞与 Redis 一致，有些客户端会匹配
 /// 错误字符串。
-pub trait ErrorReply: fmt::Display {
+pub(crate) trait ErrorReply: fmt::Display {
     fn code(&self) -> &'static str;
 }
 
@@ -15,20 +15,20 @@ pub trait ErrorReply: fmt::Display {
 ///
 /// 少写的元素会让客户端把下一个响应误读进当前容器，流从此错位。debug 构建下记账：
 /// 顶层值多于一个、容器元素数不符、`Drop` 时响应不完整都立即 panic。
-pub struct ResponseEncoder<'output> {
+pub(crate) struct ResponseEncoder<'output> {
     output: &'output mut BytesMut,
     accounting: ValueAccounting,
 }
 
 impl<'output> ResponseEncoder<'output> {
-    pub fn new(output: &'output mut BytesMut) -> Self {
+    pub(crate) fn new(output: &'output mut BytesMut) -> Self {
         Self {
             output,
             accounting: ValueAccounting::top_level(),
         }
     }
 
-    pub fn simple_string(&mut self, text: &str) {
+    pub(crate) fn simple_string(&mut self, text: &str) {
         debug_assert!(
             !text.bytes().any(|byte| byte == b'\r' || byte == b'\n'),
             "简单字符串含 CRLF 会让协议错位: {text:?}"
@@ -37,7 +37,7 @@ impl<'output> ResponseEncoder<'output> {
         self.write_marked_line(b'+', text.as_bytes());
     }
 
-    pub fn error(&mut self, error: &impl ErrorReply) {
+    pub(in crate::redis) fn error(&mut self, error: &impl ErrorReply) {
         self.accounting.value_written();
         let start = self.output.len();
         self.output.put_u8(b'-');
@@ -55,12 +55,12 @@ impl<'output> ResponseEncoder<'output> {
         self.output.put_slice(CRLF);
     }
 
-    pub fn integer(&mut self, value: i64) {
+    pub(crate) fn integer(&mut self, value: i64) {
         self.accounting.value_written();
         self.write_marked_integer(b':', value);
     }
 
-    pub fn bulk_string(&mut self, bytes: &[u8]) {
+    pub(crate) fn bulk_string(&mut self, bytes: &[u8]) {
         self.accounting.value_written();
         let mut length_digits = itoa::Buffer::new();
         let length_digits = length_digits.format(bytes.len()).as_bytes();
@@ -74,21 +74,21 @@ impl<'output> ResponseEncoder<'output> {
         self.output.put_slice(CRLF);
     }
 
-    pub fn null(&mut self) {
+    pub(in crate::redis) fn null(&mut self) {
         self.accounting.value_written();
         self.output.reserve(1 + CRLF.len());
         self.output.put_u8(b'_');
         self.output.put_slice(CRLF);
     }
 
-    pub fn array_header(&mut self, element_count: usize) {
+    pub(in crate::redis) fn array_header(&mut self, element_count: usize) {
         self.accounting.value_written();
         self.accounting.container_opened(element_count);
         self.write_marked_integer(b'*', element_count as i64);
     }
 
     /// `pair_count` 是键值对数：随后紧跟 `2 * pair_count` 个值。
-    pub fn map_header(&mut self, pair_count: usize) {
+    pub(in crate::redis) fn map_header(&mut self, pair_count: usize) {
         self.accounting.value_written();
         self.accounting.container_opened(pair_count * 2);
         self.write_marked_integer(b'%', pair_count as i64);
