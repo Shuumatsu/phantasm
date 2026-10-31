@@ -544,7 +544,6 @@ mod tests {
     use crate::engine::vocabulary::unit::Operations;
     use crate::engine::vocabulary::unit_address::UnitAddress;
     use crate::runtime::cores::CoreId;
-    use crate::slots::Slots;
     use crate::vll::SortKey;
 
     const HERE: CoreId = CoreId::new(0);
@@ -578,7 +577,7 @@ mod tests {
             "VLL 为空时都当场准入"
         );
 
-        let part = UnitAddress::new(CoreId::new(1), Slots::new().insert(()));
+        let part = UnitAddress::fabricated(CoreId::new(1));
         let admit = Request::Admit {
             key: SortKey::new(1),
             operations: smallvec![Operation::Get {

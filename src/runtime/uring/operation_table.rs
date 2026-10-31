@@ -43,8 +43,8 @@ pub(super) fn completer(user_data: u64) -> Completer {
     }
 }
 
-/// 操作的身份。取消未发布的操作只注销登记，它在待发布队列里的项留到发布时才出队，其间槽位可能
-/// 已交给新操作：按完整身份核对才能认出失效项，不让新操作越过排在前面的请求提前装进 SQ。
+/// 操作的身份：登记表发出的票据。待发布队列靠完整身份认出失效的项，见 reactor 的
+/// `PendingSubmission`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct OperationId(Ticket);
 

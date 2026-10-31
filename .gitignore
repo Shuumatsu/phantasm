@@ -2,3 +2,4 @@
 /target-linux
 .DS_Store
 *.pending-snap
+/proptest-regressions

@@ -62,6 +62,7 @@ pub(super) struct Site {
     participant: Participant,
     /// 本核的排序键时钟，协调者与参与者共用。
     clock: Clock,
+    /// 本核的观察者，协调者与参与者共用；本核当场执行的单元由站点经它记下。
     observer: Observer,
     /// 扫描任务等 VLL 需要扫描时留下的 waker。
     sweep_waker: WakerSlot,

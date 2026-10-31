@@ -22,6 +22,14 @@ impl UnitAddress {
         self.unit
     }
 
+    /// 测试不经协调者、直接交给参与者的地址：协调者为 `coordinator`，票据取固定的位模式，不出自
+    /// 任何表。
+    #[cfg(test)]
+    pub(in crate::engine) fn fabricated(coordinator: CoreId) -> Self {
+        let unit = Ticket::from_bits(0).expect("槽位 0 是票据");
+        Self::new(coordinator, unit)
+    }
+
     #[cfg(test)]
     pub(in crate::engine) fn tag(self) -> UnitTag {
         UnitTag(self)

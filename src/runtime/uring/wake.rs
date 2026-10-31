@@ -44,7 +44,7 @@ const OUTSIDE_WAKE_ATTEMPTS: usize = 3;
 
 /// 不经本线程的 reactor 唤醒 `rings` 里每个已经发布了环的核：建一个临时环逐个投递，收齐全部结果，
 /// 返回唤醒失败的核。暂时失败（`ENOMEM`、`EAGAIN`）的唤醒重发；目标环的属主线程已经退出
-/// （`EOWNERDEAD`）不算失败，那个核已经停下。
+/// （`EOWNERDEAD`）不算失败，缘由见 `Reactor::wake_failed`。
 pub(in crate::runtime) fn wake_from_outside(rings: &Rings) -> Vec<WakeError> {
     let mut pending: Vec<_> = rings
         .0

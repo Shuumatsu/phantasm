@@ -218,7 +218,9 @@ struct Reactor {
 }
 
 /// 按提交次序排队的一项。操作与取消只记身份，SQE 留在登记表里，发布时按完整身份核对登记表，
-/// 对不上说明目标已经结束，跳过；唤醒不进登记表，发布时按核号取目标环。
+/// 对不上说明目标已经结束，跳过；唤醒不进登记表，发布时按核号取目标环。未发布就取消的操作直接
+/// 注销，它的项留到发布时才出队，其间槽位可能已交给新操作：核对完整身份才认得出这样的失效项，
+/// 不让新操作越过排在前面的请求提前装进 SQ。
 #[derive(Clone, Copy)]
 enum PendingSubmission {
     Operation(OperationId),
@@ -307,7 +309,7 @@ impl Reactor {
     fn request_cancel(&mut self, id: OperationId) -> Option<Operation> {
         let operation = self.operations.get_mut(id)?;
         match operation.state {
-            // 待发布队列里的那一项到发布时身份对不上，被跳过。
+            // 它在待发布队列里的项由发布跳过，见 `PendingSubmission`。
             OperationState::PendingPublication(_) => self.operations.remove(id),
             OperationState::PublishedToSq => {
                 operation.state = OperationState::CancelRequested;
@@ -475,7 +477,12 @@ impl Reactor {
         Some(effects)
     }
 
-    /// 本核唤醒 `core` 号核失败，`result` 是负的 errno：暂时失败时重新排队，下一次进入内核时重发。
+    /// 本核唤醒 `core` 号核失败，`result` 是负的 errno：暂时失败时重新排队，下一次进入内核时重发，
+    /// 别的失败交回。
+    ///
+    /// 目标环的属主线程已经退出（`EOWNERDEAD`）在这里是失败，在停机的唤醒
+    /// （[`wake::wake_from_outside`]）里不是，两者有意不同：运行期间同组的核消失是致命的，任何一个
+    /// 核退出，服务都会停下；停机时目标核已经退出，正是停机要达到的状态。
     fn wake_failed(&mut self, core: CoreId, result: i32) -> Result<(), WakeError> {
         match -result {
             libc::ENOMEM | libc::EAGAIN => {

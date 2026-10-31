@@ -67,7 +67,7 @@ pub enum ConfigError {
         source: InvertedWatermarks,
     },
     #[error(
-        "vll_bucket_bits（{vll_bucket_bits}）不能超过 {max}：VLL 的访问下标要放得进 u32",
+        "vll_bucket_bits（{vll_bucket_bits}）不能超过 VLL 的上限 {max}",
         max = MAX_BUCKET_BITS
     )]
     VllBucketBitsTooLarge { vll_bucket_bits: u32 },
