@@ -3,75 +3,63 @@ use std::io;
 use io_uring::opcode;
 
 use super::{TcpStream, file_descriptor};
-use crate::runtime::uring::{self, MultiShot, ProvidedBufferLease, ResultKind};
+use crate::runtime::uring::{
+    self, Arm, MultiShot, ProvidedBufferLease, RearmingMultiShot, ResultKind,
+};
 
-/// 多发接收因待取 buffer 达到阈值被取消、池耗尽（`ENOBUFS`）或被内核结束后，下次接收时
-/// 经过池的水位闸门重新提交。停下期间的数据留在 socket 缓冲里，调用方看到的字节流连续。
+/// 多发接收停下之后（待取 buffer 到达阈值被取消、池耗尽或被内核结束），取尽已收到的 buffer 才经
+/// 池的放行闸门重新提交；停下期间的数据留在 socket 缓冲里，调用方看到的字节流连续。阈值只触发
+/// 停止：取消生效之前内核可能又成批交出 buffer，一条连接的占用以阈值加内核的一批为界，最坏是
+/// 整个池。
 pub struct Receiver<'stream> {
-    stream: &'stream TcpStream,
-    unclaimed_buffer_threshold: usize,
-    operation: Option<MultiShot>,
+    receives: RearmingMultiShot<Receive<'stream>>,
 }
 
 impl<'stream> Receiver<'stream> {
     pub(super) fn new(stream: &'stream TcpStream, unclaimed_buffer_threshold: usize) -> Self {
         Self {
-            stream,
-            unclaimed_buffer_threshold,
-            operation: None,
+            receives: RearmingMultiShot::new(Receive {
+                stream,
+                unclaimed_buffer_threshold,
+            }),
         }
     }
 
     /// `Ok(None)` 表示对端已关闭写方向。取消安全：drop 未完成的 future 不丢数据。
     pub async fn receive(&mut self) -> io::Result<Option<ProvidedBufferLease>> {
-        loop {
-            let operation = match self.operation {
-                Some(ref mut operation) => operation,
-                None => {
-                    uring::wait_for_provided_buffer_admission().await;
-                    self.operation
-                        .insert(arm(self.stream, self.unclaimed_buffer_threshold))
-                }
-            };
-            let Some(event) = operation.next_event().await else {
-                self.operation = None;
-                continue;
-            };
-
-            match event.completion.to_result() {
-                Ok(0) => return Ok(None),
-                Ok(_) => {
-                    return event.buffer.map(Some).ok_or_else(|| {
-                        io::Error::other("带数据的接收完成事件没有带回 provided buffer")
-                    });
-                }
-                Err(error) => match error.raw_os_error() {
-                    // 阈值触发的取消，下一轮重新提交。
-                    Some(libc::ECANCELED) => {}
-                    Some(libc::ENOBUFS) => {
-                        tracing::debug!("provided buffer 池耗尽，等待归还");
-                        self.operation = None;
-                    }
-                    _ => return Err(error),
-                },
-            }
+        let event = self.receives.next_event().await?;
+        if event.completion.result == 0 {
+            return Ok(None);
         }
+        event
+            .buffer
+            .map(Some)
+            .ok_or_else(|| io::Error::other("带数据的接收完成事件没有带回 provided buffer"))
     }
 }
 
-fn arm(stream: &TcpStream, unclaimed_buffer_threshold: usize) -> MultiShot {
-    let socket = stream.lease();
-    let entry =
-        opcode::RecvMulti::new(file_descriptor(&socket), uring::PROVIDED_BUFFER_GROUP).build();
-    // SAFETY: 数据只落进 provided buffer 池，不引用用户内存；fd 由随操作保留的租约
-    // 保持打开；非负结果是字节数。
-    unsafe {
-        uring::start_multi_shot(
-            entry,
-            ResultKind::ByteCount,
-            unclaimed_buffer_threshold,
-            socket,
-        )
+/// 一条流上的多发接收，提交之前先等 provided buffer 池放行。
+struct Receive<'stream> {
+    stream: &'stream TcpStream,
+    unclaimed_buffer_threshold: usize,
+}
+
+impl Arm for Receive<'_> {
+    async fn arm(&self) -> MultiShot {
+        uring::wait_for_provided_buffer_admission().await;
+        let socket = self.stream.lease();
+        let entry =
+            opcode::RecvMulti::new(file_descriptor(&socket), uring::PROVIDED_BUFFER_GROUP).build();
+        // SAFETY: 数据只落进 provided buffer 池，不引用用户内存；fd 由随操作保留的租约
+        // 保持打开；非负结果是字节数。
+        unsafe {
+            uring::start_multi_shot(
+                entry,
+                ResultKind::ByteCount,
+                self.unclaimed_buffer_threshold,
+                socket,
+            )
+        }
     }
 }
 

@@ -27,9 +27,11 @@ pub struct ServerConfig {
 #[derive(Debug, Clone)]
 pub struct Limits {
     pub per_connection_output: Watermarks,
-    /// 单连接未取走的 provided buffer 块数到达此值即停止接收，数据留在 socket 缓冲里。
-    /// 读取任务暂停期间内核仍在从共享池取 buffer，没有这个阈值，一个只发不收的客户端
-    /// 就能吃光整个池。
+    /// 单连接未取走的 provided buffer 块数到达此值，接收即被取消，数据留在 socket 缓冲里，读取
+    /// 任务取尽已收到的 buffer 才重新提交。读取任务暂停期间内核仍在从共享池取 buffer，没有这个
+    /// 阈值，只发不收的客户端会一直取到池耗尽。它只触发停止：取消生效之前内核可能又成批交出
+    /// buffer，单连接的占用以此值加内核的一批为界，最坏是整个池；池耗尽时接收以 `ENOBUFS` 结束，
+    /// 重新提交要等池的放行闸门。
     pub per_connection_unclaimed_buffer_threshold: usize,
     /// 单连接已收到、还没处理的字节上限，超过即回一条错误后关连接。跨越多个 provided buffer 的帧
     /// 在这里攒齐，所以它也是单个请求帧的大小上限，可以设得比 `MAX_BULK_LENGTH` 小。

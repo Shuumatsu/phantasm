@@ -85,6 +85,8 @@ pub(crate) unsafe fn start_single_shot<R: StableResources>(
     })
 }
 
+/// 收割时未取事件到达 `unclaimed_event_threshold` 即请求取消，占用的界见 [`super::multi_shot`]。
+///
 /// # Safety
 ///
 /// `entry` 不得引用任何用户内存：数据只能落进 provided buffer 池。`entry` 引用的 fd
@@ -300,6 +302,8 @@ impl Reactor {
         id
     }
 
+    /// 已发布的操作只登记取消请求，随下一次发布装进 SQ，在那之前内核仍可能交付它的完成事件；
+    /// 未发布的直接注销。
     fn request_cancel(&mut self, id: OperationId) -> Option<Operation> {
         let operation = self.operations.get_mut(id)?;
         match operation.state {
@@ -564,7 +568,7 @@ mod tests {
     };
     use crate::runtime::executor::yield_now;
     use crate::runtime::uring::operation_table::wake_user_data;
-    use crate::runtime::uring::testing::not_a_ring;
+    use crate::runtime::uring::testing::{not_a_ring, spin_until};
     use crate::runtime::{EventLoop, EventLoopError};
 
     fn event_loop() -> EventLoop {
@@ -671,16 +675,6 @@ mod tests {
         fn wake(self: Arc<Self>) {
             drop_stranded();
         }
-    }
-
-    async fn spin_until(rounds: usize, condition: impl Fn() -> bool) {
-        for _ in 0..rounds {
-            if condition() {
-                return;
-            }
-            yield_now().await;
-        }
-        panic!("等待条件在 {rounds} 轮内未成立");
     }
 
     #[test]

@@ -1,6 +1,14 @@
 //! 消费者可能跟不上多发操作，未取事件连同其资源会无限堆积：一条连接的接收就能吃光
-//! provided buffer 池，accept 则不断打开新 fd。所以未取事件到达阈值时 reactor 请求取消，
-//! 数据留在 socket 缓冲、连接留在 backlog，背压传到对端；消费者取尽事件后自行重新提交。
+//! provided buffer 池，accept 则不断打开新 fd。所以收割时未取事件到达阈值，reactor 就请求取消，
+//! 数据留在 socket 缓冲、连接留在 backlog，背压传到对端。
+//!
+//! 阈值只是停止的触发条件。取消请求随下一次进入内核才提交，而内核在一次进入里成批交付完成事件，
+//! 所以取消生效之前未取事件可能远超阈值：占用以阈值加内核的一批为界，这一批又以 provided buffer
+//! 池（接收）或 backlog（accept）为界。池耗尽时接收以 `ENOBUFS` 结束，重新提交要等池的放行闸门，
+//! 池由此恢复。保证的是：到达阈值之后操作必然结束，消费者取尽事件之后才重新提交（见
+//! [`RearmingMultiShot`]）。
+//!
+//! [`RearmingMultiShot`]: super::RearmingMultiShot
 
 use std::any::Any;
 use std::cell::RefCell;
@@ -36,6 +44,7 @@ pub(crate) struct MultiShotShared<R: ?Sized> {
 
 struct State {
     events: VecDeque<MultiShotEvent>,
+    /// 收割时未取事件到达此值即请求取消，占用的界见模块文档。
     unclaimed_event_threshold: usize,
     waker: Option<Waker>,
     terminal_received: bool,
@@ -144,7 +153,8 @@ impl MultiShot {
         Self { shared, id }
     }
 
-    pub fn next_event(&mut self) -> impl Future<Output = Option<MultiShotEvent>> + '_ {
+    /// `None` 表示操作已经结束，事件已经取尽。
+    pub(super) fn next_event(&mut self) -> impl Future<Output = Option<MultiShotEvent>> + '_ {
         poll_fn(|context| self.shared.poll_next(context.waker()))
     }
 }

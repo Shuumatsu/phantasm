@@ -71,6 +71,15 @@ async fn spin_until(condition: impl Fn() -> bool) {
     panic!("等待的条件始终没有成立");
 }
 
+/// 等别的线程：每毫秒查一次，至多五秒。
+async fn eventually(condition: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !condition() {
+        assert!(Instant::now() < deadline, "等待的条件始终没有成立");
+        sleep_for(Duration::from_millis(1)).await;
+    }
+}
+
 /// 接受一条连接并等多发 accept 退场，此后登记的操作只属于这条连接。
 async fn accept_one(listener: TcpListener) -> TcpStream {
     let stream = listener.acceptor(UNBOUNDED).accept().await.unwrap();
@@ -188,7 +197,8 @@ fn a_stalled_acceptor_stops_accepting_at_its_unclaimed_threshold() {
     let address = listener.local_address();
     let first = std::net::TcpStream::connect(address).unwrap();
 
-    // 连接在接受端停止取用之后逐条到达。
+    // 连接在接受端停止取用之后逐条到达。断言只看终止与顺序：内核一次进入可能交出多条连接，停下
+    // 之前待取连接可能已经越过阈值。
     let late_clients = thread::spawn(move || {
         (0..LATE_COUNT)
             .map(|index| {
@@ -205,12 +215,8 @@ fn a_stalled_acceptor_stops_accepting_at_its_unclaimed_threshold() {
             let mut acceptor = listener.acceptor(UNCLAIMED_THRESHOLD);
             let _first = acceptor.accept().await.unwrap();
 
-            sleep_for(Duration::from_millis(200)).await;
-            assert_eq!(
-                tracked_operation_count(),
-                0,
-                "待取连接到阈值后多发 accept 必须停下，其余连接留在 backlog"
-            );
+            // 待取连接到达阈值之后多发 accept 被取消，其余连接留在 backlog。
+            eventually(|| tracked_operation_count() == 0).await;
 
             let mut numbers = Vec::new();
             for _ in 0..LATE_COUNT {
@@ -225,18 +231,18 @@ fn a_stalled_acceptor_stops_accepting_at_its_unclaimed_threshold() {
     assert_eq!(
         numbers,
         (0..LATE_COUNT).collect::<Vec<_>>(),
-        "取消与重新提交之后连接一条不少、顺序不变"
+        "停下与重新提交之后连接一条不少、顺序不变"
     );
 }
 
 #[test]
-fn a_lagging_reader_stops_receiving_at_its_unclaimed_threshold() {
+fn a_lagging_reader_stops_receiving_within_the_pool_and_resumes_without_loss() {
     const BUFFER_COUNT: u16 = 256;
     const UNCLAIMED_THRESHOLD: usize = 2;
 
     let listener = TcpListener::bind(loopback(), 128).unwrap();
     let address = listener.local_address();
-    // 远超整个池的容量：没有单连接阈值，这一条连接就会把池吃光。
+    // 远超整个池的容量：接收必然在中途停下，其余数据留在 socket 缓冲里。
     let payload = patterned(1 << 20);
     let client = send_then_await_close(address, payload.clone());
 
@@ -247,11 +253,25 @@ fn a_lagging_reader_stops_receiving_at_its_unclaimed_threshold() {
             let mut collected = Vec::new();
             collected.extend_from_slice(&receiver.receive().await.unwrap().unwrap());
 
-            sleep_for(Duration::from_millis(100)).await;
-            let held = leased_provided_buffer_count();
-            assert!(
-                (UNCLAIMED_THRESHOLD..usize::from(BUFFER_COUNT) / 2).contains(&held),
-                "单连接占用应当停在阈值附近，实际占用 {held} 块"
+            // 不再取用：多发接收因阈值被取消，或者因池耗尽结束。内核成批交付，结束之前交出的
+            // buffer 可能远超阈值，以整个池为界。
+            spin_until(|| {
+                let held = leased_provided_buffer_count();
+                assert!(
+                    held <= usize::from(BUFFER_COUNT),
+                    "占用 {held} 块，超过了整个池"
+                );
+                tracked_operation_count() == 0
+            })
+            .await;
+
+            for _ in 0..leased_provided_buffer_count() {
+                collected.extend_from_slice(&receiver.receive().await.unwrap().unwrap());
+            }
+            assert_eq!(
+                tracked_operation_count(),
+                0,
+                "停下之前交出的 buffer 取尽之后才重新提交"
             );
 
             receive_to_end(&mut receiver, &mut collected).await;
@@ -267,7 +287,7 @@ fn a_lagging_reader_stops_receiving_at_its_unclaimed_threshold() {
     client.join().unwrap();
     assert!(
         received == payload,
-        "反复取消与重新提交之后数据必须完整且有序"
+        "反复停下与重新提交之后数据必须完整且有序"
     );
 }
 

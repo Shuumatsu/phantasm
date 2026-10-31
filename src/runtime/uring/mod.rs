@@ -3,6 +3,7 @@ mod multi_shot;
 mod operation_table;
 mod provided_buffers;
 mod reactor;
+mod rearm;
 mod single_shot;
 #[cfg(test)]
 pub(crate) mod testing;
@@ -16,5 +17,6 @@ pub(crate) use reactor::{
     submit_wake, wait_for_provided_buffer_admission,
 };
 pub use reactor::{IoUringConfig, leased_provided_buffer_count, tracked_operation_count};
+pub(crate) use rearm::{Arm, RearmingMultiShot};
 pub use single_shot::{SingleShot, StableResources};
 pub(crate) use wake::{Rings, wake_from_outside};
