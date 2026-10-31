@@ -57,7 +57,7 @@ fn send_then_await_close(address: SocketAddr, payload: Vec<u8>) -> thread::JoinH
     })
 }
 
-async fn receive_to_end(receiver: &mut Receiver<'_>, collected: &mut Vec<u8>) {
+async fn receive_to_end(receiver: &mut Receiver, collected: &mut Vec<u8>) {
     while let Some(buffer) = receiver.receive().await.unwrap() {
         collected.extend_from_slice(&buffer);
     }

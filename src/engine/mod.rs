@@ -11,10 +11,9 @@
 //! - 延后的 waker（`wakers`）：状态转移把要析构与唤醒的 waker 交回，放回借用之后再处理；句柄与
 //!   扫描任务留下的 waker 各放在一个槽里。不依赖 engine 的其他模块。
 //! - 站点（`Site`）：本核的协调者（`coordinator`）与参与者（`participant`），以及两者共用的排序键
-//!   时钟（`clock`）与观察者。参与者拥有本 shard 与它的 VLL，也判定本核的单元能否当场准入；协调者
-//!   为没有当场完成的单元保留待定单元。两者之间只经站点收发消息：发往本核的排进本核的队列，发往
-//!   别的核的经邮箱；请求、报告、裁决与授予见 `message`。单核是核数为 1 的部署，经同一结构运行，
-//!   VLL 恒空。
+//!   时钟（`clock`）与观察者。参与者拥有本 shard 与它的 VLL；协调者为没有当场完成的单元保留待定
+//!   单元。两者之间只经站点收发消息：发往本核的排进本核的队列，发往别的核的经邮箱；请求、报告、
+//!   裁决与授予见 `message`。单核是核数为 1 的部署，经同一结构运行，VLL 恒空。
 //! - shard：键值存储与阻塞弹出的等待者。等待者的类型是泛型参数，对 shard 不透明。
 //! - 观察：站点在状态转移的关键位置调用 `observe::Observer`，测试构建把事件写进记录器，生产构建
 //!   是空操作。事件只经观察者记下：新增事件在 `observe` 的两个 impl 块里各加一个方法，并加一个
@@ -53,8 +52,8 @@
 //!    `next` 与 `execute`，逐层转发到 shard 的 `Site::execute`、`Participant::execute` 与
 //!    `Shard::execute`，判定当场准入的 `Site::admits_locally` 与 `Participant::admits` 的
 //!    `inline(always)`：操作留在寄存器里，原因见 `Operations` 的文档。
-//! 3. protocol 层把命令记到单元、按单元结果编码回复的函数的 `inline(always)`：单元与它的结果在
-//!    命令的处理里就地取用。
+//! 3. protocol 层 `translate::plan`、`translate::issue`、`dispatch::reply_or_pend` 与 serving 层
+//!    `Outbox::reply` 的 `inline(always)`：单元与它的结果在命令的处理里就地取用。
 //!
 //! 它们守住的数字：`benches/kv_load.rs`，单核，随机键，一条连接，三轮取中位数。
 //!
@@ -123,9 +122,7 @@ impl Engine {
 
     /// `mailbox` 所属的核：键按 [`shard_of`] 路由，远端 shard 的操作经邮箱往返；核号与核数
     /// 取自邮箱。排序键的物理时间取自 `clock`，各核的 `clock` 共用一个起点。本 shard 的 VLL 有
-    /// `2^bucket_bits` 个桶，桶数由部署决定，`bucket_bits` 至多为
-    /// [`MAX_BUCKET_BITS`](crate::vll::MAX_BUCKET_BITS)：桶少时不同的键常常落进同一个桶，准入因
-    /// 假冲突更保守。
+    /// `2^bucket_bits` 个桶，桶数由部署决定，上限与取舍见 [`Vll::new`](crate::vll::Vll::new)。
     pub(crate) fn with_mailbox(
         mailbox: Rc<dyn Mailbox<Message>>,
         clock: Rc<dyn PhysicalClock>,

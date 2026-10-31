@@ -19,9 +19,8 @@ use crate::runtime::mailbox::{CoreMailbox, Inbox};
 use crate::runtime::watermark_gate::WatermarkGate;
 use crate::runtime::{EventLoop, EventLoopError};
 
-/// 每个核的多发 accept 在待取连接到达此值时被取消，取尽之后才重新提交，其余连接留在 backlog。它只
-/// 触发停止：取消生效之前内核一次进入就可能取完 backlog，待取连接以此值加一个 backlog 为界。待取
-/// 连接已经占着 fd，所以一个核打开的连接 fd 可能超过它的连接名额。
+/// 本核待取的连接到达此值时触发多发 accept 的停止，占用的界见 `runtime::uring::multi_shot` 的模块
+/// 文档；待取的连接已经占着 fd，所以一个核打开的连接 fd 可能超过它的连接名额。
 const UNCLAIMED_CONNECTION_THRESHOLD: usize = 64;
 
 /// 收件任务每次轮询至多交给 engine 的消息数。

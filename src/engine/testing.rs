@@ -23,8 +23,8 @@ use crate::runtime::cores::CoreId;
 use crate::runtime::mailbox::SimulatedNetwork;
 use crate::runtime::testing::Flag;
 
-/// 测试部署的桶数：桶足够多，测试里的键几乎不落进同一个桶。少桶的部署经
-/// [`Cores::with_bucket_bits`] 建立。
+/// 测试部署的桶数，多到测试里的键几乎不落进同一个桶；少桶的部署经 [`Cores::with_bucket_bits`]
+/// 建立。
 pub(crate) const BUCKET_BITS: u32 = 16;
 
 /// 同一线程上模拟的一组核。
@@ -40,7 +40,8 @@ impl Cores {
         Self::with_bucket_bits(count, BUCKET_BITS)
     }
 
-    /// 同 [`Self::new`]，各核的 VLL 有 `2^bucket_bits` 个桶：桶少时不同的键常常落进同一个桶。
+    /// 同 [`Self::new`]，各核的 VLL 有 `2^bucket_bits` 个桶，桶数的影响见
+    /// [`Vll::new`](crate::vll::Vll::new)。
     pub(crate) fn with_bucket_bits(count: usize, bucket_bits: u32) -> Self {
         let network = SimulatedNetwork::new(count);
         let clocks: Box<[Rc<ManualClock>]> = (0..count)

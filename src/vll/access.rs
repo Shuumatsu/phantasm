@@ -2,8 +2,6 @@ use std::cmp::Ordering;
 
 use smallvec::SmallVec;
 
-use super::MAX_BUCKET_BITS;
-
 /// 访问模式：读共享，写独占。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -13,6 +11,9 @@ pub enum Mode {
 
 /// 访问下标 = 桶号 × 2 + 模式位：同一个桶的两种模式相邻，独占在后。
 const EXCLUSIVE: u32 = 1;
+
+/// 桶数至多为 `2^MAX_BUCKET_BITS`：访问下标要放得进 `u32`。
+pub const MAX_BUCKET_BITS: u32 = 30;
 
 /// 键哈希到桶的映射，桶数为 2 的幂。
 #[derive(Clone, Copy)]

@@ -29,8 +29,8 @@ impl TcpStream {
     }
 
     /// 同一时刻只能有一个接收端，否则数据会在两者之间随机分配。
-    pub(crate) fn receiver(&self, unclaimed_buffer_threshold: usize) -> Receiver<'_> {
-        Receiver::new(self, unclaimed_buffer_threshold)
+    pub(crate) fn receiver(&self, unclaimed_buffer_threshold: usize) -> Receiver {
+        Receiver::new(self.lease(), unclaimed_buffer_threshold)
     }
 
     /// 可能短写：调用方必须按返回的字节数推进自己的游标。
@@ -56,7 +56,7 @@ impl TcpStream {
         (completion.to_result().map(|sent| sent as usize), payload)
     }
 
-    pub(super) fn lease(&self) -> Rc<Socket> {
+    fn lease(&self) -> Rc<Socket> {
         Rc::clone(&self.socket)
     }
 }

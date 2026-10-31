@@ -1,3 +1,5 @@
+//! 一条连接的响应缓冲 [`Outbox`]，以及读取任务停驻时暂存回复的处置（[`HoldPolicy`]）。
+
 use std::cell::RefCell;
 use std::future::{Future, poll_fn};
 use std::pin::{Pin, pin};

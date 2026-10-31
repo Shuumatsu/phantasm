@@ -1,3 +1,6 @@
+//! 一条连接的读取与写出任务：读取任务接收请求交给序列器，管帧数预算、停驻与期限；写出任务把
+//! 回复写进 socket。
+
 use std::convert::Infallible;
 use std::future::{Future, poll_fn};
 use std::io;
@@ -130,7 +133,7 @@ async fn read_loop(connection: Rc<Connection>, engine: Rc<Engine>, limits: Conne
 }
 
 struct Reader<'connection> {
-    receiver: Receiver<'connection>,
+    receiver: Receiver,
     sequencer: Sequencer<'connection>,
     outbox: &'connection Outbox,
     frames_per_poll: usize,

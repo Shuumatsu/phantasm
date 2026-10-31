@@ -1,25 +1,25 @@
 use std::io;
+use std::rc::Rc;
 
 use io_uring::opcode;
+use socket2::Socket;
 
-use super::{TcpStream, file_descriptor};
+use super::file_descriptor;
 use crate::runtime::uring::{
     self, Arm, MultiShot, ProvidedBufferLease, RearmingMultiShot, ResultKind,
 };
 
-/// 多发接收停下之后（待取 buffer 到达阈值被取消、池耗尽或被内核结束），取尽已收到的 buffer 才经
-/// 池的放行闸门重新提交；停下期间的数据留在 socket 缓冲里，调用方看到的字节流连续。阈值只触发
-/// 停止：取消生效之前内核可能又成批交出 buffer，一条连接的占用以阈值加内核的一批为界，最坏是
-/// 整个池。
-pub(crate) struct Receiver<'stream> {
-    receives: RearmingMultiShot<Receive<'stream>>,
+/// 待取的 buffer 到达 `unclaimed_buffer_threshold` 块时触发多发接收的停止，停下对调用方透明，
+/// 占用的界见 `runtime::uring::multi_shot` 的模块文档。
+pub(crate) struct Receiver {
+    receives: RearmingMultiShot<Receive>,
 }
 
-impl<'stream> Receiver<'stream> {
-    pub(super) fn new(stream: &'stream TcpStream, unclaimed_buffer_threshold: usize) -> Self {
+impl Receiver {
+    pub(super) fn new(socket: Rc<Socket>, unclaimed_buffer_threshold: usize) -> Self {
         Self {
             receives: RearmingMultiShot::new(Receive {
-                stream,
+                socket,
                 unclaimed_buffer_threshold,
             }),
         }
@@ -39,17 +39,17 @@ impl<'stream> Receiver<'stream> {
 }
 
 /// 一条流上的多发接收，提交之前先等 provided buffer 池放行。
-struct Receive<'stream> {
-    stream: &'stream TcpStream,
+struct Receive {
+    socket: Rc<Socket>,
     unclaimed_buffer_threshold: usize,
 }
 
-impl Arm for Receive<'_> {
+impl Arm for Receive {
     async fn arm(&self) -> MultiShot {
         uring::wait_for_provided_buffer_admission().await;
-        let socket = self.stream.lease();
         let entry =
-            opcode::RecvMulti::new(file_descriptor(&socket), uring::PROVIDED_BUFFER_GROUP).build();
+            opcode::RecvMulti::new(file_descriptor(&self.socket), uring::PROVIDED_BUFFER_GROUP)
+                .build();
         // SAFETY: 数据只落进 provided buffer 池，不引用用户内存；fd 由随操作保留的租约
         // 保持打开；非负结果是字节数。
         unsafe {
@@ -57,7 +57,7 @@ impl Arm for Receive<'_> {
                 entry,
                 ResultKind::ByteCount,
                 self.unclaimed_buffer_threshold,
-                socket,
+                Rc::clone(&self.socket),
             )
         }
     }
@@ -67,20 +67,23 @@ impl Arm for Receive<'_> {
 mod tests {
     use std::future::Future;
     use std::pin::Pin;
+    use std::rc::Rc;
     use std::task::{Context, Poll, Waker};
 
     use socket2::{Domain, Socket, Type};
 
-    use super::{ProvidedBufferLease, Receiver, TcpStream};
+    use super::{ProvidedBufferLease, Receiver};
     use crate::runtime::EventLoop;
     use crate::runtime::testing::spin_until;
     use crate::runtime::uring::{
         IoUringConfig, leased_provided_buffer_count, tracked_operation_count,
     };
 
-    fn pair() -> (Socket, TcpStream) {
+    /// 一对相连的 socket：测试经前者发送，后者上的接收端接收。
+    fn pair(unclaimed_buffer_threshold: usize) -> (Socket, Receiver) {
         let (peer, socket) = Socket::pair(Domain::UNIX, Type::STREAM, None).unwrap();
-        (peer, TcpStream::from_accepted(socket.into()))
+        let receiver = Receiver::new(Rc::new(socket), unclaimed_buffer_threshold);
+        (peer, receiver)
     }
 
     fn event_loop() -> EventLoop {
@@ -96,7 +99,7 @@ mod tests {
         future.poll(&mut Context::from_waker(Waker::noop()))
     }
 
-    async fn hold_buffers(receiver: &mut Receiver<'_>, count: usize) -> Vec<ProvidedBufferLease> {
+    async fn hold_buffers(receiver: &mut Receiver, count: usize) -> Vec<ProvidedBufferLease> {
         let mut held = Vec::new();
         for _ in 0..count {
             held.push(receiver.receive().await.unwrap().unwrap());
@@ -109,15 +112,13 @@ mod tests {
     fn a_first_submission_waits_for_the_pool_low_watermark() {
         event_loop()
             .block_on(async {
-                let (peer, stream) = pair();
+                let (peer, mut source) = pair(usize::MAX);
                 assert_eq!(peer.send(&[0; 17]).unwrap(), 17);
-                let mut source = stream.receiver(usize::MAX);
                 let mut held = hold_buffers(&mut source, 16).await;
                 drop(held.pop());
                 assert_eq!(leased_provided_buffer_count(), 15);
 
-                let (_new_peer, new_stream) = pair();
-                let mut newcomer = new_stream.receiver(usize::MAX);
+                let (_new_peer, mut newcomer) = pair(usize::MAX);
                 let mut receiving = Box::pin(newcomer.receive());
                 assert!(poll(receiving.as_mut()).is_pending());
                 assert_eq!(tracked_operation_count(), 0, "闸门关闭时首次接收也应等待");
@@ -139,8 +140,7 @@ mod tests {
     fn a_backpressure_cancelled_receive_drains_before_waiting_to_resubmit() {
         event_loop()
             .block_on(async {
-                let (peer, stream) = pair();
-                let mut receiver = stream.receiver(1);
+                let (peer, mut receiver) = pair(1);
                 let mut initial = Box::pin(receiver.receive());
                 assert!(poll(initial.as_mut()).is_pending());
                 drop(initial);
@@ -148,9 +148,8 @@ mod tests {
                 spin_until(|| tracked_operation_count() == 0).await;
                 assert_eq!(leased_provided_buffer_count(), 1);
 
-                let (source_peer, source_stream) = pair();
+                let (source_peer, mut source) = pair(usize::MAX);
                 assert_eq!(source_peer.send(&[0; 16]).unwrap(), 16);
-                let mut source = source_stream.receiver(usize::MAX);
                 let mut held = hold_buffers(&mut source, 15).await;
                 assert_eq!(leased_provided_buffer_count(), 16);
                 let received = receiver.receive().await.unwrap().unwrap();

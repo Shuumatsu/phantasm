@@ -1,3 +1,5 @@
+//! 回复的去处：protocol 层只经 [`ReplySink`] 写回复，写到哪里由调用方实现。
+
 use super::wire::{ErrorReply, ResponseEncoder};
 
 pub(crate) trait ReplySink {

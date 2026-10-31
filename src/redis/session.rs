@@ -1,3 +1,6 @@
+//! 一条连接的会话：客户端编号与事务状态。`MULTI` 之后的命令按排队上限排进事务，`EXEC` 时整体
+//! 交出。
+
 use super::command::{BorrowedCommand, OwnedCommand};
 use super::wire::ErrorReply;
 

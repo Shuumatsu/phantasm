@@ -1,3 +1,5 @@
+//! 服务的入口：绑定各核的监听，为每个核启动线程，任何一个核退出时停下其余核。
+
 use std::convert::Infallible;
 use std::io;
 use std::net::SocketAddr;
