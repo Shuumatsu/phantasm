@@ -1,4 +1,4 @@
-//! 没有当场完成的单元：句柄完成时按回复形状写回复。
+//! 没有当场完成的单元：句柄完成时按回复形状写回复。阻塞弹出的哪一次取消算数，只由这里判定。
 
 use std::future::Future;
 use std::pin::Pin;
@@ -18,7 +18,7 @@ use crate::engine::Handle;
 /// 定下：取消先生效时，期限引起的回复 null，对端关闭引起的丢弃回复；shard 上的弹出或交接先于
 /// 取消时，回复弹出的元素（弹出时键不是列表则是类型错误），与取消的缘由无关。
 #[must_use = "析构即放弃单元的回复"]
-pub(crate) struct PendingReply<'engine> {
+pub(super) struct PendingReply<'engine> {
     handle: Handle<'engine>,
     awaiting: Awaiting,
 }
@@ -41,6 +41,15 @@ enum CancelCause {
     Expired,
     /// 对端关闭写方向：取消先生效时丢弃回复。
     PeerClosed,
+}
+
+/// 一次取消的去向。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Cancellation {
+    /// 阻塞弹出的第一次取消：交给句柄取消等待。
+    Issued,
+    /// 什么也不做：没有还没取消过的阻塞弹出等待。
+    Ignored,
 }
 
 /// 句柄完成时回复的去向。
@@ -76,44 +85,51 @@ impl<'engine> PendingReply<'engine> {
     }
 
     /// 单元在等别的连接，可能一直等下去：阻塞弹出入队了等待者。其余单元的结果总会到齐。
-    pub(crate) fn waits_for_other_connections(&self) -> bool {
+    pub(super) fn waits_for_other_connections(&self) -> bool {
         matches!(self.awaiting, Awaiting::BlockingPop { .. }) && self.handle.is_waiter()
     }
 
-    /// 阻塞弹出的超时；其余单元没有。期限由调用方按自己的时钟从超时算出。
-    pub(crate) fn timeout(&self) -> Option<BlockingTimeout> {
+    /// 还没取消的阻塞弹出等待的超时；等待取消之后，以及其余单元，没有。期限由调用方按自己的
+    /// 时钟从超时算出。
+    pub(super) fn wait_timeout(&self) -> Option<BlockingTimeout> {
         match self.awaiting {
-            Awaiting::BlockingPop { timeout, .. } => Some(timeout),
-            Awaiting::Outcomes { .. } => None,
+            Awaiting::BlockingPop {
+                timeout,
+                cancelled: None,
+                ..
+            } => Some(timeout),
+            Awaiting::BlockingPop { .. } | Awaiting::Outcomes { .. } => None,
         }
     }
 
     /// 期限已到：取消阻塞弹出的等待，回复见 [`PendingReply`]。调用方随后再轮询
     /// [`Self::poll_reply`] 写入回复。
-    pub(crate) fn expire(&mut self) {
-        self.cancel_for(CancelCause::Expired);
+    pub(super) fn expire(&mut self) -> Cancellation {
+        self.cancel_for(CancelCause::Expired)
     }
 
     /// 对端关闭了写方向，不再等别的连接：阻塞弹出随之取消等待，回复见 [`PendingReply`]；其余
     /// 单元不等别的连接，照常完成。调用方随后再轮询 [`Self::poll_reply`]。
-    pub(crate) fn cancel_for_peer_close(&mut self) {
-        self.cancel_for(CancelCause::PeerClosed);
+    pub(super) fn cancel_for_peer_close(&mut self) -> Cancellation {
+        self.cancel_for(CancelCause::PeerClosed)
     }
 
     /// 只有第一次取消交给句柄，此后的取消什么也不做。
-    fn cancel_for(&mut self, cause: CancelCause) {
-        if let Awaiting::BlockingPop {
+    fn cancel_for(&mut self, cause: CancelCause) -> Cancellation {
+        let Awaiting::BlockingPop {
             cancelled: cancelled @ None,
             ..
         } = &mut self.awaiting
-        {
-            *cancelled = Some(cause);
-            self.handle.cancel_wait();
-        }
+        else {
+            return Cancellation::Ignored;
+        };
+        *cancelled = Some(cause);
+        self.handle.cancel_wait();
+        Cancellation::Issued
     }
 
     /// 句柄完成时把回复写进 `sink`，恰好一次；对端关闭引起的取消先生效时不写，回复丢弃。
-    pub(crate) fn poll_reply(
+    pub(super) fn poll_reply(
         &mut self,
         context: &mut Context<'_>,
         sink: &impl ReplySink,

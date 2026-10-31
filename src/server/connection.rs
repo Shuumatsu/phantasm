@@ -12,8 +12,8 @@ use super::permits::ConnectionPermit;
 use crate::config::ConnectionLimits;
 use crate::engine::Engine;
 use crate::net::{Receiver, TcpStream};
-use crate::redis::wire::{AssemblyError, RequestAssembler, RequestFrame};
-use crate::redis::{Handled, PendingReply, ReplyFate, Session, handle_request, write_error};
+use crate::redis::wire::AssemblyError;
+use crate::redis::{Processed, ReplyFate, Sequencer, write_error};
 use crate::runtime::executor::{spawn, yield_now};
 use crate::runtime::timers::sleep_until;
 use crate::runtime::uring::ProvidedBufferLease;
@@ -73,10 +73,13 @@ impl ReaderWait {
     }
 }
 
-enum Pause<'engine> {
+/// 一帧当场回复之后，读取任务为什么不接着处理下一帧。
+#[derive(Debug, PartialEq, Eq)]
+enum Pause {
+    /// 本轮的帧数预算用完：让出到事件循环的下一轮。
     Yield,
+    /// 输出没有空间：等闸门放行。
     NoRoom,
-    Awaiting(PendingReply<'engine>),
 }
 
 enum PendingWake {
@@ -128,13 +131,9 @@ async fn read_loop(connection: Rc<Connection>, engine: Rc<Engine>, limits: Conne
 
 struct Reader<'connection> {
     receiver: Receiver<'connection>,
-    assembler: RequestAssembler,
-    session: Session,
-    engine: &'connection Engine,
+    sequencer: Sequencer<'connection>,
     outbox: &'connection Outbox,
     frames_per_poll: usize,
-    /// 对端已关闭写方向：此后不再接收。
-    peer_closed: bool,
 }
 
 impl<'connection> Reader<'connection> {
@@ -147,12 +146,14 @@ impl<'connection> Reader<'connection> {
             receiver: connection
                 .stream
                 .receiver(limits.unclaimed_buffer_threshold),
-            assembler: RequestAssembler::new(limits.unprocessed_input_limit),
-            session: Session::new(connection.client_id, limits.transaction_queue),
-            engine,
+            sequencer: Sequencer::new(
+                engine,
+                connection.client_id,
+                limits.transaction_queue,
+                limits.unprocessed_input_limit,
+            ),
             outbox: &connection.outbox,
             frames_per_poll: limits.max_frames_per_poll,
-            peer_closed: false,
         }
     }
 
@@ -164,27 +165,28 @@ impl<'connection> Reader<'connection> {
             let buffer = self.receive().await?;
 
             // 装配器拷走未消费的字节，buffer 立即归还池，不在后面的等待期间被钉住。
-            let mut flow = self.process_frames(&buffer)?;
+            let mut processed = self.feed(&buffer)?;
             drop(buffer);
 
-            while let ControlFlow::Break(pause) = flow {
-                match pause {
-                    Pause::Yield => {
+            loop {
+                match processed {
+                    Processed::Exhausted => break,
+                    Processed::Paused(Pause::Yield) => {
                         self.outbox
                             .reader_waits(ReaderWait::NextRound.hold_policy(), yield_now())
                             .await?;
                     }
-                    Pause::NoRoom => {}
-                    Pause::Awaiting(pending) => self.wait_for_reply(pending).await?,
+                    Processed::Paused(Pause::NoRoom) => {}
+                    Processed::Awaiting => self.wait_for_reply().await?,
                 }
                 self.outbox.wait_for_room().await?;
-                flow = self.process_frames(&[])?;
+                processed = self.feed(&[])?;
             }
         }
     }
 
     async fn receive(&mut self) -> Result<ProvidedBufferLease, ReadEnd> {
-        if self.peer_closed {
+        if self.sequencer.is_half_closed() {
             return Err(ReadEnd::PeerClosed);
         }
         received(
@@ -194,59 +196,40 @@ impl<'connection> Reader<'connection> {
         )
     }
 
-    fn process_frames(
-        &mut self,
-        input: &[u8],
-    ) -> Result<ControlFlow<Pause<'connection>>, AssemblyError> {
-        let Self {
-            assembler,
-            session,
-            engine,
-            outbox,
-            frames_per_poll,
-            ..
-        } = self;
-        let engine: &'connection Engine = engine;
-        let mut frames_left = *frames_per_poll;
-        assembler.feed(input, |frame| {
-            handle_frame(frame, session, engine, outbox, &mut frames_left)
-        })
+    fn feed(&mut self, input: &[u8]) -> Result<Processed<Pause>, AssemblyError> {
+        let outbox = self.outbox;
+        let mut frames_left = self.frames_per_poll;
+        self.sequencer
+            .feed(input, outbox, || pace(outbox, &mut frames_left))
     }
 
-    /// 单元完成、期限到达、接收结束以任何次序就绪。期限只取消等待，回复仍等句柄完成时写入。
+    /// 单元完成、期限到达、接收结束以任何次序就绪；同一次轮询先看单元有没有完成，完成先于取消。
+    /// 期限与对端关闭只交给序列器取消等待，回复仍等句柄完成时写入。
     ///
     /// 只有入队了等待者的阻塞弹出在等待期间继续接收并暂存字节：它在等别的连接，可能一直等下去，
     /// 不接收就看不到对端关闭，断开的客户端会一直占着等待者与名额。其余单元的结果总会到齐，等待
     /// 期间停止接收，背压传到客户端。没有当场定下的阻塞弹出在入队等待者时唤醒读取任务，所以每次
     /// 循环都重新判定等的是什么：等待不依赖别的连接的单元完成期间此前的回复暂存，成为等待者之后
-    /// 以等待者的身份停驻，此前的回复先冲刷。
-    ///
-    /// 对端关闭写方向之后单元不再等别的连接，阻塞弹出随之取消等待，结果见 [`PendingReply`]：回复
-    /// 丢弃时已收到的请求也不再处理；其余结果与键在本核时一样，回复照常写出，已收到的请求照常处理。
-    async fn wait_for_reply(
-        &mut self,
-        mut pending: PendingReply<'connection>,
-    ) -> Result<(), ReadEnd> {
-        if self.peer_closed {
-            pending.cancel_for_peer_close();
-        }
-        let mut timer = pending
-            .timeout()
+    /// 以等待者的身份停驻，此前的回复先冲刷。对端关闭写方向之后不再接收。
+    async fn wait_for_reply(&mut self) -> Result<(), ReadEnd> {
+        let mut timer = self
+            .sequencer
+            .wait_timeout()
             .and_then(|timeout| timeout.deadline_from(Instant::now()))
             .map(sleep_until);
         loop {
-            let waits_for = if pending.waits_for_other_connections() {
+            let waits_for = if self.sequencer.waits_for_other_connections() {
                 ReaderWait::OtherConnections
             } else {
                 ReaderWait::UnitCompletion
             };
             let wake = {
                 let outbox = self.outbox;
-                let peer_closed = self.peer_closed;
+                let sequencer = &mut self.sequencer;
                 let mut receiving = pin!(self.receiver.receive());
                 let waiting = poll_fn(|context| {
-                    if let Poll::Ready(completed) = pending.poll_reply(context, outbox) {
-                        return Poll::Ready(PendingWake::Completed(completed));
+                    if let Poll::Ready(fate) = sequencer.poll_reply(context, outbox) {
+                        return Poll::Ready(PendingWake::Completed(fate));
                     }
                     if let Some(timer) = &mut timer
                         && Pin::new(timer).poll(context).is_ready()
@@ -254,10 +237,10 @@ impl<'connection> Reader<'connection> {
                         return Poll::Ready(PendingWake::Expired);
                     }
                     match waits_for {
-                        ReaderWait::UnitCompletion if pending.waits_for_other_connections() => {
+                        ReaderWait::UnitCompletion if sequencer.waits_for_other_connections() => {
                             Poll::Ready(PendingWake::BecameWaiter)
                         }
-                        ReaderWait::OtherConnections if !peer_closed => {
+                        ReaderWait::OtherConnections if !sequencer.is_half_closed() => {
                             receiving.as_mut().poll(context).map(PendingWake::Received)
                         }
                         _ => Poll::Pending,
@@ -275,13 +258,12 @@ impl<'connection> Reader<'connection> {
                 PendingWake::BecameWaiter => {}
                 PendingWake::Expired => {
                     timer = None;
-                    pending.expire();
+                    self.sequencer.expire();
                 }
                 PendingWake::Received(result) => match received(result) {
-                    Ok(buffer) => self.assembler.stash(&buffer)?,
+                    Ok(buffer) => self.sequencer.stash(&buffer)?,
                     Err(ReadEnd::PeerClosed) => {
-                        self.peer_closed = true;
-                        pending.cancel_for_peer_close();
+                        self.sequencer.half_close();
                     }
                     Err(end) => return Err(end),
                 },
@@ -300,16 +282,8 @@ fn received(
     }
 }
 
-fn handle_frame<'engine>(
-    frame: RequestFrame<'_>,
-    session: &mut Session,
-    engine: &'engine Engine,
-    outbox: &Outbox,
-    frames_left: &mut usize,
-) -> ControlFlow<Pause<'engine>> {
-    if let Handled::Awaiting(pending) = handle_request(&frame, session, engine, outbox) {
-        return ControlFlow::Break(Pause::Awaiting(pending));
-    }
+/// 一帧当场回复之后：输出没有空间就停下，否则扣一帧预算，预算用完就让出。
+fn pace(outbox: &Outbox, frames_left: &mut usize) -> ControlFlow<Pause> {
     if !outbox.has_room() {
         return ControlFlow::Break(Pause::NoRoom);
     }
@@ -354,7 +328,6 @@ mod tests {
     use std::future::Future;
     use std::io::{Read, Write};
     use std::net::{Shutdown, SocketAddr};
-    use std::ops::ControlFlow;
     use std::pin::pin;
     use std::rc::Rc;
     use std::sync::mpsc;
@@ -365,14 +338,13 @@ mod tests {
     use socket2::{Domain, Socket, Type};
 
     use super::{
-        Connection, Engine, HoldPolicy, Outbox, Pause, Reader, ReaderWait, Session, handle_frame,
-        serve, write_responses,
+        Connection, Engine, HoldPolicy, Outbox, Pause, Processed, Reader, ReaderWait, Sequencer,
+        pace, serve, write_responses,
     };
     use crate::config::{ConnectionLimits, ServerConfig};
     use crate::engine::testing::{MessageKind, deliver, engine_on, key_on, push};
     use crate::net::{TcpListener, TcpStream};
     use crate::redis::ReplySink;
-    use crate::redis::wire::RequestAssembler;
     use crate::runtime::EventLoop;
     use crate::runtime::executor::{spawn, yield_now};
     use crate::runtime::mailbox::SimulatedNetwork;
@@ -580,23 +552,30 @@ mod tests {
         client.join().unwrap();
     }
 
-    fn process<'engine>(
-        engine: &'engine Engine,
+    /// 像读取任务一样处理 `pipeline`：每帧当场回复之后按 [`pace`] 决定是否接着处理。返回当场
+    /// 回复的帧数与停下的缘由。
+    fn process(
+        engine: &Engine,
         pipeline: &[u8],
         outbox: &Outbox,
         frames_per_poll: usize,
-    ) -> (usize, ControlFlow<Pause<'engine>>) {
+    ) -> (usize, Processed<Pause>) {
         let limits = ConnectionLimits::default();
-        let mut session = Session::new(1, limits.transaction_queue);
+        let mut sequencer = Sequencer::new(
+            engine,
+            1,
+            limits.transaction_queue,
+            limits.unprocessed_input_limit,
+        );
         let mut frames_left = frames_per_poll;
-        let mut handled = 0;
-        let flow = RequestAssembler::new(limits.unprocessed_input_limit)
-            .feed(pipeline, |frame| {
-                handled += 1;
-                handle_frame(frame, &mut session, engine, outbox, &mut frames_left)
+        let mut replied = 0;
+        let processed = sequencer
+            .feed(pipeline, outbox, || {
+                replied += 1;
+                pace(outbox, &mut frames_left)
             })
             .unwrap();
-        (handled, flow)
+        (replied, processed)
     }
 
     #[test]
@@ -619,9 +598,10 @@ mod tests {
     fn the_frame_budget_yields_after_a_fixed_number_of_frames() {
         let pipeline = b"*2\r\n$3\r\nGET\r\n$6\r\nabsent\r\n".repeat(10);
         let engine = Engine::new();
-        let (handled, flow) = process(&engine, &pipeline, &outbox(1 << 20), 4);
-        assert_eq!(handled, 4);
-        assert!(matches!(flow, ControlFlow::Break(Pause::Yield)));
+        assert_eq!(
+            process(&engine, &pipeline, &outbox(1 << 20), 4),
+            (4, Processed::Paused(Pause::Yield))
+        );
     }
 
     #[test]
@@ -629,20 +609,10 @@ mod tests {
         // 每条 `+PONG\r\n` 7 字节，第二条就越过 8 字节的额度。
         let pipeline = b"*1\r\n$4\r\nPING\r\n".repeat(10);
         let engine = Engine::new();
-        let (handled, flow) = process(&engine, &pipeline, &outbox(8), 64);
-        assert_eq!(handled, 2);
-        assert!(matches!(flow, ControlFlow::Break(Pause::NoRoom)));
-    }
-
-    #[test]
-    fn a_pending_unit_pauses_frame_processing() {
-        let pipeline = [BLOCKING_POP, b"*1\r\n$4\r\nPING\r\n"].concat();
-        let engine = Engine::new();
-        let outbox = outbox(1 << 20);
-        let (handled, flow) = process(&engine, &pipeline, &outbox, 64);
-        assert_eq!(handled, 1, "挂起的单元之后的帧要等它写入回复");
-        assert!(matches!(flow, ControlFlow::Break(Pause::Awaiting(_))));
-        assert!(unsent(&outbox).is_empty(), "挂起时不写回复");
+        assert_eq!(
+            process(&engine, &pipeline, &outbox(8), 64),
+            (2, Processed::Paused(Pause::NoRoom))
+        );
     }
 
     fn acquire_now(permits: &mut ConnectionPermits) -> ConnectionPermit {
@@ -786,9 +756,10 @@ mod tests {
                 ]
                 .concat();
                 let outbox = outbox(1 << 20);
-                let (handled, flow) = process(&core.engine, &pipeline, &outbox, 64);
-                assert_eq!(handled, 2);
-                assert!(flow.is_continue());
+                assert_eq!(
+                    process(&core.engine, &pipeline, &outbox, 64),
+                    (2, Processed::Exhausted)
+                );
                 unsent(&outbox)
             })
             .unwrap();

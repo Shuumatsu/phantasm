@@ -1,6 +1,7 @@
-//! 驱动：每个核一个 engine，连接像读取任务一样处理流水线请求，生成的步骤投递消息、轮询、取消、
-//! 断开、扫描与拨动时钟。每次与 engine 交互之后取出记录器记下的事件交给模型重放，并检查各核的
-//! VLL 不变量；最后排空，检查回复、各核的静止与模型的检查。
+//! 驱动：每个核一个 engine，连接经与读取任务共用的序列器处理流水线请求，生成的步骤投递消息、
+//! 轮询、取消、断开、扫描与拨动时钟。每次与 engine 交互之后取出记录器记下的事件交给模型重放，
+//! 并检查各核的 VLL 不变量；最后排空，检查回复、各核的静止与模型的检查。序列器每次只处理一帧，
+//! 模型因此能把事件归到刚处理的帧上。
 
 use std::collections::VecDeque;
 use std::mem;
@@ -12,12 +13,11 @@ use proptest::sample::Index;
 
 use super::model::{CancelCause, Model, Planned, Preamble};
 use super::{Command, Deployment, Drain, DrainOrder, KEYS, Key, Request, Step, UnitId, show};
+use crate::engine::Engine;
 use crate::engine::testing::{Cores, Recorder};
 use crate::redis::testing::{Replies, encode_request};
-use crate::redis::wire::RequestAssembler;
 use crate::redis::{
-    BlockingTimeout, Handled, PendingReply, ReplyFate, Session, TransactionQueueLimits,
-    handle_request,
+    BlockingTimeout, Cancellation, Processed, ReplyFate, Sequencer, TransactionQueueLimits,
 };
 use crate::runtime::testing::Flag;
 
@@ -60,20 +60,15 @@ struct Connection<'e> {
     live: Live<'e>,
 }
 
-/// 一条连接的会话、输入与回复。连接结束时收到的回复连同期望的回复留到最后检查，其余随之丢弃。
+/// 一条连接的序列器、回复与模型里的帧。连接结束时收到的回复连同期望的回复留到最后检查，其余
+/// 随之丢弃。
 struct Live<'e> {
     /// 挂起的单元唤醒句柄时置位：结果定下，或者远端的阻塞弹出成为等待者。每条连接各有一个：
     /// 断开的连接收到的唤醒落不到新连接上。
     flag: Arc<Flag>,
     waker: Waker,
-    session: Session,
-    assembler: RequestAssembler,
+    sequencer: Sequencer<'e>,
     output: Replies,
-    pending: Option<PendingReply<'e>>,
-    /// 挂起的阻塞弹出已经取消过：期限到达，或者对端关闭了写方向。
-    cancelled: bool,
-    /// 对端已经关闭写方向：此后不再有新的请求。
-    peer_closed: bool,
     /// 输入里还没处理的帧，依次对应。
     frames: VecDeque<Frame>,
     /// 处理过的帧的期望回复，按处理次序。
@@ -82,18 +77,19 @@ struct Live<'e> {
     last: Option<UnitId>,
 }
 
-impl Live<'_> {
-    fn new(client_id: u64) -> Self {
+impl<'e> Live<'e> {
+    fn new(engine: &'e Engine, client_id: u64) -> Self {
         let flag = Arc::new(Flag::default());
         Self {
             waker: Waker::from(Arc::clone(&flag)),
             flag,
-            session: Session::new(client_id, TransactionQueueLimits::default()),
-            assembler: RequestAssembler::new(INPUT_LIMIT),
+            sequencer: Sequencer::new(
+                engine,
+                client_id,
+                TransactionQueueLimits::default(),
+                INPUT_LIMIT,
+            ),
             output: Replies::default(),
-            pending: None,
-            cancelled: false,
-            peer_closed: false,
             frames: VecDeque::new(),
             expected: Vec::new(),
             last: None,
@@ -102,17 +98,10 @@ impl Live<'_> {
 
     /// 挂起的是带期限、还没取消过的阻塞弹出。
     fn is_expiring(&self) -> bool {
-        !self.cancelled
-            && self
-                .pending
-                .as_ref()
-                .is_some_and(|pending| matches!(pending.timeout(), Some(BlockingTimeout::After(_))))
-    }
-
-    /// 读取任务结束：暂存的请求不再处理，也就没有回复。
-    fn stop_reading(&mut self) {
-        self.frames.clear();
-        self.assembler = RequestAssembler::new(INPUT_LIMIT);
+        matches!(
+            self.sequencer.wait_timeout(),
+            Some(BlockingTimeout::After(_))
+        )
     }
 }
 
@@ -121,14 +110,6 @@ struct Ended {
     index: usize,
     output: Vec<u8>,
     expected: Vec<Expected>,
-}
-
-/// 一次轮询看到的挂起单元。
-enum Polled {
-    Pending,
-    Replied,
-    /// 对端关闭写方向引起的取消先生效：回复丢弃，读取任务随之结束。
-    ReplyDropped,
 }
 
 pub(super) struct Simulation<'e> {
@@ -159,7 +140,7 @@ impl<'e> Simulation<'e> {
             next_client: 0,
         };
         for &core in &deployment.homes {
-            let live = Live::new(simulation.client_id());
+            let live = Live::new(cores.engine(core), simulation.client_id());
             simulation.connections.push(Connection { core, live });
         }
         simulation
@@ -198,7 +179,7 @@ impl<'e> Simulation<'e> {
             }
             Step::HalfClose { connection } => self.half_close(connection.index(connections)),
             Step::Disconnect { pending } => {
-                if let Some(index) = self.choose(pending, |live| live.pending.is_some()) {
+                if let Some(index) = self.choose(pending, |live| live.sequencer.has_pending()) {
                     self.reopen(index);
                 }
             }
@@ -253,9 +234,9 @@ impl<'e> Simulation<'e> {
     }
 
     fn request(&mut self, index: usize, request: &Request) {
-        let live = &self.connections[index].live;
-        if live.peer_closed {
-            if live.pending.is_some() {
+        let sequencer = self.sequencer(index);
+        if sequencer.is_half_closed() {
+            if sequencer.has_pending() {
                 return;
             }
             self.reopen(index);
@@ -284,128 +265,149 @@ impl<'e> Simulation<'e> {
             commands,
             transaction,
         });
-        if live.pending.is_some() {
-            live.assembler.stash(&wire).expect("输入不超过上限");
+        if live.sequencer.has_pending() {
+            live.sequencer.stash(&wire).expect("输入不超过上限");
         } else {
             self.feed(index, &wire);
         }
     }
 
-    /// 连接结束，同一个核上换一条新连接。结束的连接收到的回复留到最后检查；挂起的单元随之
+    fn sequencer(&self, index: usize) -> &Sequencer<'e> {
+        &self.connections[index].live.sequencer
+    }
+
+    fn sequencer_mut(&mut self, index: usize) -> &mut Sequencer<'e> {
+        &mut self.connections[index].live.sequencer
+    }
+
+    /// 连接结束，同一个核上换一条新连接。结束的连接收到的回复留到最后检查；挂起的单元随序列器
     /// 析构：回复放弃，不在期望的回复之列，阻塞弹出随之取消等待。会话与暂存的输入随之丢弃。
     fn reopen(&mut self, index: usize) {
         if let Some(unit) = self.pending_blocking_pop(index) {
             self.model.disconnect(unit);
         }
         let client_id = self.client_id();
-        let mut ended = mem::replace(&mut self.connections[index].live, Live::new(client_id));
-        if ended.pending.take().is_some() {
-            let abandoned = ended.expected.pop();
+        let engine = self.cores.engine(self.connections[index].core);
+        let Live {
+            sequencer,
+            output,
+            mut expected,
+            last,
+            ..
+        } = mem::replace(
+            &mut self.connections[index].live,
+            Live::new(engine, client_id),
+        );
+        if sequencer.has_pending() {
+            let abandoned = expected.pop();
             assert!(
-                matches!(abandoned, Some(Expected::Unit(unit)) if ended.last == Some(unit)),
+                matches!(abandoned, Some(Expected::Unit(unit)) if last == Some(unit)),
                 "挂起的单元是最近处理的单元"
             );
         }
+        // 句柄的析构记下的事件在下面一并重放。
+        drop(sequencer);
         self.ended.push(Ended {
             index,
-            output: ended.output.take(),
-            expected: ended.expected,
+            output: output.take(),
+            expected,
         });
         self.replay();
     }
 
-    /// 像读取任务一样处理输入里的帧，直到有单元挂起或者输入用完。每帧处理之后重放 engine
-    /// 记下的事件，检查各核的 VLL 不变量。
+    /// 像读取任务一样处理输入里的帧，直到有单元挂起或者输入用完。序列器每次只处理一帧，模型随即
+    /// 记下这一帧，重放 engine 记下的事件，检查各核的 VLL 不变量。
     fn feed(&mut self, index: usize, input: &[u8]) {
         let mut input = input;
         loop {
-            let Connection { core, live } = &mut self.connections[index];
-            let core = *core;
-            let cores = self.cores;
-            let engine = cores.engine(core);
-            let Live {
-                session,
-                assembler,
-                output,
-                frames,
-                expected,
-                last,
-                ..
-            } = live;
-            let (model, recorder) = (&mut self.model, &self.recorder);
-            let flow = assembler
-                .feed(input, |frame| {
-                    let handled = handle_request(&frame, session, engine, &*output);
-                    let submitted = match frames
-                        .pop_front()
-                        .expect("输入里的帧与模型记下的帧一一对应")
-                    {
-                        Frame::Preamble(preamble) => {
-                            expected.push(Expected::Preamble(preamble));
-                            None
-                        }
-                        Frame::Unit {
-                            commands,
-                            transaction,
-                        } => {
-                            let unit = model.submit(&commands, transaction);
-                            expected.push(Expected::Unit(unit));
-                            *last = Some(unit);
-                            Some(unit)
-                        }
-                    };
-                    model.replay(recorder.take(), submitted.map(|unit| (core, unit)));
-                    cores.check_invariants();
-                    match handled {
-                        Handled::Replied => ControlFlow::Continue(()),
-                        Handled::Awaiting(pending) => ControlFlow::Break(pending),
-                    }
-                })
+            let live = &mut self.connections[index].live;
+            let processed = live
+                .sequencer
+                .feed(input, &live.output, || ControlFlow::Break(()))
                 .expect("生成的请求都合法");
-            let ControlFlow::Break(pending) = flow else {
-                return;
-            };
-            live.pending = Some(pending);
-            live.cancelled = false;
-            // 对端已经关闭写方向时，读取任务开始等待之前单元就不再等别的连接。
-            if live.peer_closed {
-                self.cancel_for_peer_close(index);
-            }
-            if !matches!(self.poll(index), Polled::Replied) {
-                return;
-            }
             input = &[];
-        }
-    }
-
-    /// 轮询挂起的单元：完成时回复已经写入，回复丢弃时读取任务随之结束。
-    fn poll(&mut self, index: usize) -> Polled {
-        let live = &mut self.connections[index].live;
-        let pending = live.pending.as_mut().expect("轮询的连接有挂起的单元");
-        let polled = match pending.poll_reply(&mut Context::from_waker(&live.waker), &live.output) {
-            Poll::Pending => Polled::Pending,
-            Poll::Ready(completed) => {
-                live.pending = None;
-                match completed {
-                    ReplyFate::Replied => Polled::Replied,
-                    ReplyFate::Dropped => {
-                        assert!(live.peer_closed, "只有对端关闭写方向之后回复才会丢弃");
-                        live.stop_reading();
-                        Polled::ReplyDropped
+            match processed {
+                Processed::Exhausted => return,
+                Processed::Paused(()) => {
+                    self.account_frame(index);
+                }
+                Processed::Awaiting => {
+                    let unit = self.account_frame(index).expect("挂起的帧是单元");
+                    if self.model.is_blocking_pop(unit) {
+                        // 对端已经关闭写方向时，单元一挂起序列器就让它不再等别的连接：阻塞弹出
+                        // 的等待随之取消，模型同样记下这第一次取消。
+                        let sequencer = self.sequencer(index);
+                        let cancelled = sequencer.wait_timeout().is_none();
+                        assert_eq!(
+                            cancelled,
+                            sequencer.is_half_closed(),
+                            "刚挂起的阻塞弹出恰在对端已经关闭写方向时取消了等待"
+                        );
+                        if cancelled {
+                            self.model.request_cancel(unit, CancelCause::PeerClosed);
+                        }
+                    }
+                    if self.poll(index) != Poll::Ready(ReplyFate::Replied) {
+                        return;
                     }
                 }
             }
+        }
+    }
+
+    /// 序列器刚处理的一帧：模型记下它应得的回复，单元交给模型；随后重放 engine 记下的事件，检查
+    /// 各核的 VLL 不变量。返回交给模型的单元。
+    fn account_frame(&mut self, index: usize) -> Option<UnitId> {
+        let Connection { core, live } = &mut self.connections[index];
+        let submitted = match live
+            .frames
+            .pop_front()
+            .expect("输入里的帧与模型记下的帧一一对应")
+        {
+            Frame::Preamble(preamble) => {
+                live.expected.push(Expected::Preamble(preamble));
+                None
+            }
+            Frame::Unit {
+                commands,
+                transaction,
+            } => {
+                let unit = self.model.submit(&commands, transaction);
+                live.expected.push(Expected::Unit(unit));
+                live.last = Some(unit);
+                Some(unit)
+            }
         };
+        self.model
+            .replay(self.recorder.take(), submitted.map(|unit| (*core, unit)));
+        self.cores.check_invariants();
+        submitted
+    }
+
+    /// 轮询挂起的单元：完成时回复已经写入；回复丢弃时读取任务随之结束，暂存的请求不再处理，也就
+    /// 没有回复。
+    fn poll(&mut self, index: usize) -> Poll<ReplyFate> {
+        let live = &mut self.connections[index].live;
+        let polled = live
+            .sequencer
+            .poll_reply(&mut Context::from_waker(&live.waker), &live.output);
+        if polled == Poll::Ready(ReplyFate::Dropped) {
+            assert!(
+                live.sequencer.is_half_closed(),
+                "只有对端关闭写方向之后回复才会丢弃"
+            );
+            live.frames.clear();
+        }
         self.replay();
         polled
     }
 
     /// 读取任务被唤醒才会轮询：单元完成时唤醒必须已经发出，否则读取任务等不到这次轮询。
-    fn poll_awake(&mut self, index: usize) -> Polled {
+    fn poll_awake(&mut self, index: usize) -> Poll<ReplyFate> {
         let woken = self.connections[index].live.flag.take();
         let polled = self.poll(index);
         assert!(
-            matches!(polled, Polled::Pending) || woken,
+            polled.is_pending() || woken,
             "连接 {index} 的单元完成时已经唤醒读取任务"
         );
         polled
@@ -413,14 +415,14 @@ impl<'e> Simulation<'e> {
 
     /// 单元完成之后接着处理暂存的输入。
     fn resume(&mut self, index: usize) {
-        if matches!(self.poll(index), Polled::Replied) {
+        if self.poll(index) == Poll::Ready(ReplyFate::Replied) {
             self.feed(index, &[]);
         }
     }
 
     /// 取消让单元完成时同样要唤醒读取任务：唤醒必须已经发出，完成之后接着处理暂存的输入。
     fn resume_awake(&mut self, index: usize) {
-        if matches!(self.poll_awake(index), Polled::Replied) {
+        if self.poll_awake(index) == Poll::Ready(ReplyFate::Replied) {
             self.feed(index, &[]);
         }
     }
@@ -491,7 +493,9 @@ impl<'e> Simulation<'e> {
     /// 连接挂起的单元是单独的阻塞弹出时，它在模型里的编号。
     fn pending_blocking_pop(&self, index: usize) -> Option<UnitId> {
         let live = &self.connections[index].live;
-        live.pending.as_ref()?;
+        if !live.sequencer.has_pending() {
+            return None;
+        }
         let unit = live.last.expect("挂起的单元是最近处理的单元");
         self.model.is_blocking_pop(unit).then_some(unit)
     }
@@ -499,62 +503,57 @@ impl<'e> Simulation<'e> {
     /// 期限到达：读取任务在同一次轮询里先看单元有没有完成，没有完成才取消等待并随即再轮询。
     fn expire(&mut self, index: usize) {
         match self.poll_awake(index) {
-            Polled::Replied => {
+            Poll::Ready(ReplyFate::Replied) => {
                 self.feed(index, &[]);
                 return;
             }
-            Polled::ReplyDropped => return,
-            Polled::Pending => {}
+            Poll::Ready(ReplyFate::Dropped) => return,
+            Poll::Pending => {}
         }
         let unit = self
             .pending_blocking_pop(index)
             .expect("取消的是挂起的阻塞弹出");
+        assert_eq!(
+            self.sequencer_mut(index).expire(),
+            Cancellation::Issued,
+            "到期的阻塞弹出还没取消过等待"
+        );
         self.model.request_cancel(unit, CancelCause::Expired);
-        let live = &mut self.connections[index].live;
-        live.pending
-            .as_mut()
-            .expect("取消的是挂起的阻塞弹出")
-            .expire();
-        live.cancelled = true;
         self.replay();
         self.resume_awake(index);
     }
 
     /// 对端关闭写方向：读取任务在同一次轮询里先看单元有没有完成，没有完成时单元不再等别的
-    /// 连接，随即再轮询。
+    /// 连接，随即再轮询；已经完成的接着处理暂存的输入。
     fn half_close(&mut self, index: usize) {
-        let live = &mut self.connections[index].live;
-        if live.peer_closed {
+        if self.sequencer(index).is_half_closed() {
             return;
         }
-        live.peer_closed = true;
-        if live.pending.is_none() {
+        if !self.sequencer(index).has_pending() {
+            self.close_peer(index);
             return;
         }
         match self.poll_awake(index) {
-            Polled::Replied => self.feed(index, &[]),
-            Polled::ReplyDropped => unreachable!("对端关闭写方向之前回复不会丢弃"),
-            Polled::Pending => {
-                self.cancel_for_peer_close(index);
+            Poll::Ready(ReplyFate::Replied) => {
+                self.close_peer(index);
+                self.feed(index, &[]);
+            }
+            Poll::Ready(ReplyFate::Dropped) => unreachable!("对端关闭写方向之前回复不会丢弃"),
+            Poll::Pending => {
+                self.close_peer(index);
                 self.resume_awake(index);
             }
         }
     }
 
-    /// 对端关闭了写方向，挂起的单元不再等别的连接：还没取消过的阻塞弹出随之取消。
-    fn cancel_for_peer_close(&mut self, index: usize) {
-        if !self.connections[index].live.cancelled
-            && let Some(unit) = self.pending_blocking_pop(index)
-        {
+    /// 序列器得知对端关闭了写方向；它取消了挂起的阻塞弹出的等待时，模型同样记下这第一次取消。
+    fn close_peer(&mut self, index: usize) {
+        if self.sequencer_mut(index).half_close() == Cancellation::Issued {
+            let unit = self
+                .pending_blocking_pop(index)
+                .expect("取消的是挂起的阻塞弹出");
             self.model.request_cancel(unit, CancelCause::PeerClosed);
-            self.connections[index].live.cancelled = true;
         }
-        self.connections[index]
-            .live
-            .pending
-            .as_mut()
-            .expect("不再等别的连接的是挂起的单元")
-            .cancel_for_peer_close();
         self.replay();
     }
 
@@ -594,12 +593,10 @@ impl<'e> Simulation<'e> {
         panic!("排空在 {DRAIN_ROUNDS} 轮之内收敛");
     }
 
+    /// 期限到达，取消每个还没取消过的阻塞弹出的等待；没有这样的阻塞弹出时返回 `false`。
     fn cancel_blocking(&mut self) -> bool {
         let blocking: Vec<usize> = (0..self.connections.len())
-            .filter(|&index| {
-                !self.connections[index].live.cancelled
-                    && self.pending_blocking_pop(index).is_some()
-            })
+            .filter(|&index| self.sequencer(index).wait_timeout().is_some())
             .collect();
         for &index in &blocking {
             self.expire(index);
@@ -631,7 +628,7 @@ impl<'e> Simulation<'e> {
         for (index, connection) in self.connections.iter().enumerate() {
             let live = &connection.live;
             assert!(
-                live.pending.is_none(),
+                !live.sequencer.has_pending(),
                 "连接 {index} 挂起的单元都推进到完成：唤醒与消息都不丢失"
             );
             assert!(live.frames.is_empty(), "连接 {index} 的请求都已处理");

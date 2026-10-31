@@ -11,15 +11,15 @@ use super::wire::{ErrorReply, RequestFrame};
 use crate::engine::{Engine, Submitted};
 
 #[must_use = "等待中的回复要等它写入，否则回复丢失"]
-pub(crate) enum Handled<'engine> {
+pub(super) enum Handled<'engine> {
     Replied,
-    /// 单元没有当场完成：调用方在帧处理之外等它完成；等待期间不得处理该连接的后续请求，否则
-    /// 回复乱序。
+    /// 单元没有当场完成：序列器在帧处理之外等它完成，其间不处理该连接的后续请求，否则回复
+    /// 乱序。
     Awaiting(PendingReply<'engine>),
 }
 
 /// 处理一帧请求：当场完成时回复已经写进 `sink`，否则交回挂起的回复。
-pub(crate) fn handle_request<'engine>(
+pub(super) fn handle_request<'engine>(
     frame: &RequestFrame<'_>,
     session: &mut Session,
     engine: &'engine Engine,
@@ -135,12 +135,12 @@ mod tests {
     use std::ops::ControlFlow;
     use std::task::{Context, Poll, Waker};
 
-    use super::{Handled, PendingReply, handle_request};
+    use super::{Handled, PendingReply, Session, handle_request};
     use crate::engine::Engine;
     use crate::engine::testing::Cores;
     use crate::redis::testing::{Replies, encode_request};
     use crate::redis::wire::RequestAssembler;
-    use crate::redis::{BlockingTimeout, ReplyFate, Session, TransactionQueueLimits};
+    use crate::redis::{BlockingTimeout, Cancellation, ReplyFate, TransactionQueueLimits};
 
     struct Peer<'engine> {
         engine: &'engine Engine,
@@ -423,7 +423,7 @@ mod tests {
 
         let mut timed_out = waiter.pend("BLPOP list 1");
         assert!(matches!(
-            timed_out.timeout(),
+            timed_out.wait_timeout(),
             Some(BlockingTimeout::After(_))
         ));
         timed_out.expire();
@@ -514,8 +514,9 @@ mod tests {
         let mut client = Peer::new(&engine);
 
         let mut expired = client.pend("BLPOP list 1");
-        expired.expire();
-        expired.cancel_for_peer_close();
+        assert_eq!(expired.expire(), Cancellation::Issued);
+        assert_eq!(expired.wait_timeout(), None, "取消之后不再有待执行的期限");
+        assert_eq!(expired.cancel_for_peer_close(), Cancellation::Ignored);
         assert_eq!(
             client.replied(&mut expired),
             b"_\r\n",
@@ -523,8 +524,8 @@ mod tests {
         );
 
         let mut closed = client.pend("BLPOP list 1");
-        closed.cancel_for_peer_close();
-        closed.expire();
+        assert_eq!(closed.cancel_for_peer_close(), Cancellation::Issued);
+        assert_eq!(closed.expire(), Cancellation::Ignored);
         client.dropped(&mut closed);
         assert!(
             engine.is_quiescent(),
@@ -538,7 +539,7 @@ mod tests {
         let mut client = Peer::new(&engine);
         let mut pusher = Peer::new(&engine);
         let mut blocked = client.pend("BLPOP list 0");
-        assert_eq!(blocked.timeout(), Some(BlockingTimeout::Forever));
+        assert_eq!(blocked.wait_timeout(), Some(BlockingTimeout::Forever));
 
         assert_eq!(pusher.run("RPUSH list a"), b":1\r\n");
         blocked.cancel_for_peer_close();

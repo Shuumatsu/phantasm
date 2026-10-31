@@ -41,7 +41,7 @@ impl ErrorReply for TransactionError {
 }
 
 #[derive(Debug)]
-pub(crate) struct Session {
+pub(super) struct Session {
     client_id: u64,
     limits: TransactionQueueLimits,
     transaction: Option<Transaction>,
@@ -68,7 +68,7 @@ pub(super) enum Enqueued {
 }
 
 impl Session {
-    pub(crate) fn new(client_id: u64, limits: TransactionQueueLimits) -> Self {
+    pub(super) fn new(client_id: u64, limits: TransactionQueueLimits) -> Self {
         Self {
             client_id,
             limits,
