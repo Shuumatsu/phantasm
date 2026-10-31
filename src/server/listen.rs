@@ -5,11 +5,10 @@ use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
-use super::per_core::{self, CoreSetup};
+use super::per_core::{self, CoreError, CoreSetup};
 use crate::config::{ConfigError, ServerConfig};
 use crate::engine::Message;
 use crate::net::TcpListener;
-use crate::runtime::EventLoopError;
 use crate::runtime::cores::CoreId;
 use crate::runtime::group::{Shutdown, group};
 use crate::runtime::mailbox::CoreMailbox;
@@ -31,15 +30,8 @@ pub enum BindError {
 pub enum RunError {
     #[error("无法启动核 {core} 的线程：{source}")]
     Spawn { core: CoreId, source: io::Error },
-    #[error("核 {core} 无法建立事件循环：{source}")]
-    Setup { core: CoreId, source: io::Error },
-    #[error("核 {core} 的事件循环中止：{source}")]
-    EventLoop {
-        core: CoreId,
-        source: EventLoopError,
-    },
-    #[error("核 {core} accept 失败：{source}")]
-    Accept { core: CoreId, source: io::Error },
+    #[error("核 {core} 退出：{source}")]
+    Core { core: CoreId, source: CoreError },
     #[error("核 {core} 的线程 panic")]
     Panicked { core: CoreId },
 }
@@ -116,8 +108,8 @@ impl Server {
                         exits,
                         sent: false,
                     };
-                    let Err(error) = per_core::run(setup);
-                    report.send(error);
+                    let Err(source) = per_core::run(setup);
+                    report.send(RunError::Core { core, source });
                 });
             match spawned {
                 Ok(thread) => threads.push(thread),
@@ -185,7 +177,7 @@ mod tests {
     use std::sync::mpsc;
     use std::thread;
 
-    use super::{ExitReport, RunError};
+    use super::{CoreError, ExitReport, RunError};
     use crate::runtime::cores::CoreId;
 
     #[test]
@@ -196,9 +188,9 @@ mod tests {
             exits: exits.clone(),
             sent: false,
         };
-        report.send(RunError::Accept {
+        report.send(RunError::Core {
             core: CoreId::new(1),
-            source: io::Error::other("监听关闭"),
+            source: CoreError::Accept(io::Error::other("监听关闭")),
         });
         let panicking = thread::spawn(move || {
             let _report = ExitReport {
@@ -214,7 +206,7 @@ mod tests {
         assert!(
             matches!(
                 exits.as_slice(),
-                [RunError::Accept { core: first, .. }, RunError::Panicked { core: second }]
+                [RunError::Core { core: first, .. }, RunError::Panicked { core: second }]
                     if *first == CoreId::new(1) && *second == CoreId::new(2)
             ),
             "正常退出只报告返回的错误，panic 的线程由析构报告：{exits:?}"

@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use phantasm::config::{ConfigError, Limits, ServerConfig};
+use phantasm::config::{ConfigError, ConnectionLimits, ServerConfig};
 use phantasm::runtime::uring::IoUringConfig;
 use phantasm::server::{BindError, Server};
 
@@ -164,9 +164,9 @@ fn pipelined_requests_are_answered_in_order() {
 fn a_deep_pipeline_of_tiny_responses_survives_many_yields() {
     // 响应极小，输出额度用不满；压低条数预算，只能靠反复让出与恢复推进。
     let address = start_server(ServerConfig {
-        limits: Limits {
+        limits: ConnectionLimits {
             max_frames_per_poll: 4,
-            ..Limits::default()
+            ..ConnectionLimits::default()
         },
         ..ServerConfig::default()
     });
@@ -192,9 +192,9 @@ fn a_tiny_buffer_pool_serves_many_pipelining_connections() {
             provided_buffer_size: 64,
             ..IoUringConfig::default()
         },
-        limits: Limits {
-            per_connection_unclaimed_buffer_threshold: 2,
-            ..Limits::default()
+        limits: ConnectionLimits {
+            unclaimed_buffer_threshold: 2,
+            ..ConnectionLimits::default()
         },
         ..ServerConfig::default()
     });

@@ -19,7 +19,7 @@ pub struct ServerConfig {
     pub max_connections: usize,
     /// 全部核合计的输出占用；均分到各核，每个核按自己的份额放行。
     pub global_output: Watermarks,
-    pub limits: Limits,
+    pub limits: ConnectionLimits,
     /// 每个核的环与 provided buffer 池各按此建立。
     pub io_uring: IoUringConfig,
     /// 每个 shard 的 VLL 有 `2^vll_bucket_bits` 个桶，`vll_bucket_bits` 至多为
@@ -29,18 +29,20 @@ pub struct ServerConfig {
 }
 
 /// 按连接计的限额，各核原样使用。
-#[derive(Debug, Clone)]
-pub struct Limits {
-    pub per_connection_output: Watermarks,
+#[derive(Debug, Clone, Copy)]
+pub struct ConnectionLimits {
+    /// 单连接已编码、还没确认写出的回复字节；它与本核合计的输出占用都放行时，连接才执行下一个
+    /// 命令。
+    pub output: Watermarks,
     /// 单连接未取走的 provided buffer 块数到达此值，接收即被取消，数据留在 socket 缓冲里，读取
     /// 任务取尽已收到的 buffer 才重新提交。读取任务暂停期间内核仍在从共享池取 buffer，没有这个
     /// 阈值，只发不收的客户端会一直取到池耗尽。它只触发停止：取消生效之前内核可能又成批交出
     /// buffer，单连接的占用以此值加内核的一批为界，最坏是整个池；池耗尽时接收以 `ENOBUFS` 结束，
     /// 重新提交要等池的放行闸门。
-    pub per_connection_unclaimed_buffer_threshold: usize,
+    pub unclaimed_buffer_threshold: usize,
     /// 单连接已收到、还没处理的字节上限，超过即回一条错误后关连接。跨越多个 provided buffer 的帧
     /// 在这里攒齐，所以它也是单个请求帧的大小上限，可以设得比 `MAX_BULK_LENGTH` 小。
-    pub per_connection_unprocessed_input_limit: usize,
+    pub unprocessed_input_limit: usize,
     pub transaction_queue: TransactionQueueLimits,
 
     /// 单次轮询最多处理的帧数，到点就让出。这是连接之间唯一的 CPU 公平机制，长流水线
@@ -104,20 +106,21 @@ impl ServerConfig {
     }
 
     fn split_global_output(&self) -> Result<Watermarks, ConfigError> {
-        self.global_output
-            .divided(self.cores)
-            .map_err(|source| ConfigError::GlobalOutputTooSmall {
+        let global = self.global_output;
+        Watermarks::new(global.high() / self.cores, global.low() / self.cores).map_err(|source| {
+            ConfigError::GlobalOutputTooSmall {
                 cores: self.cores,
                 source,
-            })
+            }
+        })
     }
 }
 
-impl Limits {
+impl ConnectionLimits {
     fn validate(&self) -> Result<(), ConfigError> {
         at_least_one(
-            "per_connection_unclaimed_buffer_threshold",
-            self.per_connection_unclaimed_buffer_threshold,
+            "unclaimed_buffer_threshold",
+            self.unclaimed_buffer_threshold,
         )?;
         at_least_one("max_frames_per_poll", self.max_frames_per_poll)
     }
@@ -134,13 +137,13 @@ fn at_least_one(name: &'static str, value: usize) -> Result<(), ConfigError> {
 /// 最大 bulk 之外还要容纳帧的其余部分：数组头、各参数的长度头与 CRLF。
 const FRAME_OVERHEAD_ALLOWANCE: usize = 1024 * 1024;
 
-impl Default for Limits {
+impl Default for ConnectionLimits {
     fn default() -> Self {
-        const PER_CONNECTION_OUTPUT: Watermarks = valid(Watermarks::new(256 * 1024, 64 * 1024));
+        const OUTPUT: Watermarks = valid(Watermarks::new(256 * 1024, 64 * 1024));
         Self {
-            per_connection_output: PER_CONNECTION_OUTPUT,
-            per_connection_unclaimed_buffer_threshold: 8,
-            per_connection_unprocessed_input_limit: MAX_BULK_LENGTH + FRAME_OVERHEAD_ALLOWANCE,
+            output: OUTPUT,
+            unclaimed_buffer_threshold: 8,
+            unprocessed_input_limit: MAX_BULK_LENGTH + FRAME_OVERHEAD_ALLOWANCE,
             transaction_queue: TransactionQueueLimits::default(),
             max_frames_per_poll: 64,
         }
@@ -163,7 +166,7 @@ impl Default for ServerConfig {
             cores: std::thread::available_parallelism().map_or(1, NonZeroUsize::get),
             max_connections: 64 * 1024,
             global_output: GLOBAL_OUTPUT,
-            limits: Limits::default(),
+            limits: ConnectionLimits::default(),
             io_uring: IoUringConfig::default(),
             vll_bucket_bits: 16,
         }

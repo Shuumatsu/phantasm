@@ -12,7 +12,7 @@ use std::sync::{Arc, Barrier, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use phantasm::config::{ConfigError, Limits, ServerConfig};
+use phantasm::config::{ConfigError, ConnectionLimits, ServerConfig};
 use phantasm::engine::shard_of;
 use phantasm::runtime::uring::IoUringConfig;
 use phantasm::server::{BindError, Server};
@@ -302,10 +302,10 @@ fn encode(commands: &[&[&str]]) -> Vec<u8> {
 }
 
 /// 未处理输入的上限容得下几个 provided buffer，却远小于测试里的整条流水线。
-fn throttling_limits() -> Limits {
-    Limits {
-        per_connection_unprocessed_input_limit: 4 * IoUringConfig::default().provided_buffer_size,
-        ..Limits::default()
+fn throttling_limits() -> ConnectionLimits {
+    ConnectionLimits {
+        unprocessed_input_limit: 4 * IoUringConfig::default().provided_buffer_size,
+        ..ConnectionLimits::default()
     }
 }
 
@@ -468,9 +468,9 @@ fn a_deep_pipeline_of_local_tiny_responses_survives_many_yields() {
     // 反复让出与恢复推进。
     let address = start_server(ServerConfig {
         cores: CORES,
-        limits: Limits {
+        limits: ConnectionLimits {
             max_frames_per_poll: 4,
-            ..Limits::default()
+            ..ConnectionLimits::default()
         },
         ..ServerConfig::default()
     });

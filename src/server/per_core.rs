@@ -1,4 +1,4 @@
-//! 一个核的服务：绑核的线程上，本核的事件循环、engine、连接名额与监听。
+//! 一个核的服务：绑核的线程上，本核的事件循环、engine、输出闸门、连接名额与监听。
 
 use std::convert::Infallible;
 use std::io;
@@ -7,16 +7,17 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
-use super::RunError;
-use super::connection::{self, ConnectionPermits, ServerState};
-use crate::config::ServerConfig;
+use super::connection;
+use super::permits::ConnectionPermits;
+use crate::config::{ConnectionLimits, ServerConfig};
 use crate::engine::{Engine, Message, PhysicalClock};
 use crate::net::TcpListener;
-use crate::runtime::EventLoop;
 use crate::runtime::cores::CoreId;
 use crate::runtime::executor::{spawn, yield_now};
 use crate::runtime::group::Member;
 use crate::runtime::mailbox::{CoreMailbox, Inbox};
+use crate::runtime::watermark_gate::WatermarkGate;
+use crate::runtime::{EventLoop, EventLoopError};
 
 /// 每个核的多发 accept 在待取连接到达此值时被取消，取尽之后才重新提交，其余连接留在 backlog。它只
 /// 触发停止：取消生效之前内核一次进入就可能取完 backlog，待取连接以此值加一个 backlog 为界。待取
@@ -25,6 +26,17 @@ const UNCLAIMED_CONNECTION_THRESHOLD: usize = 64;
 
 /// 收件任务每次轮询至多交给 engine 的消息数。
 const MESSAGES_PER_POLL: usize = 256;
+
+/// 一个核停止服务的缘由。
+#[derive(Debug, thiserror::Error)]
+pub enum CoreError {
+    #[error("无法建立事件循环：{0}")]
+    Setup(#[source] io::Error),
+    #[error("事件循环中止：{0}")]
+    EventLoop(#[source] EventLoopError),
+    #[error("accept 失败：{0}")]
+    Accept(#[source] io::Error),
+}
 
 /// 一个核启动所需的一切：在启动服务的线程上备好，移到这个核的线程上。
 pub(super) struct CoreSetup {
@@ -39,8 +51,18 @@ pub(super) struct CoreSetup {
     pub(super) config: Arc<ServerConfig>,
 }
 
+/// 本核的状态，只在本核的线程上：engine 由收件、扫描任务与本核的连接共用，限额与输出闸门交给
+/// 本核的每个连接。
+struct CoreState {
+    engine: Rc<Engine>,
+    /// 本核的每个连接原样使用。
+    limits: ConnectionLimits,
+    /// 本核全部连接合计的输出占用，按均分到本核的份额放行。
+    output: Rc<WatermarkGate>,
+}
+
 /// 在当前线程上运行一个核，直到出错。
-pub(super) fn run(setup: CoreSetup) -> Result<Infallible, RunError> {
+pub(super) fn run(setup: CoreSetup) -> Result<Infallible, CoreError> {
     let CoreSetup {
         cpu,
         member,
@@ -56,8 +78,7 @@ pub(super) fn run(setup: CoreSetup) -> Result<Infallible, RunError> {
         tracing::warn!(%core, cpu, %error, "无法绑核");
     }
 
-    let setup_failed = |source| RunError::Setup { core, source };
-    let mut event_loop = EventLoop::join(&config.io_uring, member).map_err(setup_failed)?;
+    let mut event_loop = EventLoop::join(&config.io_uring, member).map_err(CoreError::Setup)?;
     let (engine, inbox) = match mailbox {
         None => (Engine::new(), None),
         Some(mailbox) => {
@@ -69,43 +90,43 @@ pub(super) fn run(setup: CoreSetup) -> Result<Infallible, RunError> {
             )
         }
     };
-    let state = Rc::new(ServerState::new(
-        config.limits.clone(),
-        config.core_output(),
-        engine,
-    ));
+    let state = CoreState {
+        engine: Rc::new(engine),
+        limits: config.limits,
+        output: Rc::new(WatermarkGate::new(config.core_output())),
+    };
     let permits = ConnectionPermits::new(config.connection_permits(core.index()));
     let client_ids = ClientIds::new(core, config.cores);
 
     let served = event_loop.block_on(serve(listener, state, permits, client_ids, inbox));
-    let Err(source) = served.map_err(|source| RunError::EventLoop { core, source })?;
-    Err(RunError::Accept { core, source })
+    let Err(error) = served.map_err(CoreError::EventLoop)?;
+    Err(CoreError::Accept(error))
 }
 
 /// 收件任务把别的核的消息交给本核的 engine，扫描任务扫描本 shard 的 VLL，接受循环为本核接受
 /// 连接。单核部署没有收件与扫描任务。
 async fn serve(
     listener: TcpListener,
-    state: Rc<ServerState>,
+    state: CoreState,
     permits: ConnectionPermits,
     client_ids: ClientIds,
     inbox: Option<Inbox<Message>>,
 ) -> io::Result<Infallible> {
     if let Some(inbox) = inbox {
-        spawn(deliver_messages(Rc::clone(&state), inbox)).detach();
-        spawn(sweep_registrations(Rc::clone(&state))).detach();
+        spawn(deliver_messages(Rc::clone(&state.engine), inbox)).detach();
+        spawn(sweep_registrations(Rc::clone(&state.engine))).detach();
     }
     accept_loop(listener, state, permits, client_ids).await
 }
 
 /// 收件任务：把别的核发来的消息逐条交给本核的 engine；每次轮询至多一批，其余让到下一轮，不饿死
 /// 连接任务。
-async fn deliver_messages(state: Rc<ServerState>, mut inbox: Inbox<Message>) {
+async fn deliver_messages(engine: Rc<Engine>, mut inbox: Inbox<Message>) {
     // 计数只在让出时清零：有消息时 `ready` 当场完成，不结束这次轮询。
     let mut taken = 0;
     loop {
         while let Some((from, message)) = inbox.try_receive() {
-            state.engine().receive(from, message);
+            engine.receive(from, message);
             taken += 1;
             if taken == MESSAGES_PER_POLL {
                 taken = 0;
@@ -117,17 +138,17 @@ async fn deliver_messages(state: Rc<ServerState>, mut inbox: Inbox<Message>) {
 }
 
 /// 扫描任务：本 shard 需要扫描时，等这一轮其余的任务跑完再扫描一次，每轮至多一次。
-async fn sweep_registrations(state: Rc<ServerState>) {
+async fn sweep_registrations(engine: Rc<Engine>) {
     loop {
-        state.engine().until_sweep_needed().await;
+        engine.until_sweep_needed().await;
         yield_now().await;
-        state.engine().sweep();
+        engine.sweep();
     }
 }
 
 async fn accept_loop(
     listener: TcpListener,
-    state: Rc<ServerState>,
+    state: CoreState,
     mut connection_permits: ConnectionPermits,
     mut client_ids: ClientIds,
 ) -> io::Result<Infallible> {
@@ -151,7 +172,14 @@ async fn accept_loop(
         let client_id = client_ids.allocate();
         tracing::debug!(client_id, peer = ?stream.peer_address(), "接受连接");
 
-        connection::serve(stream, permit, client_id, &state);
+        connection::serve(
+            stream,
+            permit,
+            client_id,
+            &state.engine,
+            state.limits,
+            &state.output,
+        );
     }
 }
 
@@ -161,7 +189,6 @@ fn is_transient(error: &io::Error) -> bool {
         Some(
             libc::EMFILE
                 | libc::ENFILE
-                | libc::ENOBUFS
                 | libc::ENOMEM
                 | libc::ECONNABORTED
                 | libc::EINTR

@@ -28,17 +28,20 @@ impl Watermarks {
         }
     }
 
-    pub fn next_open(self, was_open: bool, used: usize) -> bool {
+    pub(crate) const fn high(self) -> usize {
+        self.high
+    }
+
+    pub(crate) const fn low(self) -> usize {
+        self.low
+    }
+
+    fn next_open(self, was_open: bool, used: usize) -> bool {
         if was_open {
             used < self.high
         } else {
             used <= self.low
         }
-    }
-
-    /// 均分成 `parts` 份之后每份的水位；`parts` 至少为 1。
-    pub(crate) const fn divided(self, parts: usize) -> Result<Self, InvertedWatermarks> {
-        Self::new(self.high / parts, self.low / parts)
     }
 }
 
