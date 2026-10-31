@@ -33,8 +33,9 @@ fn hash_tag(key: &[u8]) -> &[u8] {
 }
 
 /// 核数为 `cores` 时落在 `shard` 号 shard 上的键：`name` 后面接编号，取第一个落点相符的。
-#[cfg(test)]
-pub(crate) fn key_on(cores: usize, shard: usize, name: &str) -> String {
+/// 测试据此把键摆到指定的 shard 上。
+pub fn key_on(cores: usize, shard: usize, name: &str) -> String {
+    assert!(shard < cores, "{cores} 个核里没有 {shard} 号 shard");
     (0u32..)
         .map(|index| format!("{name}:{index}"))
         .find(|key| shard_of(key.as_bytes(), cores).index() == shard)
@@ -45,7 +46,7 @@ pub(crate) fn key_on(cores: usize, shard: usize, name: &str) -> String {
 mod tests {
     use rstest::rstest;
 
-    use super::{hash_tag, shard_of};
+    use super::{hash_tag, key_on, shard_of};
     use crate::runtime::cores::CoreId;
 
     #[rstest]
@@ -99,6 +100,16 @@ mod tests {
                 counts.iter().all(|&count| count > even * 3 / 4),
                 "{cores} 个核上的键数相差太大：{counts:?}"
             );
+        }
+    }
+
+    #[test]
+    fn a_placed_key_routes_to_its_shard() {
+        for cores in [1, 2, 3, 4, 11] {
+            for shard in 0..cores {
+                let key = key_on(cores, shard, "placed");
+                assert_eq!(shard_of(key.as_bytes(), cores), CoreId::new(shard), "{key}");
+            }
         }
     }
 }

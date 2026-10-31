@@ -1,3 +1,6 @@
+//! 经真实 socket 的接收、accept 与发送：多发操作持续交付，停下之后无损恢复，provided buffer 池
+//! 耗尽时等待归还，被丢弃的发送不再写出。
+
 use std::future::{Future, poll_fn};
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr};
@@ -8,14 +11,13 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use phantasm::net::{Receiver, TcpListener, TcpStream};
-use phantasm::runtime::EventLoop;
-use phantasm::runtime::executor::yield_now;
-use phantasm::runtime::timers::sleep_until;
-use phantasm::runtime::uring::{
-    IoUringConfig, leased_provided_buffer_count, tracked_operation_count,
-};
 use socket2::{Domain, Socket, Type};
+
+use super::{Receiver, TcpListener, TcpStream};
+use crate::runtime::EventLoop;
+use crate::runtime::testing::{eventually, spin_until};
+use crate::runtime::timers::sleep_until;
+use crate::runtime::uring::{IoUringConfig, leased_provided_buffer_count, tracked_operation_count};
 
 const UNBOUNDED: usize = usize::MAX;
 
@@ -58,25 +60,6 @@ fn send_then_await_close(address: SocketAddr, payload: Vec<u8>) -> thread::JoinH
 async fn receive_to_end(receiver: &mut Receiver<'_>, collected: &mut Vec<u8>) {
     while let Some(buffer) = receiver.receive().await.unwrap() {
         collected.extend_from_slice(&buffer);
-    }
-}
-
-async fn spin_until(condition: impl Fn() -> bool) {
-    for _ in 0..10_000 {
-        if condition() {
-            return;
-        }
-        yield_now().await;
-    }
-    panic!("等待的条件始终没有成立");
-}
-
-/// 等别的线程：每毫秒查一次，至多五秒。
-async fn eventually(condition: impl Fn() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !condition() {
-        assert!(Instant::now() < deadline, "等待的条件始终没有成立");
-        sleep_for(Duration::from_millis(1)).await;
     }
 }
 
@@ -339,30 +322,6 @@ fn an_exhausted_pool_parks_the_receiver_until_buffers_return() {
 
     client.join().unwrap();
     assert_eq!(received, payload);
-}
-
-#[test]
-fn shutting_down_writes_gives_the_peer_an_eof() {
-    let listener = TcpListener::bind(loopback(), 128).unwrap();
-    let address = listener.local_address();
-
-    let client = thread::spawn(move || {
-        let mut connection = std::net::TcpStream::connect(address).unwrap();
-        let mut received = Vec::new();
-        connection.read_to_end(&mut received).unwrap();
-        received
-    });
-
-    event_loop()
-        .block_on(async move {
-            let stream = accept_one(listener).await;
-            let (sent, _) = stream.send(Bytes::from_static(b"+OK\r\n")).await;
-            sent.unwrap();
-            stream.shutdown_writes().await.unwrap();
-        })
-        .unwrap();
-
-    assert_eq!(client.join().unwrap(), b"+OK\r\n");
 }
 
 #[test]

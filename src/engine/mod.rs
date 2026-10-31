@@ -6,8 +6,8 @@
 //!   单元给出 [`Handle`]。阻塞弹出能当场定下结果时给出结果，否则给出句柄。
 //! - 句柄与结果（`handle`、`outcomes`）：没有当场完成的单元经 [`Handle`] 给出结果；本核单元的
 //!   [`Outcomes`] 持有站点的借用，取结果时逐个执行操作。
-//! - 词汇（`vocabulary`）：engine 各层共用的单元与操作、单元地址与路由（[`shard_of`]），不依赖
-//!   engine 的其他模块。
+//! - 词汇（`vocabulary`）：engine 各层共用的单元与操作、单元地址与路由（[`shard_of`]；[`key_on`]
+//!   反过来给出落在指定 shard 上的键），不依赖 engine 的其他模块。
 //! - 延后的 waker（`wakers`）：状态转移把要析构与唤醒的 waker 交回，放回借用之后再处理；句柄与
 //!   扫描任务留下的 waker 各放在一个槽里。不依赖 engine 的其他模块。
 //! - 站点（`Site`）：本核的协调者（`coordinator`）与参与者（`participant`），以及两者共用的排序键
@@ -101,7 +101,7 @@ pub use outcomes::Outcomes;
 pub use site::{Message, PhysicalClock};
 use site::{PopOrPending, Site};
 pub use vocabulary::operation::{Elements, WrongType};
-pub use vocabulary::routing::shard_of;
+pub use vocabulary::routing::{key_on, shard_of};
 use vocabulary::unit::Operations;
 pub use vocabulary::unit::Unit;
 use vocabulary::unit_address::UnitAddress;

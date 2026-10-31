@@ -342,12 +342,14 @@ mod tests {
         pace, serve, write_responses,
     };
     use crate::config::{ConnectionLimits, ServerConfig};
-    use crate::engine::testing::{MessageKind, deliver, engine_on, key_on, push};
+    use crate::engine::key_on;
+    use crate::engine::testing::{MessageKind, deliver, engine_on, push};
     use crate::net::{TcpListener, TcpStream};
     use crate::redis::ReplySink;
     use crate::runtime::EventLoop;
-    use crate::runtime::executor::{spawn, yield_now};
+    use crate::runtime::executor::spawn;
     use crate::runtime::mailbox::SimulatedNetwork;
+    use crate::runtime::testing::{eventually, spin_until};
     use crate::runtime::timers::sleep_until;
     use crate::runtime::uring::{IoUringConfig, tracked_operation_count};
     use crate::runtime::watermark_gate::{WatermarkGate, Watermarks};
@@ -623,25 +625,6 @@ mod tests {
             panic!("应当有空闲连接名额");
         };
         permit
-    }
-
-    async fn spin_until(condition: impl Fn() -> bool) {
-        for _ in 0..10_000 {
-            if condition() {
-                return;
-            }
-            yield_now().await;
-        }
-        panic!("等待的条件始终没有成立");
-    }
-
-    /// 等别的线程：每毫秒查一次，至多五秒。
-    async fn eventually(condition: impl Fn() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !condition() {
-            assert!(Instant::now() < deadline, "等待的条件始终没有成立");
-            sleep_until(Instant::now() + Duration::from_millis(1)).await;
-        }
     }
 
     fn spawn_stalled_client(address: SocketAddr) -> (mpsc::Sender<()>, thread::JoinHandle<usize>) {

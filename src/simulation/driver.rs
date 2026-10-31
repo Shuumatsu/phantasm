@@ -13,9 +13,10 @@ use proptest::sample::Index;
 
 use super::model::{CancelCause, Model, Planned, Preamble};
 use super::{Command, Deployment, Drain, DrainOrder, KEYS, Key, Request, Step, UnitId, show};
-use crate::engine::Engine;
 use crate::engine::testing::{Cores, Recorder};
-use crate::redis::testing::{Replies, encode_request};
+use crate::engine::{Engine, key_on};
+use crate::redis::testing::Replies;
+use crate::redis::wire::encode_request;
 use crate::redis::{
     BlockingTimeout, Cancellation, Processed, ReplyFate, Sequencer, TransactionQueueLimits,
 };
@@ -29,12 +30,12 @@ const INPUT_LIMIT: usize = 1 << 20;
 /// 两个共用 hash tag 的键落在同一个 shard 上，其余的键依次落在各个 shard 上：单元常常跨
 /// shard，也常常在同一个 shard 上相撞。
 fn keys(cores: &Cores) -> Vec<Key> {
+    let count = cores.count();
     let mut keys = vec![b"{tag}:a".to_vec(), b"{tag}:b".to_vec()];
-    keys.extend((0..KEYS - 2).map(|index| {
-        cores
-            .key_on(index % cores.count(), &format!("key:{index}"))
-            .into_bytes()
-    }));
+    keys.extend(
+        (0..KEYS - 2)
+            .map(|index| key_on(count, index % count, &format!("key:{index}")).into_bytes()),
+    );
     keys
 }
 

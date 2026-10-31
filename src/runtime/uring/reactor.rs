@@ -155,7 +155,8 @@ pub(crate) async fn wait_for_provided_buffer_admission() {
     pool.wait_for_admission().await;
 }
 
-pub fn leased_provided_buffer_count() -> usize {
+#[cfg(test)]
+pub(crate) fn leased_provided_buffer_count() -> usize {
     with_reactor(|reactor| reactor.provided_buffers.leased_count())
 }
 
@@ -187,7 +188,8 @@ pub(crate) fn drive(max_wait: Wait) -> Result<(), DriveError> {
     failed_wake.map_or(Ok(()), |error| Err(error.into()))
 }
 
-pub fn tracked_operation_count() -> usize {
+#[cfg(test)]
+pub(crate) fn tracked_operation_count() -> usize {
     with_reactor(|reactor| reactor.operations.len())
 }
 
@@ -566,8 +568,9 @@ mod tests {
     };
     use crate::runtime::cores::{CoreId, WakeError};
     use crate::runtime::executor::yield_now;
+    use crate::runtime::testing::spin_until;
     use crate::runtime::uring::operation_table::wake_user_data;
-    use crate::runtime::uring::testing::{not_a_ring, spin_until};
+    use crate::runtime::uring::testing::not_a_ring;
     use crate::runtime::{EventLoop, EventLoopError};
 
     fn event_loop() -> EventLoop {
@@ -849,7 +852,7 @@ mod tests {
                 );
                 assert_eq!(Rc::strong_count(&local), 2, "资源随登记保留");
 
-                spin_until(1000, || tracked_operation_count() == 0).await;
+                spin_until(|| tracked_operation_count() == 0).await;
                 assert_eq!(
                     Rc::strong_count(&local),
                     1,
@@ -889,7 +892,7 @@ mod tests {
 
                 // 登记表那一份引用成为最后一份，资源在收割最终 CQE 时释放。
                 drop(receive);
-                spin_until(1000, || tracked_operation_count() == 0).await;
+                spin_until(|| tracked_operation_count() == 0).await;
             })
             .unwrap();
     }
@@ -915,7 +918,7 @@ mod tests {
                 let _client = std::net::TcpStream::connect(address).unwrap();
 
                 // 只剩 `accepting`：被 drop 的句柄的 accept 已经取消并收割。
-                spin_until(1000, || tracked_operation_count() == 1).await;
+                spin_until(|| tracked_operation_count() == 1).await;
                 let accepted = next.await.expect("连接已经到达");
                 assert!(accepted.file_descriptor.is_some());
             })
@@ -966,7 +969,7 @@ mod tests {
                 assert_ne!(fresh_peer.as_raw_fd(), stale, "fd 仍由操作的租约占着");
                 (&fresh_peer).write_all(b"fresh").unwrap();
 
-                spin_until(1000, || tracked_operation_count() == 0).await;
+                spin_until(|| tracked_operation_count() == 0).await;
                 (old_peer, fresh_local, fresh_peer)
             })
             .unwrap();

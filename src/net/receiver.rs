@@ -73,7 +73,7 @@ mod tests {
 
     use super::{ProvidedBufferLease, Receiver, TcpStream};
     use crate::runtime::EventLoop;
-    use crate::runtime::executor::yield_now;
+    use crate::runtime::testing::spin_until;
     use crate::runtime::uring::{
         IoUringConfig, leased_provided_buffer_count, tracked_operation_count,
     };
@@ -96,22 +96,12 @@ mod tests {
         future.poll(&mut Context::from_waker(Waker::noop()))
     }
 
-    async fn wait_until_idle() {
-        for _ in 0..10_000 {
-            if tracked_operation_count() == 0 {
-                return;
-            }
-            yield_now().await;
-        }
-        panic!("多发接收应当结束");
-    }
-
     async fn hold_buffers(receiver: &mut Receiver<'_>, count: usize) -> Vec<ProvidedBufferLease> {
         let mut held = Vec::new();
         for _ in 0..count {
             held.push(receiver.receive().await.unwrap().unwrap());
         }
-        wait_until_idle().await;
+        spin_until(|| tracked_operation_count() == 0).await;
         held
     }
 
@@ -139,7 +129,7 @@ mod tests {
                 drop(newcomer);
                 drop(source);
                 drop(held);
-                wait_until_idle().await;
+                spin_until(|| tracked_operation_count() == 0).await;
                 assert_eq!(leased_provided_buffer_count(), 0);
             })
             .unwrap();
@@ -155,7 +145,7 @@ mod tests {
                 assert!(poll(initial.as_mut()).is_pending());
                 drop(initial);
                 assert_eq!(peer.send(&[1]).unwrap(), 1);
-                wait_until_idle().await;
+                spin_until(|| tracked_operation_count() == 0).await;
                 assert_eq!(leased_provided_buffer_count(), 1);
 
                 let (source_peer, source_stream) = pair();
@@ -179,7 +169,7 @@ mod tests {
                 drop(receiver);
                 drop(source);
                 drop(held);
-                wait_until_idle().await;
+                spin_until(|| tracked_operation_count() == 0).await;
                 assert_eq!(leased_provided_buffer_count(), 0);
             })
             .unwrap();

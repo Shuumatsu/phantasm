@@ -30,6 +30,23 @@ impl<'input> RequestFrame<'input> {
     }
 }
 
+/// 把 `arguments` 编码成一帧请求接在 `wire` 后面：bulk string 数组，请求唯一的形式。
+pub fn encode_request(wire: &mut Vec<u8>, arguments: &[impl AsRef<[u8]>]) {
+    write_header_line(wire, b'*', arguments.len());
+    for argument in arguments {
+        let argument = argument.as_ref();
+        write_header_line(wire, b'$', argument.len());
+        wire.extend_from_slice(argument);
+        wire.extend_from_slice(super::CRLF);
+    }
+}
+
+fn write_header_line(wire: &mut Vec<u8>, marker: u8, count: usize) {
+    wire.push(marker);
+    wire.extend_from_slice(itoa::Buffer::new().format(count).as_bytes());
+    wire.extend_from_slice(super::CRLF);
+}
+
 #[derive(Debug)]
 pub(super) enum ScanOutcome<'input> {
     Frame {
@@ -268,7 +285,7 @@ fn parse_decimal(text: &[u8]) -> Option<i64> {
 mod tests {
     use super::{
         MAX_ARGUMENT_COUNT, MAX_BULK_LENGTH, MAX_HEADER_LINE_LENGTH, RequestFrameScanner,
-        ScanOutcome, parse_decimal,
+        ScanOutcome, encode_request, parse_decimal,
     };
     use crate::redis::wire::error::ProtocolError;
 
@@ -394,5 +411,15 @@ mod tests {
         assert_eq!(parse_decimal(b"9223372036854775807"), Some(i64::MAX));
         assert_eq!(parse_decimal(b"9223372036854775808"), None);
         assert_eq!(parse_decimal(b"99999999999999999999999999"), None);
+    }
+
+    #[test]
+    fn encoding_appends_a_request_as_an_array_of_bulk_strings() {
+        let mut wire = b"*1\r\n$4\r\nPING\r\n".to_vec();
+        encode_request(&mut wire, &["SET", "key", ""]);
+        assert_eq!(
+            wire.escape_ascii().to_string(),
+            r"*1\r\n$4\r\nPING\r\n*3\r\n$3\r\nSET\r\n$3\r\nkey\r\n$0\r\n\r\n"
+        );
     }
 }

@@ -1,13 +1,14 @@
-mod common;
+pub mod common;
 
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::SocketAddr;
 use std::process::Command;
 use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use common::{Client, Reply, ok, start_server};
 use phantasm::config::{ConfigError, ConnectionLimits, ServerConfig};
+use phantasm::redis::wire::encode_request;
 use phantasm::runtime::uring::IoUringConfig;
 use phantasm::server::{BindError, Server};
 
@@ -17,147 +18,56 @@ fn shared_server() -> SocketAddr {
     *ADDRESS.get_or_init(|| start_server(ServerConfig::default()))
 }
 
-fn start_server(config: ServerConfig) -> SocketAddr {
-    let server = Server::bind(ServerConfig {
-        listen_address: "127.0.0.1:0".parse().expect("字面量地址"),
-        ..config
-    })
-    .expect("绑定监听端口");
-    let address = server.local_address();
-    std::thread::spawn(move || {
-        let Err(error) = server.run();
-        eprintln!("服务退出: {error}");
-    });
-    address
-}
-
-struct Client {
-    socket: TcpStream,
-}
-
 impl Client {
+    /// 共享服务上的连接。
     fn connect() -> Self {
         Self::connect_to(shared_server())
     }
-
-    fn connect_to(address: SocketAddr) -> Self {
-        let socket = TcpStream::connect(address).expect("连接服务");
-        socket.set_nodelay(true).expect("关闭 Nagle");
-        socket
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .expect("设置读超时");
-        Self { socket }
-    }
-
-    fn send(&mut self, arguments: &[&[u8]]) {
-        self.send_raw(&encode_request(arguments));
-    }
-
-    fn send_pipeline(&mut self, commands: &[&[&[u8]]]) {
-        let mut wire = Vec::new();
-        for arguments in commands {
-            wire.extend(encode_request(arguments));
-        }
-        self.send_raw(&wire);
-    }
-
-    fn send_raw(&mut self, bytes: &[u8]) {
-        self.socket.write_all(bytes).expect("发送请求");
-    }
-
-    #[track_caller]
-    fn expect(&mut self, expected: &[u8]) {
-        let mut actual = vec![0; expected.len()];
-        self.socket.read_exact(&mut actual).expect("读取响应");
-        assert_eq!(
-            String::from_utf8_lossy(&actual),
-            String::from_utf8_lossy(expected)
-        );
-    }
-
-    fn read_until_closed(&mut self) -> Vec<u8> {
-        let mut received = Vec::new();
-        self.socket
-            .read_to_end(&mut received)
-            .expect("读到连接关闭");
-        received
-    }
-
-    fn expect_silence(&mut self) {
-        self.socket
-            .set_read_timeout(Some(Duration::from_millis(150)))
-            .expect("设置读超时");
-        let outcome = self.socket.read(&mut [0; 64]);
-        self.socket
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .expect("恢复读超时");
-        assert!(outcome.is_err(), "本该还在阻塞，却收到了 {outcome:?}");
-    }
-}
-
-fn encode_popped(key: &[u8], element: &[u8]) -> Vec<u8> {
-    let mut encoded = b"*2\r\n".to_vec();
-    for part in [key, element] {
-        encoded.extend_from_slice(format!("${}\r\n", part.len()).as_bytes());
-        encoded.extend_from_slice(part);
-        encoded.extend_from_slice(b"\r\n");
-    }
-    encoded
-}
-
-fn encode_request(arguments: &[&[u8]]) -> Vec<u8> {
-    let mut wire = Vec::new();
-    common::encode_request(&mut wire, arguments);
-    wire
 }
 
 #[test]
 fn string_commands_round_trip() {
     let mut client = Client::connect();
-    client.send(&[b"SET", b"string:key", b"value"]);
-    client.expect(b"+OK\r\n");
-    client.send(&[b"GET", b"string:key"]);
-    client.expect(b"$5\r\nvalue\r\n");
-    client.send(&[b"GET", b"string:absent"]);
-    client.expect(b"_\r\n");
-    client.send(&[b"DEL", b"string:key", b"string:absent"]);
-    client.expect(b":1\r\n");
+    client.expect_reply_to(&["SET", "string:key", "value"], ok());
+    client.expect_reply_to(&["GET", "string:key"], Reply::bulk("value"));
+    client.expect_reply_to(&["GET", "string:absent"], Reply::Null);
+    client.expect_reply_to(&["DEL", "string:key", "string:absent"], Reply::Integer(1));
 }
 
 #[test]
 fn wrongly_typed_access_is_reported() {
     let mut client = Client::connect();
-    client.send(&[b"RPUSH", b"wrongtype:list", b"a"]);
-    client.expect(b":1\r\n");
-    client.send(&[b"GET", b"wrongtype:list"]);
-    client.expect(b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n");
+    client.expect_reply_to(&["RPUSH", "wrongtype:list", "a"], Reply::Integer(1));
+    client.expect_reply_to(
+        &["GET", "wrongtype:list"],
+        Reply::error("WRONGTYPE Operation against a key holding the wrong kind of value"),
+    );
 }
 
 #[test]
 fn a_value_spanning_many_reads_round_trips() {
     // 远大于单块 provided buffer，走跨 buffer 拼接路径。
-    let value = vec![b'x'; 512 * 1024];
+    let value = "x".repeat(512 * 1024);
     let mut client = Client::connect();
-    client.send(&[b"SET", b"big:key", &value]);
-    client.expect(b"+OK\r\n");
+    client.send(&["SET", "big:key", &value]);
+    client.expect(ok());
 
-    client.send(&[b"GET", b"big:key"]);
-    let mut expected = format!("${}\r\n", value.len()).into_bytes();
-    expected.extend_from_slice(&value);
-    expected.extend_from_slice(b"\r\n");
-    client.expect(&expected);
+    client.send(&["GET", "big:key"]);
+    client.expect(Reply::bulk(&value));
 }
 
 #[test]
 fn pipelined_requests_are_answered_in_order() {
     let mut client = Client::connect();
     client.send_pipeline(&[
-        &[b"SET", b"pipeline:key", b"1"],
-        &[b"GET", b"pipeline:key"],
-        &[b"PING"],
-        &[b"GET", b"pipeline:absent"],
+        &["SET", "pipeline:key", "1"],
+        &["GET", "pipeline:key"],
+        &["PING"],
+        &["GET", "pipeline:absent"],
     ]);
-    client.expect(b"+OK\r\n$1\r\n1\r\n+PONG\r\n_\r\n");
+    for expected in [ok(), Reply::bulk("1"), Reply::simple("PONG"), Reply::Null] {
+        client.expect(expected);
+    }
 }
 
 #[test]
@@ -173,14 +83,11 @@ fn a_deep_pipeline_of_tiny_responses_survives_many_yields() {
 
     const COUNT: usize = 20_000;
     let mut client = Client::connect_to(address);
-    let request = encode_request(&[b"GET", b"tiny:absent"]);
-    client.send_raw(&request.repeat(COUNT));
-
-    let mut expected = Vec::with_capacity(COUNT * 3);
+    let get: &[&str] = &["GET", "tiny:absent"];
+    client.send_pipeline(&vec![get; COUNT]);
     for _ in 0..COUNT {
-        expected.extend_from_slice(b"_\r\n");
+        client.expect(Reply::Null);
     }
-    client.expect(&expected);
 }
 
 #[test]
@@ -204,20 +111,20 @@ fn a_tiny_buffer_pool_serves_many_pipelining_connections() {
     let clients: Vec<_> = (0..CONNECTION_COUNT)
         .map(|connection| {
             thread::spawn(move || {
+                let value = |round: usize| format!("{round:0>100}");
                 let mut wire = Vec::new();
-                let mut expected = Vec::new();
                 for round in 0..ROUND_COUNT {
                     let key = format!("tinypool:{connection}:{round}");
-                    let value = format!("{round:0>100}");
-                    wire.extend(encode_request(&[b"SET", key.as_bytes(), value.as_bytes()]));
-                    wire.extend(encode_request(&[b"GET", key.as_bytes()]));
-                    expected.extend_from_slice(b"+OK\r\n");
-                    expected.extend(format!("${}\r\n{value}\r\n", value.len()).bytes());
+                    encode_request(&mut wire, &["SET", &key, &value(round)]);
+                    encode_request(&mut wire, &["GET", &key]);
                 }
 
                 let mut client = Client::connect_to(address);
                 client.send_raw(&wire);
-                client.expect(&expected);
+                for round in 0..ROUND_COUNT {
+                    client.expect(ok());
+                    client.expect(Reply::bulk(&value(round)));
+                }
             })
         })
         .collect();
@@ -231,16 +138,14 @@ fn a_tiny_buffer_pool_serves_many_pipelining_connections() {
 fn empty_frames_produce_no_reply() {
     let mut client = Client::connect();
     client.send_raw(b"*0\r\n*-1\r\n");
-    client.send(&[b"PING"]);
-    client.expect(b"+PONG\r\n");
+    client.expect_reply_to(&["PING"], Reply::simple("PONG"));
 }
 
 #[test]
 fn a_blocked_pop_times_out_with_null() {
     let mut client = Client::connect();
     let started = Instant::now();
-    client.send(&[b"BLPOP", b"block:timeout", b"0.3"]);
-    client.expect(b"_\r\n");
+    client.expect_reply_to(&["BLPOP", "block:timeout", "0.3"], Reply::Null);
     assert!(started.elapsed() >= Duration::from_millis(300));
 }
 
@@ -249,17 +154,19 @@ fn elements_reach_blocked_connections_in_blocking_order() {
     let mut waiters: Vec<Client> = Vec::new();
     for _ in 0..3 {
         let mut waiter = Client::connect();
-        waiter.send(&[b"BLPOP", b"block:fair", b"0"]);
+        waiter.send(&["BLPOP", "block:fair", "0"]);
         waiter.expect_silence();
         waiters.push(waiter);
     }
 
     let mut pusher = Client::connect();
-    pusher.send(&[b"RPUSH", b"block:fair", b"first", b"second", b"third"]);
-    pusher.expect(b":3\r\n");
+    pusher.expect_reply_to(
+        &["RPUSH", "block:fair", "first", "second", "third"],
+        Reply::Integer(3),
+    );
 
-    for (waiter, element) in waiters.iter_mut().zip([&b"first"[..], b"second", b"third"]) {
-        waiter.expect(&encode_popped(b"block:fair", element));
+    for (waiter, element) in waiters.iter_mut().zip(["first", "second", "third"]) {
+        waiter.expect(Reply::popped("block:fair", element));
     }
 }
 
@@ -267,93 +174,87 @@ fn elements_reach_blocked_connections_in_blocking_order() {
 fn a_blocked_connection_answers_its_later_pipelined_requests_afterwards() {
     let mut client = Client::connect();
     client.send_pipeline(&[
-        &[b"BLPOP", b"block:ordered", b"0"],
-        &[b"PING"],
-        &[b"SET", b"block:after", b"1"],
+        &["BLPOP", "block:ordered", "0"],
+        &["PING"],
+        &["SET", "block:after", "1"],
     ]);
     client.expect_silence();
 
     let mut pusher = Client::connect();
-    pusher.send(&[b"RPUSH", b"block:ordered", b"x"]);
-    pusher.expect(b":1\r\n");
+    pusher.expect_reply_to(&["RPUSH", "block:ordered", "x"], Reply::Integer(1));
 
-    let mut expected = encode_popped(b"block:ordered", b"x");
-    expected.extend_from_slice(b"+PONG\r\n+OK\r\n");
-    client.expect(&expected);
+    client.expect(Reply::popped("block:ordered", "x"));
+    client.expect(Reply::simple("PONG"));
+    client.expect(ok());
 }
 
 #[test]
 fn requests_arriving_while_blocked_are_answered_after_the_pop() {
     let mut client = Client::connect();
-    client.send(&[b"BLPOP", b"block:arriving", b"0"]);
+    client.send(&["BLPOP", "block:arriving", "0"]);
     client.expect_silence();
-    client.send(&[b"PING"]);
+    client.send(&["PING"]);
     client.expect_silence();
 
     let mut pusher = Client::connect();
-    pusher.send(&[b"RPUSH", b"block:arriving", b"x"]);
-    pusher.expect(b":1\r\n");
+    pusher.expect_reply_to(&["RPUSH", "block:arriving", "x"], Reply::Integer(1));
 
-    let mut expected = encode_popped(b"block:arriving", b"x");
-    expected.extend_from_slice(b"+PONG\r\n");
-    client.expect(&expected);
+    client.expect(Reply::popped("block:arriving", "x"));
+    client.expect(Reply::simple("PONG"));
 }
 
 #[test]
 fn a_blocked_client_that_disconnects_leaves_the_queue() {
     let mut disconnected = Client::connect();
-    disconnected.send(&[b"BLPOP", b"block:disconnected", b"0"]);
+    disconnected.send(&["BLPOP", "block:disconnected", "0"]);
     disconnected.expect_silence();
     drop(disconnected);
 
     let mut waiter = Client::connect();
-    waiter.send(&[b"BLPOP", b"block:disconnected", b"0"]);
+    waiter.send(&["BLPOP", "block:disconnected", "0"]);
     waiter.expect_silence();
 
     let mut pusher = Client::connect();
-    pusher.send(&[b"RPUSH", b"block:disconnected", b"x"]);
-    pusher.expect(b":1\r\n");
+    pusher.expect_reply_to(&["RPUSH", "block:disconnected", "x"], Reply::Integer(1));
 
-    waiter.expect(&encode_popped(b"block:disconnected", b"x"));
+    waiter.expect(Reply::popped("block:disconnected", "x"));
 }
 
 #[test]
 fn a_transaction_replays_in_order() {
     let mut client = Client::connect();
-    client.send_pipeline(&[
-        &[b"MULTI"],
-        &[b"SET", b"tx:key", b"1"],
-        &[b"GET", b"tx:key"],
-        &[b"EXEC"],
-    ]);
-    client.expect(b"+OK\r\n+QUEUED\r\n+QUEUED\r\n*2\r\n+OK\r\n$1\r\n1\r\n");
+    assert_eq!(
+        client.transaction(&[&["SET", "tx:key", "1"], &["GET", "tx:key"]]),
+        [ok(), Reply::bulk("1")]
+    );
 }
 
 #[test]
 fn a_queueing_error_aborts_the_transaction() {
     let mut client = Client::connect();
     client.send_pipeline(&[
-        &[b"MULTI"],
-        &[b"SET", b"txabort:key", b"1"],
-        &[b"NOSUCHCOMMAND"],
-        &[b"EXEC"],
+        &["MULTI"],
+        &["SET", "txabort:key", "1"],
+        &["NOSUCHCOMMAND"],
+        &["EXEC"],
     ]);
-    client.expect(b"+OK\r\n+QUEUED\r\n-ERR unknown command 'NOSUCHCOMMAND'\r\n");
-    client.expect(b"-EXECABORT Transaction discarded because of previous errors.\r\n");
+    client.expect(ok());
+    client.expect(Reply::simple("QUEUED"));
+    client.expect(Reply::error("ERR unknown command 'NOSUCHCOMMAND'"));
+    client.expect(Reply::error(
+        "EXECABORT Transaction discarded because of previous errors.",
+    ));
 
-    client.send(&[b"GET", b"txabort:key"]);
-    client.expect(b"_\r\n");
+    client.expect_reply_to(&["GET", "txabort:key"], Reply::Null);
 }
 
 #[test]
 fn a_blocking_pop_inside_a_transaction_does_not_block() {
     let mut client = Client::connect();
-    client.send_pipeline(&[
-        &[b"MULTI"],
-        &[b"BLPOP", b"txblpop:absent", b"0"],
-        &[b"EXEC"],
-    ]);
-    client.expect(b"+OK\r\n+QUEUED\r\n*1\r\n_\r\n");
+    assert_eq!(
+        client.transaction(&[&["BLPOP", "txblpop:absent", "0"]]),
+        [Reply::Null]
+    );
 }
 
 #[test]
@@ -390,17 +291,15 @@ fn connections_beyond_the_limit_wait_instead_of_being_dropped() {
 
     let mut first = Client::connect_to(address);
     let mut second = Client::connect_to(address);
-    first.send(&[b"PING"]);
-    first.expect(b"+PONG\r\n");
-    second.send(&[b"PING"]);
-    second.expect(b"+PONG\r\n");
+    first.expect_reply_to(&["PING"], Reply::simple("PONG"));
+    second.expect_reply_to(&["PING"], Reply::simple("PONG"));
 
     let mut third = Client::connect_to(address);
-    third.send(&[b"PING"]);
+    third.send(&["PING"]);
     third.expect_silence();
 
     drop(first);
-    third.expect(b"+PONG\r\n");
+    third.expect(Reply::simple("PONG"));
 }
 
 #[test]
@@ -412,13 +311,12 @@ fn a_blocked_client_that_disconnects_frees_its_connection_slot() {
     });
 
     let mut blocked = Client::connect_to(address);
-    blocked.send(&[b"BLPOP", b"slot:blocked", b"0"]);
+    blocked.send(&["BLPOP", "slot:blocked", "0"]);
     blocked.expect_silence();
     drop(blocked);
 
     let mut next = Client::connect_to(address);
-    next.send(&[b"PING"]);
-    next.expect(b"+PONG\r\n");
+    next.expect_reply_to(&["PING"], Reply::simple("PONG"));
 }
 
 #[test]
@@ -430,17 +328,17 @@ fn a_client_that_vanishes_under_output_backpressure_frees_its_connection_slot() 
     });
 
     // 响应总量远超输出水位与两端 socket 缓冲：读取任务停在等输出空间上，send 挂在内核里。
-    let value = vec![b'v'; 1 << 20];
+    let value = "v".repeat(1 << 20);
     let mut flooding = Client::connect_to(address);
-    flooding.send(&[b"SET", b"vanish:key", &value]);
-    flooding.send_raw(&encode_request(&[b"GET", b"vanish:key"]).repeat(64));
+    flooding.send(&["SET", "vanish:key", &value]);
+    let get: &[&str] = &["GET", "vanish:key"];
+    flooding.send_pipeline(&vec![get; 64]);
     thread::sleep(Duration::from_millis(200));
     // 带着没读的数据关闭，内核回 RST，服务端的 send 随之失败。
     drop(flooding);
 
     let mut next = Client::connect_to(address);
-    next.send(&[b"PING"]);
-    next.expect(b"+PONG\r\n");
+    next.expect_reply_to(&["PING"], Reply::simple("PONG"));
 }
 
 #[test]

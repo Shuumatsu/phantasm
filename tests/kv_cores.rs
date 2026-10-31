@@ -1,19 +1,20 @@
 //! 多核部署的 TCP 集成测试。连接所在的核是 `HELLO` 给出的客户端编号对核数取模，键所在的 shard
 //! 由 `shard_of` 算出，测试据此把连接与键摆到需要的核上。
 
-mod common;
+pub mod common;
 
 use std::collections::HashSet;
-use std::fmt;
-use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::io::Write;
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use common::{Client, Reply, ok, start_server};
 use phantasm::config::{ConfigError, ConnectionLimits, ServerConfig};
-use phantasm::engine::shard_of;
+use phantasm::engine::key_on;
+use phantasm::redis::wire::encode_request;
 use phantasm::runtime::uring::IoUringConfig;
 use phantasm::server::{BindError, Server};
 
@@ -30,88 +31,10 @@ fn shared_server() -> SocketAddr {
     })
 }
 
-fn start_server(config: ServerConfig) -> SocketAddr {
-    let server = Server::bind(ServerConfig {
-        listen_address: "127.0.0.1:0".parse().expect("字面量地址"),
-        ..config
-    })
-    .expect("绑定监听端口");
-    let address = server.local_address();
-    thread::spawn(move || {
-        let Err(error) = server.run();
-        eprintln!("服务退出: {error}");
-    });
-    address
-}
-
-/// 落在 `shard` 号 shard 上的键：`name` 后面接编号，取第一个落点相符的。
-fn key_on(shard: usize, name: &str) -> String {
-    (0u32..)
-        .map(|index| format!("{name}:{index}"))
-        .find(|key| shard_of(key.as_bytes(), CORES).index() == shard)
-        .expect("编号足够多时每个 shard 都有键")
-}
-
-#[derive(Clone, PartialEq, Eq)]
-enum Reply {
-    Simple(String),
-    Error(String),
-    Integer(i64),
-    Bulk(Vec<u8>),
-    Null,
-    Array(Vec<Reply>),
-    Map(Vec<(Reply, Reply)>),
-}
-
-/// 字符串按文本显示，断言失败时读得出值。
-impl fmt::Debug for Reply {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Simple(text) => formatter.debug_tuple("Simple").field(text).finish(),
-            Self::Error(text) => formatter.debug_tuple("Error").field(text).finish(),
-            Self::Integer(number) => formatter.debug_tuple("Integer").field(number).finish(),
-            Self::Bulk(bytes) => formatter
-                .debug_tuple("Bulk")
-                .field(&String::from_utf8_lossy(bytes))
-                .finish(),
-            Self::Null => formatter.write_str("Null"),
-            Self::Array(items) => formatter.debug_tuple("Array").field(items).finish(),
-            Self::Map(entries) => formatter.debug_tuple("Map").field(entries).finish(),
-        }
-    }
-}
-
-impl Reply {
-    fn bulk(bytes: &str) -> Self {
-        Self::Bulk(bytes.as_bytes().to_vec())
-    }
-
-    /// `BLPOP` 弹出元素时的回复：元素随键回复。
-    fn popped(key: &str, element: &str) -> Self {
-        Self::Array(vec![Self::bulk(key), Self::bulk(element)])
-    }
-}
-
-struct Client {
-    writer: TcpStream,
-    reader: BufReader<TcpStream>,
-}
-
 impl Client {
+    /// 共享服务上的连接。
     fn connect() -> Self {
         Self::connect_to(shared_server())
-    }
-
-    fn connect_to(address: SocketAddr) -> Self {
-        let socket = TcpStream::connect(address).expect("连接服务");
-        socket.set_nodelay(true).expect("关闭 Nagle");
-        socket
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .expect("设置读超时");
-        Self {
-            reader: BufReader::new(socket.try_clone().expect("复制套接字")),
-            writer: socket,
-        }
     }
 
     /// 共享服务上落在 `core` 号核上的连接。
@@ -130,175 +53,6 @@ impl Client {
         }
         panic!("一千次连接都没有落在核 {core} 上");
     }
-
-    /// 客户端编号。
-    fn hello(&mut self) -> u64 {
-        self.send(&["HELLO", "3"]);
-        self.read_client_id()
-    }
-
-    /// `HELLO` 回复里的客户端编号。
-    fn read_client_id(&mut self) -> u64 {
-        let Reply::Map(fields) = self.read_reply() else {
-            panic!("HELLO 回复映射");
-        };
-        fields
-            .into_iter()
-            .find_map(|(field, value)| match (field, value) {
-                (Reply::Bulk(field), Reply::Integer(id)) if field == b"id" => Some(id as u64),
-                _ => None,
-            })
-            .expect("HELLO 的回复带着客户端编号")
-    }
-
-    fn send(&mut self, arguments: &[&str]) {
-        self.send_pipeline(&[arguments]);
-    }
-
-    fn send_pipeline(&mut self, commands: &[&[&str]]) {
-        self.writer.write_all(&encode(commands)).expect("发送请求");
-    }
-
-    #[track_caller]
-    fn expect(&mut self, expected: Reply) {
-        assert_eq!(self.read_reply(), expected);
-    }
-
-    #[track_caller]
-    fn call(&mut self, arguments: &[&str]) -> Reply {
-        self.send(arguments);
-        self.read_reply()
-    }
-
-    #[track_caller]
-    fn expect_reply_to(&mut self, arguments: &[&str], expected: Reply) {
-        assert_eq!(self.call(arguments), expected, "{arguments:?}");
-    }
-
-    /// `MSET`：`keys` 都设为 `value`。
-    #[track_caller]
-    fn set_all(&mut self, keys: &[String], value: &str) {
-        let mut arguments = vec!["MSET"];
-        for key in keys {
-            arguments.extend([key.as_str(), value]);
-        }
-        self.expect_reply_to(&arguments, ok());
-    }
-
-    /// `MGET` 读到的值，按 `keys` 的次序。
-    #[track_caller]
-    fn get_all(&mut self, keys: &[String]) -> Vec<Reply> {
-        let mut arguments = vec!["MGET"];
-        arguments.extend(keys.iter().map(String::as_str));
-        match self.call(&arguments) {
-            Reply::Array(values) => values,
-            other => panic!("MGET 回复数组：{other:?}"),
-        }
-    }
-
-    /// `DEL`：删除 `keys`，返回删除的个数。
-    #[track_caller]
-    fn delete_all(&mut self, keys: &[String]) -> i64 {
-        let mut arguments = vec!["DEL"];
-        arguments.extend(keys.iter().map(String::as_str));
-        match self.call(&arguments) {
-            Reply::Integer(deleted) => deleted,
-            other => panic!("DEL 回复整数：{other:?}"),
-        }
-    }
-
-    /// 以一条流水线发出 `MULTI`、`commands` 与 `EXEC`，返回 `EXEC` 回复里各条命令的结果。
-    #[track_caller]
-    fn transaction(&mut self, commands: &[&[&str]]) -> Vec<Reply> {
-        let mut pipeline = vec![&["MULTI"][..]];
-        pipeline.extend_from_slice(commands);
-        pipeline.push(&["EXEC"]);
-        self.send_pipeline(&pipeline);
-        self.expect(ok());
-        for _ in commands {
-            self.expect(Reply::Simple("QUEUED".to_owned()));
-        }
-        match self.read_reply() {
-            Reply::Array(results) => results,
-            other => panic!("EXEC 回复数组：{other:?}"),
-        }
-    }
-
-    fn read_line(&mut self) -> String {
-        let mut line = String::new();
-        self.reader.read_line(&mut line).expect("读取回复");
-        assert!(line.ends_with("\r\n"), "回复行不完整：{line:?}");
-        line.truncate(line.len() - 2);
-        line
-    }
-
-    fn read_reply(&mut self) -> Reply {
-        let line = self.read_line();
-        let (kind, rest) = line.split_at(1);
-        let number = || rest.parse::<i64>().expect("回复里的数字");
-        match kind {
-            "+" => Reply::Simple(rest.to_owned()),
-            "-" => Reply::Error(rest.to_owned()),
-            ":" => Reply::Integer(number()),
-            "_" => Reply::Null,
-            "$" => {
-                let mut bulk = vec![0; number() as usize + 2];
-                self.reader.read_exact(&mut bulk).expect("读取字符串");
-                bulk.truncate(bulk.len() - 2);
-                Reply::Bulk(bulk)
-            }
-            "*" => Reply::Array((0..number()).map(|_| self.read_reply()).collect()),
-            "%" => Reply::Map(
-                (0..number())
-                    .map(|_| (self.read_reply(), self.read_reply()))
-                    .collect(),
-            ),
-            _ => panic!("无法识别的回复：{line:?}"),
-        }
-    }
-
-    /// 至多等 `wait`，取已经到达、还没读走的字节。
-    fn peek(&mut self, wait: Duration) -> io::Result<Vec<u8>> {
-        self.reader
-            .get_ref()
-            .set_read_timeout(Some(wait))
-            .expect("设置读超时");
-        let arrived = self.reader.fill_buf().map(<[u8]>::to_vec);
-        self.reader
-            .get_ref()
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .expect("恢复读超时");
-        arrived
-    }
-
-    fn expect_silence(&mut self) {
-        let outcome = self.peek(Duration::from_millis(150));
-        assert!(outcome.is_err(), "本该还在阻塞，却收到了 {outcome:?}");
-    }
-
-    fn close_writes(&mut self) {
-        self.writer.shutdown(Shutdown::Write).expect("关闭写方向");
-    }
-
-    fn read_until_closed(&mut self) -> Vec<u8> {
-        let mut received = Vec::new();
-        self.reader
-            .read_to_end(&mut received)
-            .expect("读到连接关闭");
-        received
-    }
-}
-
-fn ok() -> Reply {
-    Reply::Simple("OK".to_owned())
-}
-
-fn encode(commands: &[&[&str]]) -> Vec<u8> {
-    let mut wire = Vec::new();
-    for arguments in commands {
-        common::encode_request(&mut wire, arguments);
-    }
-    wire
 }
 
 /// 未处理输入的上限容得下几个 provided buffer，却远小于测试里的整条流水线。
@@ -311,7 +65,7 @@ fn throttling_limits() -> ConnectionLimits {
 
 #[test]
 fn a_handoff_crosses_cores_and_replies_once() {
-    let list = key_on(1, "handoff");
+    let list = key_on(CORES, 1, "handoff");
     let mut waiter = Client::connect_on(0);
     waiter.send(&["BLPOP", &list, "0"]);
     waiter.expect_silence();
@@ -319,13 +73,13 @@ fn a_handoff_crosses_cores_and_replies_once() {
     let mut pusher = Client::connect_on(2);
     pusher.expect_reply_to(&["RPUSH", &list, "x"], Reply::Integer(1));
     waiter.expect(Reply::popped(&list, "x"));
-    waiter.expect_reply_to(&["PING"], Reply::Simple("PONG".to_owned()));
+    waiter.expect_reply_to(&["PING"], Reply::simple("PONG"));
     pusher.expect_reply_to(&["LPOP", &list], Reply::Null);
 }
 
 #[test]
 fn blocking_order_holds_for_clients_on_different_cores() {
-    let list = key_on(1, "fairness");
+    let list = key_on(CORES, 1, "fairness");
     let mut waiters = Vec::new();
     // 等待者的连接依次落在别的核与 shard 所在的核上，阻塞先后就是入队的先后。
     for core in [0, 2, 1, 3] {
@@ -344,7 +98,7 @@ fn blocking_order_holds_for_clients_on_different_cores() {
 
 #[test]
 fn a_remote_blocking_pop_times_out_with_null() {
-    let list = key_on(3, "timeout");
+    let list = key_on(CORES, 3, "timeout");
     let mut waiter = Client::connect_on(0);
     let started = Instant::now();
     waiter.expect_reply_to(&["BLPOP", &list, "0.2"], Reply::Null);
@@ -371,7 +125,7 @@ impl Random {
 fn timeouts_racing_pushes_reply_exactly_once_and_conserve_elements() {
     const WAITERS: usize = 64;
     const PUSHERS: usize = 4;
-    let list = Arc::new(key_on(2, "race"));
+    let list = Arc::new(key_on(CORES, 2, "race"));
     let stop = Arc::new(AtomicBool::new(false));
 
     let waiters: Vec<_> = (0..WAITERS)
@@ -395,7 +149,7 @@ fn timeouts_racing_pushes_reply_exactly_once_and_conserve_elements() {
                     }
                 }
                 // 每个 BLPOP 恰好一个回复：最后一个回复之后紧接着就是这条 PONG。
-                client.expect_reply_to(&["PING"], Reply::Simple("PONG".to_owned()));
+                client.expect_reply_to(&["PING"], Reply::simple("PONG"));
                 popped
             })
         })
@@ -447,7 +201,7 @@ fn timeouts_racing_pushes_reply_exactly_once_and_conserve_elements() {
 
 #[test]
 fn a_disconnected_client_on_another_core_leaves_the_queue() {
-    let list = key_on(1, "disconnected");
+    let list = key_on(CORES, 1, "disconnected");
     let mut disconnected = Client::connect_on(0);
     disconnected.send(&["BLPOP", &list, "0"]);
     disconnected.expect_silence();
@@ -476,7 +230,7 @@ fn a_deep_pipeline_of_local_tiny_responses_survives_many_yields() {
     });
 
     const COUNT: usize = 20_000;
-    let key = key_on(2, "tiny:absent");
+    let key = key_on(CORES, 2, "tiny:absent");
     let mut client = Client::connect_to_core(address, 2);
     let get: &[&str] = &["GET", &key];
     client.send_pipeline(&vec![get; COUNT]);
@@ -496,7 +250,7 @@ fn a_deep_pipeline_of_remote_units_is_throttled_instead_of_disconnected() {
     });
 
     const COUNT: usize = 20_000;
-    let key = key_on(1, "throttled:absent");
+    let key = key_on(CORES, 1, "throttled:absent");
     let mut client = Client::connect_to_core(address, 0);
     let get: &[&str] = &["GET", &key];
     client.send_pipeline(&vec![get; COUNT]);
@@ -516,7 +270,7 @@ fn a_deep_pipeline_of_remote_pops_that_find_elements_is_throttled_instead_of_dis
     });
 
     const COUNT: usize = 20_000;
-    let list = key_on(1, "throttled:list");
+    let list = key_on(CORES, 1, "throttled:list");
     let elements: Vec<String> = (0..COUNT).map(|index| index.to_string()).collect();
     let mut pusher = Client::connect_to(address);
     for batch in elements.chunks(1_000) {
@@ -526,9 +280,11 @@ fn a_deep_pipeline_of_remote_pops_that_find_elements_is_throttled_instead_of_dis
     }
 
     let mut client = Client::connect_to_core(address, 0);
-    let mut writer = client.writer.try_clone().expect("复制套接字");
-    let pop: &[&str] = &["BLPOP", &list, "0"];
-    let wire = encode(&vec![pop; COUNT]);
+    let mut writer = client.writer();
+    let mut wire = Vec::new();
+    for _ in 0..COUNT {
+        encode_request(&mut wire, &["BLPOP", &list, "0"]);
+    }
     let sending = thread::spawn(move || writer.write_all(&wire).expect("发送请求"));
     for element in &elements {
         client.expect(Reply::popped(&list, element));
@@ -538,9 +294,11 @@ fn a_deep_pipeline_of_remote_pops_that_find_elements_is_throttled_instead_of_dis
 
 #[test]
 fn multi_shard_commands_reply_in_call_order() {
-    let keys: Vec<String> = (0..CORES).map(|shard| key_on(shard, "multi")).collect();
+    let keys: Vec<String> = (0..CORES)
+        .map(|shard| key_on(CORES, shard, "multi"))
+        .collect();
     let [k0, k1, k2, k3] = [&keys[0], &keys[1], &keys[2], &keys[3]].map(String::as_str);
-    let missing = key_on(1, "multi:missing");
+    let missing = key_on(CORES, 1, "multi:missing");
     let mut client = Client::connect();
 
     client.expect_reply_to(&["MSET", k0, "v0", k1, "v1", k2, "v2", k3, "v3"], ok());
@@ -644,7 +402,7 @@ fn write_of(value: &[u8]) -> (usize, usize) {
 fn multi_shard_sets_and_deletes_are_never_partially_visible() {
     // 写入者与读者各占两个核，其中一个有部分落在本核，另一个的部分全在远端。写入者交替 MSET 与
     // DEL，每个单元都整体写入或删除这两个键。
-    let keys = [key_on(1, "atomic:a"), key_on(2, "atomic:b")];
+    let keys = [key_on(CORES, 1, "atomic:a"), key_on(CORES, 2, "atomic:b")];
     let writers = [0, 1]
         .map(Client::connect_on)
         .into_iter()
@@ -691,7 +449,10 @@ fn single_shard_reads_see_a_multi_shard_write_as_a_whole() {
     // 写入者的核上有 `b`：锁点之后 `b` 先于 `a` 写入。读者在第三个核上，先读 `b` 再读 `a`，两条都是
     // 远端的单 shard 单元：读 `a` 时，写下所读 `b` 的 MSET 要么已经写入 `a`，要么还持有 `a` 上的
     // 登记，读排在它后面。
-    let keys = [key_on(1, "fastpath:a"), key_on(2, "fastpath:b")];
+    let keys = [
+        key_on(CORES, 1, "fastpath:a"),
+        key_on(CORES, 2, "fastpath:b"),
+    ];
     let [a, b] = [&keys[0], &keys[1]].map(String::as_str);
     let keys = &keys;
     let mut writer = Client::connect_on(2);
@@ -728,7 +489,9 @@ fn concurrent_multi_shard_writes_take_effect_in_one_order() {
     const ROUNDS: usize = 100;
     // 每个 shard 一个键，每个写入者都有一个部分落在本核：本核的部分最先到达，各 shard 上写入到达
     // 的次序因此互不相同。每轮各写入者同时发出一条 MSET。
-    let keys: Vec<String> = (0..CORES).map(|shard| key_on(shard, "ordered")).collect();
+    let keys: Vec<String> = (0..CORES)
+        .map(|shard| key_on(CORES, shard, "ordered"))
+        .collect();
     let mut writers = [1, 2, 3].map(Client::connect_on);
     let mut checker = Client::connect();
 
@@ -764,9 +527,9 @@ fn cross_shard_transactions_are_isolated_and_conserve_elements() {
     // 两个字符串与一个列表各在一个 shard 上。读者的事务带着 LPOP：只读的部分与含写的部分在同一个
     // 单元里。
     let (a, b, list) = (
-        key_on(1, "isolated:a"),
-        key_on(2, "isolated:b"),
-        key_on(3, "isolated:list"),
+        key_on(CORES, 1, "isolated:a"),
+        key_on(CORES, 2, "isolated:b"),
+        key_on(CORES, 3, "isolated:list"),
     );
     let writers: Vec<_> = [2, 3]
         .map(Client::connect_on)
@@ -847,7 +610,7 @@ fn cross_shard_transactions_are_isolated_and_conserve_elements() {
 
 #[test]
 fn a_half_closed_client_still_receives_replies_of_remote_units() {
-    let key = key_on(1, "halfclosed");
+    let key = key_on(CORES, 1, "halfclosed");
     Client::connect().expect_reply_to(&["SET", &key, "value"], ok());
 
     let mut client = Client::connect_on(0);
@@ -862,7 +625,7 @@ fn a_half_closed_client_still_receives_replies_of_remote_units() {
 
 #[test]
 fn a_half_close_cancels_a_remote_blocking_pop_and_drops_its_reply() {
-    let list = key_on(1, "halfclosedpop");
+    let list = key_on(CORES, 1, "halfclosedpop");
     let mut client = Client::connect_on(0);
     client.send_pipeline(&[&["BLPOP", &list, "0"], &["PING"]]);
     client.close_writes();

@@ -56,17 +56,6 @@ impl TcpStream {
         (completion.to_result().map(|sent| sent as usize), payload)
     }
 
-    pub async fn shutdown_writes(&self) -> io::Result<()> {
-        self.shutdown(libc::SHUT_WR).await
-    }
-
-    async fn shutdown(&self, how: libc::c_int) -> io::Result<()> {
-        let entry = opcode::Shutdown::new(file_descriptor(&self.socket), how).build();
-        // SAFETY: Shutdown 不引用任何用户内存；fd 由随操作保留的租约保持打开。
-        let (completion, _socket) = unsafe { uring::start_single_shot(entry, self.lease()) }.await;
-        completion.to_result().map(drop)
-    }
-
     pub(super) fn lease(&self) -> Rc<Socket> {
         Rc::clone(&self.socket)
     }

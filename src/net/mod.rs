@@ -13,6 +13,8 @@ mod acceptor;
 mod listener;
 mod receiver;
 mod stream;
+#[cfg(test)]
+mod tests;
 
 use std::os::fd::AsRawFd;
 

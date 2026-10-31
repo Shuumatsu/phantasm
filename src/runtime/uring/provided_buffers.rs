@@ -71,6 +71,7 @@ impl ProvidedBufferPool {
         self.index_mask + 1
     }
 
+    #[cfg(test)]
     pub(crate) fn leased_count(&self) -> usize {
         self.leased.used()
     }

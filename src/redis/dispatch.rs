@@ -136,10 +136,10 @@ mod tests {
     use std::task::{Context, Poll, Waker};
 
     use super::{Handled, PendingReply, Session, handle_request};
-    use crate::engine::Engine;
     use crate::engine::testing::Cores;
-    use crate::redis::testing::{Replies, encode_request};
-    use crate::redis::wire::RequestAssembler;
+    use crate::engine::{Engine, key_on};
+    use crate::redis::testing::Replies;
+    use crate::redis::wire::{RequestAssembler, encode_request};
     use crate::redis::{BlockingTimeout, Cancellation, ReplyFate, TransactionQueueLimits};
 
     struct Peer<'engine> {
@@ -442,7 +442,10 @@ mod tests {
     #[test]
     fn a_pending_mget_replies_when_its_handle_completes() {
         let cores = Cores::new(3);
-        let (one, two) = (cores.key_on(1, "one"), cores.key_on(2, "two"));
+        let (one, two) = (
+            key_on(cores.count(), 1, "one"),
+            key_on(cores.count(), 2, "two"),
+        );
         assert_eq!(
             Peer::new(cores.engine(1)).run(&format!("SET {one} 1")),
             b"+OK\r\n"
@@ -465,9 +468,9 @@ mod tests {
     fn a_cross_shard_exec_replies_in_queue_order() {
         let cores = Cores::new(2);
         let (local, remote, list) = (
-            cores.key_on(0, "local"),
-            cores.key_on(1, "remote"),
-            cores.key_on(1, "list"),
+            key_on(cores.count(), 0, "local"),
+            key_on(cores.count(), 1, "remote"),
+            key_on(cores.count(), 1, "list"),
         );
         let mut client = Peer::new(cores.engine(0));
         client.run("MULTI");

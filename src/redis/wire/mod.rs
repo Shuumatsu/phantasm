@@ -1,4 +1,5 @@
-//! 请求侧只接受 bulk string 数组；Redis 的 inline 命令按协议错误处理。
+//! RESP 的字节格式，两个方向都在这里：请求帧的装配与编码，回复的编码。请求只有 bulk string
+//! 数组一种形式；Redis 的 inline 命令按协议错误处理。
 
 mod assembler;
 mod error;
@@ -8,7 +9,7 @@ mod unprocessed;
 
 pub use assembler::RequestAssembler;
 pub use error::{AssemblyError, ProtocolError};
-pub use request::{MAX_BULK_LENGTH, RequestFrame};
+pub use request::{MAX_BULK_LENGTH, RequestFrame, encode_request};
 pub use response::{ErrorReply, ResponseEncoder};
 
 const CRLF: &[u8; 2] = b"\r\n";

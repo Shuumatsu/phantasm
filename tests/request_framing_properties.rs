@@ -1,9 +1,7 @@
-mod common;
-
 use std::convert::Infallible;
 use std::ops::ControlFlow;
 
-use phantasm::redis::wire::{MAX_BULK_LENGTH, RequestAssembler};
+use phantasm::redis::wire::{MAX_BULK_LENGTH, RequestAssembler, encode_request};
 use proptest::prelude::*;
 
 fn assemble_in_chunks(bytes: &[u8], chunk_sizes: &[usize]) -> Result<Vec<Vec<Vec<u8>>>, String> {
@@ -44,7 +42,7 @@ proptest! {
     ) {
         let mut wire = Vec::new();
         for command in &commands {
-            common::encode_request(&mut wire, command);
+            encode_request(&mut wire, command);
         }
 
         let assembled = assemble_in_chunks(&wire, &chunk_sizes)
@@ -65,7 +63,7 @@ proptest! {
     ) {
         let mut wire = Vec::new();
         for command in &commands {
-            common::encode_request(&mut wire, command);
+            encode_request(&mut wire, command);
         }
 
         // 7 字节一块：每个 bulk 体都跨越几十次喂入，跳过 bulk 体的进度在调用之间延续。
@@ -88,7 +86,7 @@ proptest! {
         corruption_byte in any::<u8>(),
     ) {
         let mut wire = Vec::new();
-        common::encode_request(&mut wire, &command);
+        encode_request(&mut wire, &command);
         if !wire.is_empty() {
             let index = corruption_at.index(wire.len());
             wire[index] = corruption_byte;

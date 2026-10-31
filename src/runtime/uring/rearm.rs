@@ -73,7 +73,7 @@ mod tests {
 
     use super::{Arm, RearmingMultiShot};
     use crate::runtime::EventLoop;
-    use crate::runtime::uring::testing::spin_until;
+    use crate::runtime::testing::spin_until;
     use crate::runtime::uring::{
         IoUringConfig, MultiShot, PROVIDED_BUFFER_GROUP, ResultKind, leased_provided_buffer_count,
         start_multi_shot, tracked_operation_count,
@@ -152,7 +152,7 @@ mod tests {
                 // 一块 buffer 一字节：第二个事件触发取消，或者第三个字节取不到 buffer。
                 assert_eq!(peer.send(&[1, 2, 3]).unwrap(), 3);
                 let mut received = vec![next_byte(&mut receiving).await];
-                spin_until(1000, || tracked_operation_count() == 0).await;
+                spin_until(|| tracked_operation_count() == 0).await;
 
                 for _ in 0..leased_provided_buffer_count() {
                     received.push(next_byte(&mut receiving).await);

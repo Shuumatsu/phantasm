@@ -17,9 +17,8 @@ pub(crate) use super::observe::{Event, EventKind, Recorder};
 use super::site::ManualClock;
 pub(crate) use super::site::{MessageKind, Observed};
 use super::vocabulary::operation::{BorrowedOperation, Operation};
-pub(crate) use super::vocabulary::routing::key_on;
 pub(crate) use super::vocabulary::unit_address::UnitTag;
-use super::{Elements, Engine, Handle, Message, Outcomes, Submitted, Unit, WrongType};
+use super::{Elements, Engine, Handle, Message, Outcomes, Submitted, Unit, WrongType, key_on};
 use crate::runtime::cores::CoreId;
 use crate::runtime::mailbox::SimulatedNetwork;
 use crate::runtime::testing::Flag;
@@ -113,11 +112,6 @@ impl Cores {
         }
     }
 
-    /// 落在 `shard` 号 shard 上的键，见 [`key_on`]。
-    pub(crate) fn key_on(&self, shard: usize, name: &str) -> String {
-        key_on(self.count(), shard, name)
-    }
-
     /// 网络上没有消息，每个核的队列为空，也没有待定单元、等待者与登记。
     pub(crate) fn are_quiescent(&self) -> bool {
         self.network.is_empty() && self.engines.iter().all(Engine::is_quiescent)
@@ -185,7 +179,7 @@ impl Reentry {
 
     /// 重入 `cores` 的 `core` 号核：探测的键落在这个核上，单元当场完成。
     pub(in crate::engine) fn core(cores: &Rc<Cores>, core: usize) -> Self {
-        let key = cores.key_on(core, "probe");
+        let key = key_on(cores.count(), core, "probe");
         let cores = Rc::clone(cores);
         Self::install(move || assert_eq!(get(cores.engine(core), key.as_bytes()), None))
     }

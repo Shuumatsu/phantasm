@@ -15,12 +15,12 @@
 
 pub mod config;
 pub mod engine;
-pub mod net;
 pub mod redis;
 pub mod runtime;
 pub mod server;
 pub mod vll;
 
+mod net;
 mod slots;
 
 #[cfg(test)]

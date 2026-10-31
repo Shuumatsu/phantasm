@@ -1,9 +1,9 @@
-mod common;
-
 use std::convert::Infallible;
 use std::ops::ControlFlow;
 
-use phantasm::redis::wire::{AssemblyError, MAX_BULK_LENGTH, RequestAssembler, RequestFrame};
+use phantasm::redis::wire::{
+    AssemblyError, MAX_BULK_LENGTH, RequestAssembler, RequestFrame, encode_request,
+};
 
 const CONTINUE: ControlFlow<Infallible> = ControlFlow::Continue(());
 const STOP: ControlFlow<()> = ControlFlow::Break(());
@@ -45,7 +45,7 @@ fn fed_frame_names(assembler: &mut RequestAssembler, chunk: &[u8]) -> Vec<Vec<u8
 #[track_caller]
 fn assert_at_frame_boundary(assembler: &mut RequestAssembler) {
     let mut ping = Vec::new();
-    common::encode_request(&mut ping, &["PING"]);
+    encode_request(&mut ping, &["PING"]);
     assert_eq!(
         fed_frame_names(assembler, &ping),
         [b"PING".to_vec()],
@@ -56,8 +56,8 @@ fn assert_at_frame_boundary(assembler: &mut RequestAssembler) {
 #[test]
 fn every_split_point_yields_the_same_frames() {
     let mut wire = Vec::new();
-    common::encode_request(&mut wire, &["SET", "key", "value"]);
-    common::encode_request(&mut wire, &["GET", "key"]);
+    encode_request(&mut wire, &["SET", "key", "value"]);
+    encode_request(&mut wire, &["GET", "key"]);
     let expected = assemble(&[&wire]).unwrap();
 
     for split_at in 0..=wire.len() {
@@ -73,9 +73,9 @@ fn every_split_point_yields_the_same_frames() {
 #[test]
 fn pause_retains_unconsumed_bytes_for_the_next_call() {
     let mut wire = Vec::new();
-    common::encode_request(&mut wire, &["PING"]);
-    common::encode_request(&mut wire, &["GET", "a"]);
-    common::encode_request(&mut wire, &["GET", "b"]);
+    encode_request(&mut wire, &["PING"]);
+    encode_request(&mut wire, &["GET", "a"]);
+    encode_request(&mut wire, &["GET", "b"]);
 
     let mut assembler = assembler();
     let mut seen = Vec::new();
@@ -97,10 +97,10 @@ fn pause_retains_unconsumed_bytes_for_the_next_call() {
 #[test]
 fn stashed_bytes_wait_behind_the_paused_frame() {
     let mut wire = Vec::new();
-    common::encode_request(&mut wire, &["BLPOP", "list", "0"]);
-    common::encode_request(&mut wire, &["GET", "a"]);
+    encode_request(&mut wire, &["BLPOP", "list", "0"]);
+    encode_request(&mut wire, &["GET", "a"]);
     let mut arriving = Vec::new();
-    common::encode_request(&mut arriving, &["PING"]);
+    encode_request(&mut arriving, &["PING"]);
 
     let mut assembler = assembler();
     let mut seen = Vec::new();
@@ -137,7 +137,7 @@ fn stashing_counts_against_the_input_buffer_limit() {
 fn processed_bytes_do_not_accumulate() {
     // 每帧都被切开，走拼接路径；上限只容得下两帧，处理过的字节不释放就会触顶。
     let mut frame = Vec::new();
-    common::encode_request(&mut frame, &["SET", "key", "value"]);
+    encode_request(&mut frame, &["SET", "key", "value"]);
     let stream = frame.repeat(1000);
     let mut assembler = RequestAssembler::new(2 * frame.len());
 
@@ -151,7 +151,7 @@ fn processed_bytes_do_not_accumulate() {
 #[test]
 fn rejects_requests_beyond_the_input_buffer_limit() {
     let mut wire = Vec::new();
-    common::encode_request(&mut wire, &["SET", "k", &"x".repeat(100)]);
+    encode_request(&mut wire, &["SET", "k", &"x".repeat(100)]);
     let mut assembler = RequestAssembler::new(64);
 
     let error = wire

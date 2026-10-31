@@ -166,9 +166,10 @@ mod tests {
     use std::task::{Context, Poll, Waker};
 
     use super::{Processed, Sequencer};
-    use crate::engine::Engine;
     use crate::engine::testing::{Cores, push};
-    use crate::redis::testing::{Replies, encode_request};
+    use crate::engine::{Engine, key_on};
+    use crate::redis::testing::Replies;
+    use crate::redis::wire::encode_request;
     use crate::redis::{BlockingTimeout, Cancellation, ReplyFate, TransactionQueueLimits};
 
     /// 一条连接的序列器与它收到的回复。
@@ -294,7 +295,10 @@ mod tests {
     #[test]
     fn a_unit_pending_after_half_close_is_cancelled_at_once() {
         let cores = Cores::new(2);
-        let (remote, list) = (cores.key_on(1, "remote"), cores.key_on(0, "list"));
+        let (remote, list) = (
+            key_on(cores.count(), 1, "remote"),
+            key_on(cores.count(), 0, "list"),
+        );
         let mut client = Client::new(cores.engine(0));
         assert_eq!(
             client.feed(&[format!("GET {remote}").as_str()]),
@@ -367,7 +371,7 @@ mod tests {
     #[test]
     fn a_remote_blocking_pop_that_pops_first_replies_to_a_half_closed_peer() {
         let cores = Cores::new(2);
-        let list = cores.key_on(1, "list");
+        let list = key_on(cores.count(), 1, "list");
         push(cores.engine(1), list.as_bytes(), &[b"x"]);
         let mut client = Client::new(cores.engine(0));
         assert_eq!(

@@ -5,15 +5,15 @@ use std::future::Future;
 use std::pin::pin;
 use std::task::{Context, Waker};
 
-use crate::engine::Elements;
 use crate::engine::testing::{
     Cores, MessageKind, blocking_pop, completed, pending, popped, set_operation, unit_of,
 };
 use crate::engine::vocabulary::operation::Operation;
+use crate::engine::{Elements, key_on};
 
 /// 两个核：单元由 0 号核协调，键落在 1 号 shard 上。
 fn remote_list(cores: &Cores) -> String {
-    cores.key_on(1, "list")
+    key_on(cores.count(), 1, "list")
 }
 
 /// 三个核，扫描任务以 `sweeper` 等待 0 号核需要扫描时，在 0 号核上依次：
@@ -31,11 +31,14 @@ fn sweep_around_a_queued_blocking_pop(
 ) {
     let engine = cores.engine(0);
     let (read, held, behind) = (
-        cores.key_on(0, "read"),
-        cores.key_on(0, "held"),
-        cores.key_on(0, "behind"),
+        key_on(cores.count(), 0, "read"),
+        key_on(cores.count(), 0, "held"),
+        key_on(cores.count(), 0, "behind"),
     );
-    let (near, far) = (cores.key_on(1, "near"), cores.key_on(2, "far"));
+    let (near, far) = (
+        key_on(cores.count(), 1, "near"),
+        key_on(cores.count(), 2, "far"),
+    );
     let mut read_only = pending(engine.submit(unit_of(&[
         Operation::Get {
             key: read.as_bytes(),
@@ -106,7 +109,7 @@ mod local_unit {
 
     use crate::engine::testing::{Cores, blocking_pop, flagged, get, poll, popped, ready, unit_of};
     use crate::engine::vocabulary::operation::Operation;
-    use crate::engine::{Elements, Engine};
+    use crate::engine::{Elements, Engine, key_on};
 
     #[test]
     fn a_unit_pops_its_own_push_before_waiters_do() {
@@ -207,7 +210,10 @@ mod local_unit {
     fn a_unit_with_every_key_local_sends_nothing(#[case] count: usize) {
         let cores = Cores::new(count);
         let engine = cores.engine(0);
-        let (key, list) = (cores.key_on(0, "key"), cores.key_on(0, "list"));
+        let (key, list) = (
+            key_on(cores.count(), 0, "key"),
+            key_on(cores.count(), 0, "list"),
+        );
         let unit = unit_of(&[
             Operation::Set {
                 key: key.as_bytes(),
@@ -223,7 +229,7 @@ mod local_unit {
         assert_eq!(outcomes.pushed(), Ok(1));
         drop(outcomes);
 
-        let mut waiter = blocking_pop(engine, cores.key_on(0, "empty").as_bytes());
+        let mut waiter = blocking_pop(engine, key_on(cores.count(), 0, "empty").as_bytes());
         waiter.cancel_wait();
         assert_eq!(popped(&mut waiter), None);
         assert!(cores.network().is_empty(), "键都在本核的单元不发消息");
@@ -354,6 +360,7 @@ mod local_blocking_pop {
 mod unit_across_shards {
     use std::task::{Poll, Waker};
 
+    use crate::engine::key_on;
     use crate::engine::testing::{
         Cores, EventKind, MessageKind, Recorder, flagged, get, pending, poll, ready, unit_of,
     };
@@ -362,7 +369,7 @@ mod unit_across_shards {
     #[test]
     fn a_remote_unit_completes_when_its_executed_report_arrives() {
         let cores = Cores::new(2);
-        let key = cores.key_on(1, "key");
+        let key = key_on(cores.count(), 1, "key");
         let unit = unit_of(&[Operation::Set {
             key: key.as_bytes(),
             value: b"value",
@@ -399,11 +406,11 @@ mod unit_across_shards {
                 .collect()
         };
         let keys = [
-            cores.key_on(1, "a"),
-            cores.key_on(2, "b"),
-            cores.key_on(1, "c"),
-            cores.key_on(0, "d"),
-            cores.key_on(2, "e"),
+            key_on(cores.count(), 1, "a"),
+            key_on(cores.count(), 2, "b"),
+            key_on(cores.count(), 1, "c"),
+            key_on(cores.count(), 0, "d"),
+            key_on(cores.count(), 2, "e"),
         ];
         let operations: Vec<_> = keys
             .iter()
@@ -457,7 +464,9 @@ mod unit_across_shards {
     #[test]
     fn a_unit_across_shards_reassembles_outcomes_in_call_order() {
         let cores = Cores::new(3);
-        let keys: Vec<String> = (0..3).map(|shard| cores.key_on(shard, "key")).collect();
+        let keys: Vec<String> = (0..3)
+            .map(|shard| key_on(cores.count(), shard, "key"))
+            .collect();
         for (shard, key) in keys.iter().enumerate() {
             let unit = unit_of(&[Operation::Set {
                 key: key.as_bytes(),
@@ -511,11 +520,11 @@ mod remote_blocking_pop {
     use std::task::{Poll, Waker};
 
     use super::remote_list;
-    use crate::engine::Elements;
     use crate::engine::testing::{
         Cores, MessageKind, blocking_pop, flagged, pending, poll, pop, popped, push, unit_of,
     };
     use crate::engine::vocabulary::operation::Operation;
+    use crate::engine::{Elements, key_on};
 
     #[test]
     fn a_remote_blocking_pop_pops_on_the_shard_when_the_list_has_elements() {
@@ -541,7 +550,10 @@ mod remote_blocking_pop {
     #[test]
     fn a_remote_blocking_pop_is_a_waiter_once_it_is_enqueued() {
         let cores = Cores::new(2);
-        let local = blocking_pop(cores.engine(0), cores.key_on(0, "local").as_bytes());
+        let local = blocking_pop(
+            cores.engine(0),
+            key_on(cores.count(), 0, "local").as_bytes(),
+        );
         assert!(local.is_waiter(), "本核的阻塞弹出当场入队等待者");
 
         let list = remote_list(&cores);
@@ -768,7 +780,7 @@ mod admission {
         Cores, MessageKind, completed, flagged, get, pending, pop, ready, set_operation, unit_of,
     };
     use crate::engine::vocabulary::operation::Operation;
-    use crate::engine::{Elements, Engine, Handle};
+    use crate::engine::{Elements, Engine, Handle, key_on};
     use crate::runtime::testing::Flag;
 
     #[test]
@@ -776,9 +788,9 @@ mod admission {
         let cores = Cores::new(2);
         let engine = cores.engine(0);
         let (locked, free, remote) = (
-            cores.key_on(0, "locked"),
-            cores.key_on(0, "free"),
-            cores.key_on(1, "remote"),
+            key_on(cores.count(), 0, "locked"),
+            key_on(cores.count(), 0, "free"),
+            key_on(cores.count(), 1, "remote"),
         );
         let mut across = pending(engine.submit(unit_of(&[
             set_operation(&locked, b"across"),
@@ -822,7 +834,10 @@ mod admission {
     #[test]
     fn a_remote_single_shard_unit_queues_behind_a_part_and_runs_when_the_part_departs() {
         let cores = Cores::new(2);
-        let (local, remote) = (cores.key_on(0, "local"), cores.key_on(1, "remote"));
+        let (local, remote) = (
+            key_on(cores.count(), 0, "local"),
+            key_on(cores.count(), 1, "remote"),
+        );
         let mut across = pending(cores.engine(0).submit(unit_of(&[
             set_operation(&local, b"across"),
             set_operation(&remote, b"across"),
@@ -867,7 +882,10 @@ mod admission {
         const ELEMENTS: [&[u8]; 3] = [b"1", b"2", b"3"];
         let cores = Cores::new(2);
         let engine = cores.engine(0);
-        let (list, remote) = (cores.key_on(0, "list"), cores.key_on(1, "remote"));
+        let (list, remote) = (
+            key_on(cores.count(), 0, "list"),
+            key_on(cores.count(), 1, "remote"),
+        );
         let mut across = pending(engine.submit(unit_of(&[
             Operation::PushBack {
                 key: list.as_bytes(),
@@ -907,8 +925,14 @@ mod admission {
     fn a_sweep_grants_a_queued_registration_that_a_departure_behind_the_head_unblocked() {
         let cores = Cores::new(3);
         let engine = cores.engine(0);
-        let (head, behind) = (cores.key_on(0, "head"), cores.key_on(0, "behind"));
-        let (far, near) = (cores.key_on(2, "far"), cores.key_on(1, "near"));
+        let (head, behind) = (
+            key_on(cores.count(), 0, "head"),
+            key_on(cores.count(), 0, "behind"),
+        );
+        let (far, near) = (
+            key_on(cores.count(), 2, "far"),
+            key_on(cores.count(), 1, "near"),
+        );
         // 队首单元的远端部分在 2 号 shard 上：测试推迟它的锁点，它的登记一直留在队首。
         let mut first = pending(engine.submit(unit_of(&[
             set_operation(&head, b"first"),
@@ -996,17 +1020,20 @@ mod admission {
 
 /// 锁点：各部分都获得授予之后，只读的部分离开，含写的部分执行、收尾、离开。
 mod lock_point {
-    use crate::engine::Elements;
     use crate::engine::testing::{
         Cores, Event, EventKind, MessageKind, Recorder, blocking_pop, completed, flagged, pending,
         popped, push, unit_of,
     };
     use crate::engine::vocabulary::operation::Operation;
+    use crate::engine::{Elements, key_on};
 
     #[test]
     fn a_read_only_unit_settles_after_one_round_trip_before_its_departs_arrive() {
         let cores = Cores::new(2);
-        let (local, remote) = (cores.key_on(0, "local"), cores.key_on(1, "remote"));
+        let (local, remote) = (
+            key_on(cores.count(), 0, "local"),
+            key_on(cores.count(), 1, "remote"),
+        );
         push(cores.engine(1), remote.as_bytes(), &[b"x"]);
         let mut handle = pending(cores.engine(0).submit(unit_of(&[
             Operation::Get {
@@ -1038,7 +1065,10 @@ mod lock_point {
     fn a_proceeding_part_hands_off_to_a_waiter_before_its_executed_and_before_departing() {
         let cores = Cores::new(2);
         let recorder = Recorder::install();
-        let (list, local) = (cores.key_on(1, "list"), cores.key_on(0, "local"));
+        let (list, local) = (
+            key_on(cores.count(), 1, "list"),
+            key_on(cores.count(), 0, "local"),
+        );
         let mut waiter = blocking_pop(cores.engine(0), list.as_bytes());
         cores.settle();
         assert!(waiter.is_waiter());
@@ -1102,6 +1132,7 @@ mod lock_point {
 
 /// 拒绝与新一轮：排序键乱序到达，遇到排序键更大、已授予并且冲突的登记时遭到拒绝。
 mod rounds {
+    use crate::engine::key_on;
     use crate::engine::testing::{
         Cores, MessageKind, completed, get, pending, set_operation, unit_of,
     };
@@ -1109,8 +1140,8 @@ mod rounds {
     #[test]
     fn a_rejected_unit_readmits_its_queued_part_and_drops_the_superseded_grant() {
         let cores = Cores::new(3);
-        let (x, y) = (cores.key_on(1, "x"), cores.key_on(2, "y"));
-        let (w, u) = (cores.key_on(0, "w"), cores.key_on(0, "u"));
+        let (x, y) = (key_on(cores.count(), 1, "x"), key_on(cores.count(), 2, "y"));
+        let (w, u) = (key_on(cores.count(), 0, "w"), key_on(cores.count(), 0, "u"));
         // 1 号核的时钟领先：B 的排序键大于 A，却先在 1 号 shard 上获得授予。
         cores.clock(1).set(1_000);
         let mut c = pending(
@@ -1182,8 +1213,8 @@ mod rounds {
     #[test]
     fn an_outdated_rejection_from_a_later_key_starts_another_round() {
         let cores = Cores::new(3);
-        let (x, y) = (cores.key_on(1, "x"), cores.key_on(2, "y"));
-        let (b0, d0) = (cores.key_on(0, "b"), cores.key_on(0, "d"));
+        let (x, y) = (key_on(cores.count(), 1, "x"), key_on(cores.count(), 2, "y"));
+        let (b0, d0) = (key_on(cores.count(), 0, "b"), key_on(cores.count(), 0, "d"));
         // B 与 D 先在自己的核上获得授予，排序键都大于随后提交的 A，D 的更大。
         cores.clock(1).set(1_000);
         cores.clock(2).set(2_000);
@@ -1250,9 +1281,9 @@ mod rounds {
     fn a_readmit_lets_single_shard_units_queued_behind_the_part_leave_first() {
         let cores = Cores::new(3);
         let (x, y, z) = (
-            cores.key_on(1, "x"),
-            cores.key_on(2, "y"),
-            cores.key_on(0, "z"),
+            key_on(cores.count(), 1, "x"),
+            key_on(cores.count(), 2, "y"),
+            key_on(cores.count(), 0, "z"),
         );
         cores.clock(2).set(1_000);
         let mut b = pending(
@@ -1306,11 +1337,11 @@ mod rounds {
 
 /// 等准入的阻塞弹出：键在本核、与在途的登记冲突时也交给协调者，授予时才弹出或入队等待者。
 mod admitted_blocking_pop {
-    use crate::engine::Elements;
     use crate::engine::testing::{
         Cores, EventKind, Recorder, blocking_pop, completed, flagged, pending, popped, unit_of,
     };
     use crate::engine::vocabulary::operation::Operation;
+    use crate::engine::{Elements, key_on};
 
     /// 只记下阻塞弹出与取消在 shard 上的事件种类。
     fn waiting_events(recorder: &Recorder) -> Vec<&'static str> {
@@ -1335,7 +1366,10 @@ mod admitted_blocking_pop {
     fn a_deadline_while_waiting_for_admission_cancels_once_the_granted_pop_enqueues() {
         let cores = Cores::new(2);
         let recorder = Recorder::install();
-        let (list, remote) = (cores.key_on(0, "list"), cores.key_on(1, "remote"));
+        let (list, remote) = (
+            key_on(cores.count(), 0, "list"),
+            key_on(cores.count(), 1, "remote"),
+        );
         let mut across = pending(cores.engine(0).submit(unit_of(&[
             Operation::Delete {
                 key: list.as_bytes(),
@@ -1371,7 +1405,10 @@ mod admitted_blocking_pop {
     fn a_granted_pop_that_finds_an_element_wins_over_the_cancel_intent() {
         let cores = Cores::new(2);
         let recorder = Recorder::install();
-        let (list, remote) = (cores.key_on(0, "list"), cores.key_on(1, "remote"));
+        let (list, remote) = (
+            key_on(cores.count(), 0, "list"),
+            key_on(cores.count(), 1, "remote"),
+        );
         let mut across = pending(cores.engine(0).submit(unit_of(&[
             Operation::PushBack {
                 key: list.as_bytes(),
@@ -1404,7 +1441,10 @@ mod admitted_blocking_pop {
     fn a_local_cancel_overtaken_by_a_handoff_misses_and_the_element_stays_with_the_waiter() {
         let cores = Cores::new(2);
         let recorder = Recorder::install();
-        let (list, remote) = (cores.key_on(0, "list"), cores.key_on(1, "remote"));
+        let (list, remote) = (
+            key_on(cores.count(), 0, "list"),
+            key_on(cores.count(), 1, "remote"),
+        );
         let mut across = pending(cores.engine(0).submit(unit_of(&[
             Operation::Delete {
                 key: list.as_bytes(),
@@ -1445,6 +1485,7 @@ mod admitted_blocking_pop {
 /// 句柄在完成之前析构：待定单元在每个阶段脱离句柄，待回复到齐时回收。
 mod abandon {
     use super::remote_list;
+    use crate::engine::key_on;
     use crate::engine::testing::{
         Cores, MessageKind, blocking_pop, get, pending, pop, push, unit_of,
     };
@@ -1453,7 +1494,7 @@ mod abandon {
     #[test]
     fn while_admitting_with_parts_outstanding() {
         let cores = Cores::new(3);
-        let keys = [0, 1, 2].map(|shard| cores.key_on(shard, "key"));
+        let keys = [0, 1, 2].map(|shard| key_on(cores.count(), shard, "key"));
         let operations: Vec<_> = keys
             .iter()
             .map(|key| Operation::Set {
@@ -1531,7 +1572,7 @@ mod abandon {
         let cores = Cores::new(2);
         drop(blocking_pop(
             cores.engine(0),
-            cores.key_on(0, "list").as_bytes(),
+            key_on(cores.count(), 0, "list").as_bytes(),
         ));
         assert!(cores.are_quiescent(), "本核的等待者当场取消，不发消息");
     }
@@ -1581,7 +1622,7 @@ mod wakers {
         reentering, unit_of,
     };
     use crate::engine::vocabulary::operation::Operation;
-    use crate::engine::{Elements, Engine};
+    use crate::engine::{Elements, Engine, key_on};
 
     #[test]
     fn a_handoff_wakes_the_waiter_after_releasing_the_engine() {
@@ -1632,7 +1673,7 @@ mod wakers {
     fn an_executed_report_wakes_the_remote_unit_after_releasing_the_engine() {
         let cores = Rc::new(Cores::new(2));
         let reentry = Reentry::core(&cores, 0);
-        let key = cores.key_on(1, "key");
+        let key = key_on(cores.count(), 1, "key");
         let unit = unit_of(&[Operation::Get {
             key: key.as_bytes(),
         }]);
@@ -1681,7 +1722,10 @@ mod wakers {
     fn a_unit_across_shards_wakes_a_local_waiter_after_releasing_the_engine() {
         let cores = Rc::new(Cores::new(2));
         let reentry = Reentry::core(&cores, 0);
-        let (list, remote) = (cores.key_on(0, "list"), cores.key_on(1, "key"));
+        let (list, remote) = (
+            key_on(cores.count(), 0, "list"),
+            key_on(cores.count(), 1, "key"),
+        );
         let mut waiter = blocking_pop(cores.engine(0), list.as_bytes());
         assert!(poll(&mut waiter, &reentering()).is_pending());
 
@@ -1770,7 +1814,10 @@ mod wakers {
     fn a_cascade_wakes_a_queued_local_unit_after_releasing_the_engine() {
         let cores = Rc::new(Cores::new(2));
         let reentry = Reentry::core(&cores, 0);
-        let (locked, remote) = (cores.key_on(0, "locked"), cores.key_on(1, "remote"));
+        let (locked, remote) = (
+            key_on(cores.count(), 0, "locked"),
+            key_on(cores.count(), 1, "remote"),
+        );
         let mut across = pending(cores.engine(0).submit(unit_of(&[
             Operation::Set {
                 key: locked.as_bytes(),
@@ -1807,7 +1854,10 @@ mod wakers {
     fn a_read_only_unit_settled_at_the_lock_point_wakes_after_releasing_the_engine() {
         let cores = Rc::new(Cores::new(2));
         let reentry = Reentry::core(&cores, 0);
-        let (local, remote) = (cores.key_on(0, "local"), cores.key_on(1, "remote"));
+        let (local, remote) = (
+            key_on(cores.count(), 0, "local"),
+            key_on(cores.count(), 1, "remote"),
+        );
         let mut handle = pending(cores.engine(0).submit(unit_of(&[
             Operation::Get {
                 key: local.as_bytes(),
@@ -1851,6 +1901,7 @@ mod wakers {
 /// 记录器收下的事件：本核当场完成的单元没有待定单元，事件的单元为 `None`；协调者插入待定单元时
 /// 在本核记下 `Pending`，先于这个单元一切带地址的事件。模拟凭此从事件学到待定单元的地址。
 mod observe {
+    use crate::engine::key_on;
     use crate::engine::testing::{
         Cores, Event, EventKind, Recorder, blocking_pop, completed, pending, popped, push, ready,
         set_operation, unit_of,
@@ -1861,7 +1912,10 @@ mod observe {
         let cores = Cores::new(2);
         let engine = cores.engine(0);
         let recorder = Recorder::install();
-        let (key, list) = (cores.key_on(0, "key"), cores.key_on(0, "list"));
+        let (key, list) = (
+            key_on(cores.count(), 0, "key"),
+            key_on(cores.count(), 0, "list"),
+        );
 
         ready(engine.submit(unit_of(&[set_operation(&key, b"value")]))).stored();
         let events = recorder.take();
@@ -1893,9 +1947,9 @@ mod observe {
         let cores = Cores::new(2);
         let recorder = Recorder::install();
         let (list, local, remote) = (
-            cores.key_on(0, "list"),
-            cores.key_on(0, "local"),
-            cores.key_on(1, "remote"),
+            key_on(cores.count(), 0, "list"),
+            key_on(cores.count(), 0, "local"),
+            key_on(cores.count(), 1, "remote"),
         );
 
         let mut waiter = blocking_pop(cores.engine(0), list.as_bytes());

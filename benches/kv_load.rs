@@ -2,6 +2,9 @@
 //!
 //! 每条连接一个客户端线程，反复写入深度为 D 的流水线批次，再读回恰好 D 条响应。
 
+#[path = "../tests/common/mod.rs"]
+pub mod common;
+
 use std::env;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -11,10 +14,10 @@ use std::time::{Duration, Instant};
 
 use phantasm::config::ServerConfig;
 use phantasm::engine::shard_of;
-use phantasm::server::Server;
+use phantasm::redis::wire::encode_request;
 
 const KEY_COUNT: usize = 10_000;
-const VALUE: &[u8; 16] = b"0123456789abcdef";
+const VALUE: &str = "0123456789abcdef";
 const WARM_UP: Duration = Duration::from_millis(500);
 const MEASUREMENT: Duration = Duration::from_secs(3);
 const REPETITIONS: usize = 3;
@@ -63,23 +66,12 @@ impl Deployment {
         Ok(Self { cores, keys })
     }
 
-    fn server_config(self) -> ServerConfig {
-        ServerConfig {
-            listen_address: "127.0.0.1:0".parse().expect("字面量地址"),
-            cores: self.cores,
-            ..ServerConfig::default()
-        }
-    }
-
     /// 在后台线程上启动服务端，返回它的监听地址。
     fn start(self) -> SocketAddr {
-        let server = Server::bind(self.server_config()).expect("绑定监听端口");
-        let address = server.local_address();
-        thread::spawn(move || {
-            let Err(error) = server.run();
-            eprintln!("服务退出: {error}");
-        });
-        address
+        common::start_server(ServerConfig {
+            cores: self.cores,
+            ..ServerConfig::default()
+        })
     }
 
     /// `connection` 取键的范围。
@@ -127,8 +119,8 @@ impl Workload {
     fn encode(self, key: usize, wire: &mut Vec<u8>) {
         let key = key_name(key);
         match self {
-            Self::Set => encode_request(&[b"SET", key.as_bytes(), VALUE], wire),
-            Self::Get => encode_request(&[b"GET", key.as_bytes()], wire),
+            Self::Set => encode_request(wire, &["SET", &key, VALUE]),
+            Self::Get => encode_request(wire, &["GET", &key]),
         }
     }
 }
@@ -137,15 +129,6 @@ impl Workload {
 struct Shape {
     connections: usize,
     pipeline_depth: usize,
-}
-
-fn encode_request(arguments: &[&[u8]], wire: &mut Vec<u8>) {
-    wire.extend_from_slice(format!("*{}\r\n", arguments.len()).as_bytes());
-    for argument in arguments {
-        wire.extend_from_slice(format!("${}\r\n", argument.len()).as_bytes());
-        wire.extend_from_slice(argument);
-        wire.extend_from_slice(b"\r\n");
-    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -258,7 +241,7 @@ impl Connection {
     /// 以 `HELLO 3` 取本连接的客户端编号。
     fn client_id(&mut self) -> Result<u64, RoundTripError> {
         self.request.clear();
-        encode_request(&[b"HELLO", b"3"], &mut self.request);
+        encode_request(&mut self.request, &["HELLO", "3"]);
         self.socket.write_all(&self.request)?;
         let length = self.read_replies(1)?;
         client_id(&self.inbound[..length]).ok_or_else(|| ReplyError::MissingClientId.into())
