@@ -1,0 +1,28 @@
+[package]
+name = "phantasm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "每核一线程的 io_uring 异步 KV 服务器"
+
+[lib]
+name = "phantasm"
+path = "src/lib.rs"
+
+[[bin]]
+name = "phantasm"
+path = "src/main.rs"
+
+[dependencies]
+phantasm-core.workspace = true
+phantasm-cores.workspace = true
+phantasm-metrics.workspace = true
+phantasm-runtime.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true
+
+[build-dependencies]
+
+[dev-dependencies]
