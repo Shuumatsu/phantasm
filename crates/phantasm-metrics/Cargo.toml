@@ -1,0 +1,15 @@
+[package]
+name = "phantasm-metrics"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "跨核无锁的共享内存指标段：布局、写入端与只读快照读取器"
+
+[dependencies]
+phantasm-core.workspace = true
+phantasm-cores.workspace = true
+thiserror.workspace = true
+libc.workspace = true
+
+[lints]
+workspace = true
