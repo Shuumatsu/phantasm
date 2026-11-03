@@ -939,3 +939,260 @@ impl Drop for TempFileGuard {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use std::path::PathBuf;
+    use std::process::Command;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use phantasm_core::redis::CommandName;
+    use phantasm_cores::CoreId;
+
+    use super::{
+        COMMAND_COUNT, ClusterMetrics, CoreSample, Deployment, LAYOUT_VERSION,
+        MetricsDestinationError, ReadMetricsError, StagedMetrics, check_replaceable_destination,
+        read_metrics,
+    };
+
+    fn temp_metrics_path(label: &str) -> PathBuf {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "phantasm-metrics-test-{}-{label}-{id}.shm",
+            std::process::id()
+        ))
+    }
+
+    fn deployment(cores: usize, listen_port: u16) -> Deployment {
+        Deployment {
+            cores,
+            listen_port,
+            provided_buffers_per_core: 1024,
+            provided_buffer_size_bytes: 4096,
+            vll_bucket_bits: 16,
+            max_connections: 65_536,
+            output_high_watermark_bytes: 256 * 1024 * 1024,
+        }
+    }
+
+    fn sample(seed: u64) -> CoreSample {
+        let mut commands_total = [0; COMMAND_COUNT];
+        commands_total[CommandName::Get.index()] = seed * 10;
+        commands_total[CommandName::Set.index()] = seed * 5;
+        CoreSample {
+            updated_elapsed_nanos: seed * 1_000_000,
+            connected_clients: seed,
+            connections_accepted_total: seed * 2,
+            output_buffer_bytes: seed * 64,
+            shard_keys: seed * 3,
+            blocked_clients: 1,
+            units_local_fast_total: seed * 100,
+            units_local_contended_total: seed * 4,
+            units_remote_single_shard_total: seed * 6,
+            units_multi_shard_total: seed * 2,
+            pending_units: 2,
+            vll_in_flight: 2,
+            vll_queued: 1,
+            vll_admitted_granted_total: seed * 7,
+            vll_admitted_queued_total: seed * 3,
+            vll_anchored_total: seed,
+            vll_advanced_total: seed,
+            vll_realignments_total: seed,
+            vll_sweeps_total: seed * 2,
+            vll_sweep_scanned_total: seed * 9,
+            vll_sweep_granted_total: seed,
+            vll_sweep_budget_exhausted_total: 1,
+            vll_sweep_max_scanned: 5,
+            mailbox_inbound_depth: seed,
+            mailbox_outbound_segments: seed * 2,
+            provided_buffers_leased: seed * 2,
+            provided_buffers_enobufs_total: seed,
+            event_loop_rounds_total: seed * 50,
+            event_loop_busy_nanos_total: seed * 400_000,
+            event_loop_max_round_nanos: seed * 25_000,
+            commands_rejected_total: seed,
+            wrongtype_errors_total: 2,
+            commands_total,
+        }
+    }
+
+    fn exited_pid() -> u32 {
+        let mut child = Command::new("true").spawn().expect("启动短命子进程");
+        let pid = child.id();
+        let _ = child.wait();
+        pid
+    }
+
+    #[test]
+    fn shared_file_round_trips_and_atomic_replace_preserves_existing_mapping() {
+        let path = temp_metrics_path("roundtrip");
+        let first = ClusterMetrics::create(&deployment(2, 6380), &path).unwrap();
+        first.publish_core(CoreId::new(0), &sample(1));
+        first.publish_core(CoreId::new(1), &sample(2));
+
+        let external = read_metrics(&path).unwrap();
+        assert_eq!(external, first.snapshot());
+        assert!(external.process_alive);
+        assert_eq!(external.header.deployment, deployment(2, 6380));
+        assert_eq!(
+            external
+                .cores
+                .iter()
+                .map(|core| core.sample)
+                .collect::<Vec<_>>(),
+            [sample(1), sample(2)]
+        );
+        let totals = external.totals();
+        assert_eq!(totals.shard_keys, 9);
+        assert_eq!(totals.vll_realignments_total, 3);
+        assert_eq!(totals.commands_total[CommandName::Get.index()], 30);
+
+        let existing_reader_file = fs::File::open(&path).unwrap();
+        let existing_len = usize::try_from(existing_reader_file.metadata().unwrap().len()).unwrap();
+        let old_reader_mapping =
+            super::MappedRegion::map_readonly(&existing_reader_file, existing_len).unwrap();
+        let dead_pid = exited_pid();
+        first.header().pid.store(dead_pid, Ordering::Release);
+        drop(first);
+
+        let second = ClusterMetrics::create(&deployment(2, 6381), &path).unwrap();
+        second.publish_core(CoreId::new(0), &sample(5));
+        let old_snapshot =
+            super::read_from_region(old_reader_mapping.start, old_reader_mapping.len).unwrap();
+        assert_eq!(old_snapshot.header.deployment.listen_port, 6380);
+        assert_eq!(
+            read_metrics(&path).unwrap().header.deployment.listen_port,
+            6381
+        );
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn reader_rejects_corrupt_files_and_flags_interrupted_writes_without_spinning_forever() {
+        let path = temp_metrics_path("corrupt");
+        fs::write(&path, b"short").unwrap();
+        assert!(matches!(
+            read_metrics(&path),
+            Err(ReadMetricsError::TooSmall { .. })
+        ));
+
+        fs::write(&path, [0_u8; 128]).unwrap();
+        assert!(matches!(
+            read_metrics(&path),
+            Err(ReadMetricsError::BadMagic)
+        ));
+        fs::remove_file(&path).unwrap();
+
+        let metrics = ClusterMetrics::create(&deployment(1, 6380), &path).unwrap();
+        metrics.slot(0).seq.store(3, Ordering::Release);
+        let snapshot = read_metrics(&path).unwrap();
+        assert!(snapshot.cores[0].interrupted);
+        assert_eq!(snapshot.cores[0].sequence, 3);
+
+        metrics
+            .header()
+            .layout_version
+            .store(LAYOUT_VERSION + 1, Ordering::Release);
+        assert!(matches!(
+            read_metrics(&path),
+            Err(ReadMetricsError::UnsupportedVersion { .. })
+        ));
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn destination_policy_protects_foreign_files_symlinks_and_active_instances() {
+        let foreign = temp_metrics_path("foreign");
+        let original_bytes = b"important user content that must remain intact";
+        fs::write(&foreign, original_bytes).unwrap();
+        assert!(matches!(
+            StagedMetrics::stage(&deployment(1, 6380), Some(&foreign)),
+            Err(MetricsDestinationError::ForeignFile)
+        ));
+        assert_eq!(fs::read(&foreign).unwrap(), original_bytes);
+        let _ = fs::remove_file(&foreign);
+
+        let target = temp_metrics_path("symlink-target");
+        let link = temp_metrics_path("symlink");
+        fs::write(&target, b"target").unwrap();
+        symlink(&target, &link).unwrap();
+        assert!(matches!(
+            check_replaceable_destination(&link),
+            Err(MetricsDestinationError::Symlink)
+        ));
+        assert_eq!(fs::read(&target).unwrap(), b"target");
+        let _ = fs::remove_file(&link);
+        let _ = fs::remove_file(&target);
+
+        let active_path = temp_metrics_path("active");
+        let active = ClusterMetrics::create(&deployment(1, 6380), &active_path).unwrap();
+        let this_pid = std::process::id();
+        assert!(matches!(
+            StagedMetrics::stage(&deployment(1, 6381), Some(&active_path)),
+            Err(MetricsDestinationError::ActiveInstance { pid }) if pid == this_pid
+        ));
+        assert_eq!(
+            read_metrics(&active_path)
+                .unwrap()
+                .header
+                .deployment
+                .listen_port,
+            6380
+        );
+
+        let fake_dead_pid = exited_pid();
+        active.header().pid.store(fake_dead_pid, Ordering::Release);
+        assert!(
+            matches!(
+                StagedMetrics::stage(&deployment(1, 6382), Some(&active_path)),
+                Err(MetricsDestinationError::ActiveInstance { pid }) if pid == fake_dead_pid
+            ),
+            "持有排他文件锁时即便头部 PID 已失效仍拒绝覆盖"
+        );
+        drop(active);
+
+        let replaced = ClusterMetrics::create(&deployment(1, 6383), &active_path).unwrap();
+        assert_eq!(
+            read_metrics(&active_path)
+                .unwrap()
+                .header
+                .deployment
+                .listen_port,
+            6383
+        );
+        drop(replaced);
+        let _ = fs::remove_file(&active_path);
+    }
+
+    #[test]
+    fn dropping_staged_metrics_leaves_destination_untouched_and_cleans_temp_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "phantasm-staged-cleanup-{}-{}",
+            std::process::id(),
+            exited_pid()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("metrics.shm");
+        let staged = StagedMetrics::stage(&deployment(1, 6380), Some(&path)).unwrap();
+        assert!(!path.exists(), "暂存阶段不创建目标路径文件");
+        assert_eq!(
+            fs::read_dir(&dir).unwrap().count(),
+            1,
+            "暂存阶段只存在一个隐藏临时文件"
+        );
+
+        drop(staged);
+        assert!(!path.exists());
+        assert_eq!(
+            fs::read_dir(&dir).unwrap().count(),
+            0,
+            "放弃暂存后临时文件已清理"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
