@@ -18,6 +18,7 @@ phantasm-core.workspace = true
 phantasm-cores.workspace = true
 phantasm-metrics.workspace = true
 phantasm-runtime.workspace = true
+bytes.workspace = true
 thiserror.workspace = true
 
 [lints]
