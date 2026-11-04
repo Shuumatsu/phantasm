@@ -20,6 +20,7 @@ phantasm-metrics.workspace = true
 phantasm-runtime.workspace = true
 bytes.workspace = true
 thiserror.workspace = true
+tracing.workspace = true
 
 [lints]
 workspace = true
