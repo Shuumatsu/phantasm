@@ -27,6 +27,8 @@ io-uring = "0.7.15"
 slab = "0.4"
 socket2 = { version = "0.6", features = ["all"] }
 libc = "0.2"
+libmimalloc-sys = "0.1.49"
+cc = "1.11"
 rstest = "0.27"
 proptest = "1.11"
 
