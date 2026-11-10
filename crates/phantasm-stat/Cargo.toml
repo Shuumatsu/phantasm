@@ -1,0 +1,16 @@
+[package]
+name = "phantasm-stat"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "读取 phantasm 共享内存指标快照的查看器"
+
+[dependencies]
+phantasm-metrics.workspace = true
+clap.workspace = true
+anyhow.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
