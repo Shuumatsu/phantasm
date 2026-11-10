@@ -34,3 +34,5 @@ workspace = true
 cc.workspace = true
 
 [dev-dependencies]
+memchr.workspace = true
+socket2.workspace = true
