@@ -14,3 +14,4 @@ anyhow.workspace = true
 workspace = true
 
 [dev-dependencies]
+phantasm-cores.workspace = true
