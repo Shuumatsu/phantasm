@@ -27,6 +27,9 @@ io-uring = "0.7.15"
 slab = "0.4"
 socket2 = { version = "0.6", features = ["all"] }
 libc = "0.2"
+clap = { version = "4.6", features = ["derive"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+anyhow = "1.0"
 libmimalloc-sys = "0.1.49"
 cc = "1.11"
 rstest = "0.27"
