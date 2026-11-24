@@ -36,3 +36,7 @@ cc.workspace = true
 [dev-dependencies]
 memchr.workspace = true
 socket2.workspace = true
+
+[[bench]]
+name = "kv_load"
+harness = false
