@@ -13,10 +13,6 @@ struct CommandLine {
     #[arg(long, default_value_t = ServerConfig::default().listen_address)]
     listen: SocketAddr,
 
-    /// 核数：每核一个绑核的线程，各有一个监听、一个环和一个 shard。
-    ///
-    /// 各核依次绑在允许运行的 CPU 上，从编号最小的起。同一台机器运行多个实例，或者核数少于 CPU
-    /// 数时，先用 taskset 或 cpuset 划定实例的 CPU。
     #[arg(long, default_value_t = ServerConfig::default().cores)]
     cores: usize,
 

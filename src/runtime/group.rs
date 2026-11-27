@@ -10,20 +10,19 @@
 //! 标志、却没来得及发出唤醒就停下时，停止也不会漏掉它。停泊之后的复查也看停止标志，排序与数据
 //! 相同。
 
+use std::cell::OnceCell;
 use std::io;
 #[cfg(test)]
 use std::os::fd::OwnedFd;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering, fence};
+use std::sync::{Arc, OnceLock};
 
 use crate::runtime::cores::{CoreId, WakeError};
 use crate::runtime::uring::{self, Rings};
 
-/// `cores` 个核组成一组：第 i 个成员属于 i 号核，连同让全部核停下的句柄。在一个线程上建立，成员
-/// 各自移到所属核的线程上加入事件循环。
 pub fn group(cores: usize) -> (Vec<Member>, Shutdown) {
     let shared = Arc::new(Shared {
-        parked: (0..cores).map(|_| Parked::default()).collect(),
+        parked: (0..cores).map(|_| OnceLock::new()).collect(),
         rings: Arc::new(Rings::new(cores)),
         stopping: AtomicBool::new(false),
     });
@@ -31,6 +30,7 @@ pub fn group(cores: usize) -> (Vec<Member>, Shutdown) {
         .map(|core| Member {
             core: CoreId::new(core),
             shared: Arc::clone(&shared),
+            own_parked: OnceCell::new(),
         })
         .collect();
     (members, Shutdown { shared })
@@ -41,6 +41,7 @@ pub fn group(cores: usize) -> (Vec<Member>, Shutdown) {
 pub struct Member {
     core: CoreId,
     shared: Arc<Shared>,
+    own_parked: OnceCell<Arc<Parked>>,
 }
 
 /// 让全部核停下的句柄，可以交给任何线程。
@@ -49,7 +50,7 @@ pub struct Shutdown {
 }
 
 struct Shared {
-    parked: Box<[Parked]>,
+    parked: Box<[OnceLock<Arc<Parked>>]>,
     rings: Arc<Rings>,
     /// 置位之后，各核在下一次从内核返回时停下。
     stopping: AtomicBool,
@@ -76,9 +77,8 @@ impl Member {
         self.shared.parked.len()
     }
 
-    /// 发布本核的环供别的核投递唤醒，必须在本核第一次停泊之前：停泊标志以 Release 写入，认领者
-    /// 以 Acquire 认领，由此看得见环。
     pub(super) fn publish_ring(&self) -> io::Result<()> {
+        let _ = self.own();
         uring::join(Arc::clone(&self.shared.rings), self.core)
     }
 
@@ -108,8 +108,10 @@ impl Member {
     /// 看见的数据之后，先过一道 SeqCst 栅栏再认领。
     pub(super) fn claim(&self, peer: CoreId) {
         debug_assert_ne!(peer, self.core, "本核之内不经唤醒");
-        let parked = &self.shared.parked[peer.index()].0;
-        if parked.load(Ordering::Relaxed) && parked.swap(false, Ordering::Acquire) {
+        if let Some(parked) = self.shared.parked[peer.index()].get()
+            && parked.0.load(Ordering::Relaxed)
+            && parked.0.swap(false, Ordering::Acquire)
+        {
             uring::submit_wake(peer);
         }
     }
@@ -120,12 +122,21 @@ impl Member {
     }
 
     fn own(&self) -> &AtomicBool {
-        &self.shared.parked[self.core.index()].0
+        &self
+            .own_parked
+            .get_or_init(|| {
+                let parked = Arc::new(Parked::default());
+                let published = self.shared.parked[self.core.index()].set(Arc::clone(&parked));
+                assert!(published.is_ok(), "核 {} 的停泊标志只发布一次", self.core);
+                parked
+            })
+            .0
     }
 
     /// 不运行事件循环的核：以 `ring` 当作它的环发布，停泊标志由测试摆布。
     #[cfg(test)]
     pub(super) fn stand_in(self, ring: OwnedFd) -> StandIn {
+        let _ = self.own();
         self.shared.rings.publish(self.core, ring);
         StandIn(self)
     }

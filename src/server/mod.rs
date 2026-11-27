@@ -17,6 +17,7 @@ mod listen;
 mod outbox;
 mod per_core;
 mod permits;
+mod placement;
 
 pub use listen::{BindError, RunError, Server};
 pub use per_core::CoreError;

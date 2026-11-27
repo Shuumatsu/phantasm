@@ -8,6 +8,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use super::per_core::{self, CoreError, CoreSetup};
+use super::placement::plan_placements;
 use crate::config::{ConfigError, ServerConfig};
 use crate::engine::Message;
 use crate::net::TcpListener;
@@ -74,7 +75,7 @@ impl Server {
     pub fn run(self) -> Result<Infallible, RunError> {
         let Self { config, listeners } = self;
         let cores = listeners.len();
-        let cpus = per_core::allowed_cpus();
+        let placements = plan_placements(cores);
         let (members, shutdown) = group(cores);
         let mailboxes: Vec<Option<CoreMailbox<Message>>> = if cores == 1 {
             vec![None]
@@ -90,10 +91,15 @@ impl Server {
         let mut threads = Vec::with_capacity(cores);
         let mut spawn_failure = None;
 
-        for ((listener, member), mailbox) in listeners.into_iter().zip(members).zip(mailboxes) {
+        for (((listener, member), mailbox), placement) in listeners
+            .into_iter()
+            .zip(members)
+            .zip(mailboxes)
+            .zip(placements)
+        {
             let core = member.core();
             let setup = CoreSetup {
-                cpu: (!cpus.is_empty()).then(|| cpus[core.index() % cpus.len()]),
+                placement,
                 member,
                 listener,
                 mailbox,

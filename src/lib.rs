@@ -20,14 +20,12 @@ pub mod runtime;
 pub mod server;
 pub mod vll;
 
+mod alloc;
 mod net;
 mod slots;
 
-/// 服务器、基准与测试都在进程内运行各核的线程，分配器在此选定，三者共用。键的数据在属主核
-/// 分配，经邮箱传到连接所在的核之后释放；mimalloc 以每线程堆承接这种跨核释放：释放方以 CAS 把块
-/// 推进所在页的跨线程链表，属主核之后收回，两边都不加锁。
 #[global_allocator]
-static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static ALLOCATOR: alloc::Allocator = alloc::Allocator;
 
 #[cfg(test)]
 mod simulation;

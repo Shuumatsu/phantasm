@@ -12,8 +12,6 @@ use crate::vll::MAX_BUCKET_BITS;
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
     pub listen_address: std::net::SocketAddr,
-    /// 核数 N：每核一个绑核的线程，各有一个监听、一个环和一个 shard。默认取进程可用的 CPU 数。
-    /// 第 i 个核绑在启动服务的线程允许运行的第 i 个 CPU 上，按编号升序，核多于 CPU 时回绕。
     pub cores: usize,
     /// 全部核合计；均分到各核，余数分给编号靠前的核。
     pub max_connections: usize,

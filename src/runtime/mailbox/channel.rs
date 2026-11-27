@@ -5,23 +5,24 @@ use std::mem::MaybeUninit;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-/// 容量为 `capacity` 的通道两端；容量取 2 的幂。
-pub(super) fn channel<M>(capacity: usize) -> (Producer<M>, Consumer<M>) {
+pub(super) fn new_inbound<M>(capacity: usize) -> (Arc<Ring<M>>, Consumer<M>) {
+    let ring = Ring::new(capacity, 0);
+    let consumer = Consumer {
+        ring: Arc::clone(&ring),
+        head: Cell::new(0),
+        cached_tail: Cell::new(0),
+    };
+    (ring, consumer)
+}
+
+#[cfg(test)]
+fn channel<M>(capacity: usize) -> (Producer<M>, Consumer<M>) {
     channel_from(capacity, 0)
 }
 
-/// 两端的序号都从 `start` 开始。
+#[cfg(test)]
 fn channel_from<M>(capacity: usize, start: usize) -> (Producer<M>, Consumer<M>) {
-    assert!(capacity.is_power_of_two(), "通道容量取 2 的幂");
-    let ring = Arc::new(Ring {
-        head: CachePadded(AtomicUsize::new(start)),
-        tail: CachePadded(AtomicUsize::new(start)),
-        congested: CachePadded(AtomicBool::new(false)),
-        slots: (0..capacity)
-            .map(|_| UnsafeCell::new(MaybeUninit::uninit()))
-            .collect(),
-        mask: capacity - 1,
-    });
+    let ring = Ring::new(capacity, start);
     let producer = Producer {
         ring: Arc::clone(&ring),
         tail: Cell::new(start),
@@ -56,7 +57,7 @@ pub(super) struct Consumer<M> {
 /// 单生产者单消费者的环。`[head, tail)` 里的槽位装着消息、归接收端，其余槽位归发送端；归属经
 /// `tail` 与 `head` 的 Release/Acquire 交接。序号只增不减，按容量取模定位槽位，回绕时以回绕
 /// 减法计算占用。
-struct Ring<M> {
+pub(super) struct Ring<M> {
     /// 接收端取走的消息数。
     head: CachePadded<AtomicUsize>,
     /// 发送端放入的消息数。
@@ -74,6 +75,19 @@ unsafe impl<M: Send> Send for Ring<M> {}
 unsafe impl<M: Send> Sync for Ring<M> {}
 
 impl<M> Ring<M> {
+    fn new(capacity: usize, start: usize) -> Arc<Self> {
+        assert!(capacity.is_power_of_two(), "通道容量取 2 的幂");
+        Arc::new(Self {
+            head: CachePadded(AtomicUsize::new(start)),
+            tail: CachePadded(AtomicUsize::new(start)),
+            congested: CachePadded(AtomicBool::new(false)),
+            slots: (0..capacity)
+                .map(|_| UnsafeCell::new(MaybeUninit::uninit()))
+                .collect(),
+            mask: capacity - 1,
+        })
+    }
+
     fn capacity(&self) -> usize {
         self.slots.len()
     }
@@ -84,6 +98,14 @@ impl<M> Ring<M> {
 }
 
 impl<M> Producer<M> {
+    pub(super) fn new(ring: Arc<Ring<M>>) -> Self {
+        Self {
+            ring,
+            tail: Cell::new(0),
+            cached_head: Cell::new(0),
+        }
+    }
+
     /// 环满时交还消息。
     pub(super) fn try_push(&self, message: M) -> Result<(), M> {
         let tail = self.tail.get();

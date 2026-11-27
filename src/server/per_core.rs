@@ -2,13 +2,13 @@
 
 use std::convert::Infallible;
 use std::io;
-use std::mem;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
 use super::connection;
 use super::permits::ConnectionPermits;
+use super::placement::CorePlacement;
 use crate::config::{ConnectionLimits, ServerConfig};
 use crate::engine::{Engine, Message, PhysicalClock};
 use crate::net::TcpListener;
@@ -37,15 +37,11 @@ pub enum CoreError {
     Accept(#[source] io::Error),
 }
 
-/// 一个核启动所需的一切：在启动服务的线程上备好，移到这个核的线程上。
 pub(super) struct CoreSetup {
-    /// 绑定的 CPU；取不到可用的 CPU 时不绑。
-    pub(super) cpu: Option<usize>,
+    pub(super) placement: Option<CorePlacement>,
     pub(super) member: Member,
     pub(super) listener: TcpListener,
-    /// 单核部署没有邮箱。
     pub(super) mailbox: Option<CoreMailbox<Message>>,
-    /// 各核排序键的物理时间共用的起点。
     pub(super) epoch: Instant,
     pub(super) config: Arc<ServerConfig>,
 }
@@ -60,10 +56,9 @@ struct CoreState {
     output: Rc<WatermarkGate>,
 }
 
-/// 在当前线程上运行一个核，直到出错。
 pub(super) fn run(setup: CoreSetup) -> Result<Infallible, CoreError> {
     let CoreSetup {
-        cpu,
+        placement,
         member,
         listener,
         mailbox,
@@ -71,11 +66,7 @@ pub(super) fn run(setup: CoreSetup) -> Result<Infallible, CoreError> {
         config,
     } = setup;
     let core = member.core();
-    if let Some(cpu) = cpu
-        && let Err(error) = pin_current_thread(cpu)
-    {
-        tracing::warn!(%core, cpu, %error, "无法绑核");
-    }
+    let _heap_guard = placement.and_then(|target| target.apply(core));
 
     let mut event_loop = EventLoop::join(&config.io_uring, member).map_err(CoreError::Setup)?;
     let (engine, inbox) = match mailbox {
@@ -229,38 +220,6 @@ impl ClientIds {
         self.next += 1;
         id
     }
-}
-
-/// 调用线程允许运行的 CPU，按编号升序：各核的线程由它创建，继承这个范围。取不到时为空，各核的
-/// 线程不绑核。
-pub(super) fn allowed_cpus() -> Vec<usize> {
-    let mut set = empty_cpu_set();
-    // SAFETY: 传入的大小就是 `set` 的大小，内核只写这块内存；0 表示当前线程。
-    if unsafe { libc::sched_getaffinity(0, mem::size_of_val(&set), &mut set) } != 0 {
-        tracing::warn!(error = %io::Error::last_os_error(), "取不到可用的 CPU，各核不绑核");
-        return Vec::new();
-    }
-    (0..libc::CPU_SETSIZE as usize)
-        // SAFETY: 下标在位图的范围之内。
-        .filter(|&cpu| unsafe { libc::CPU_ISSET(cpu, &set) })
-        .collect()
-}
-
-fn pin_current_thread(cpu: usize) -> io::Result<()> {
-    let mut set = empty_cpu_set();
-    // SAFETY: `cpu` 取自 `allowed_cpus`，在位图的范围之内。
-    unsafe { libc::CPU_SET(cpu, &mut set) };
-    // SAFETY: 传入的大小就是 `set` 的大小；0 表示当前线程。
-    if unsafe { libc::sched_setaffinity(0, mem::size_of_val(&set), &set) } == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
-}
-
-fn empty_cpu_set() -> libc::cpu_set_t {
-    // SAFETY: `cpu_set_t` 是位图，全零就是空集。
-    unsafe { mem::zeroed() }
 }
 
 #[cfg(test)]

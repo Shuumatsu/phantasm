@@ -171,13 +171,12 @@ struct MappedMemory {
 
 impl MappedMemory {
     fn new(len: usize) -> io::Result<Self> {
-        // SAFETY: 匿名映射不触碰任何已有内存。
         let address = unsafe {
             libc::mmap(
                 ptr::null_mut(),
                 len,
                 libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_POPULATE,
                 -1,
                 0,
             )
