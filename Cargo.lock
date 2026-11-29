@@ -396,6 +396,7 @@ dependencies = [
  "anyhow",
  "async-task",
  "bytes",
+ "cc",
  "clap",
  "foldhash",
  "io-uring",

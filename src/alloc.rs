@@ -6,9 +6,6 @@ use std::sync::{Once, OnceLock};
 
 const MAX_NUMA_NODES: usize = 256;
 
-const MI_OPTION_ARENA_RESERVE: c_int = 23;
-const MI_OPTION_ARENA_IS_NUMA_LOCAL: c_int = 46;
-
 #[repr(C)]
 struct MiHeap {
     _private: [u8; 0],
@@ -25,8 +22,8 @@ unsafe extern "C" {
         newsize: usize,
         alignment: usize,
     ) -> *mut c_void;
-    fn mi_option_set_enabled_default(option: c_int, enable: bool);
-    fn mi_option_get_size(option: c_int) -> usize;
+    fn phantasm_mimalloc_enable_numa_local_arenas();
+    fn phantasm_mimalloc_arena_reserve_size() -> usize;
     fn mi_reserve_os_memory(size: usize, commit: bool, allow_large: bool) -> c_int;
     #[cfg(test)]
     fn mi_heap_of(p: *const c_void) -> *mut MiHeap;
@@ -90,7 +87,7 @@ impl NodeHeap {
     fn new(node: usize) -> Self {
         static OPTIONS: Once = Once::new();
         OPTIONS.call_once(|| {
-            unsafe { mi_option_set_enabled_default(MI_OPTION_ARENA_IS_NUMA_LOCAL, true) };
+            unsafe { phantasm_mimalloc_enable_numa_local_arenas() };
         });
         let raw = c_int::try_from(node).ok().and_then(|numa_node| unsafe {
             let heap = NonNull::new(mi_heap_new())?;
@@ -108,7 +105,7 @@ impl NodeHeap {
             return;
         }
         self.arena_reserved.call_once(|| unsafe {
-            let size = mi_option_get_size(MI_OPTION_ARENA_RESERVE);
+            let size = phantasm_mimalloc_arena_reserve_size();
             if size > 0 {
                 let _ = mi_reserve_os_memory(size, false, false);
             }

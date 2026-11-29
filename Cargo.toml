@@ -44,6 +44,9 @@ await_holding_refcell_ref = "deny"
 await_holding_lock = "deny"
 await_holding_invalid_type = "deny"
 
+[build-dependencies]
+cc = "1.11"
+
 [dev-dependencies]
 rstest = "0.27"
 proptest = "1.11"
