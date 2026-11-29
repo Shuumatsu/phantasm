@@ -7,8 +7,6 @@ use std::path::Path;
 use crate::alloc::{self, ThreadHeapGuard};
 use crate::runtime::cores::CoreId;
 
-const MPOL_PREFERRED: libc::c_int = 1;
-
 const MAX_NODEMASK_WORDS: usize = 16;
 const BITS_PER_WORD: usize = libc::c_ulong::BITS as usize;
 
@@ -228,7 +226,7 @@ fn set_preferred_numa_node(node: usize) -> io::Result<()> {
     let outcome = unsafe {
         libc::syscall(
             libc::SYS_set_mempolicy,
-            MPOL_PREFERRED,
+            libc::MPOL_PREFERRED,
             mask.as_ptr(),
             maxnode,
         )
