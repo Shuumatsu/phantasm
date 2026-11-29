@@ -72,8 +72,9 @@ fn pipelined_requests_are_answered_in_order() {
 
 #[test]
 fn a_deep_pipeline_of_tiny_responses_survives_many_yields() {
-    // 响应极小，输出额度用不满；压低条数预算，只能靠反复让出与恢复推进。
+    // 响应极小，输出额度用不满；单核上每条都当场完成，压低条数预算之后只能靠反复让出与恢复推进。
     let address = start_server(ServerConfig {
+        cores: 1,
         limits: ConnectionLimits {
             max_frames_per_poll: 4,
             ..ConnectionLimits::default()
@@ -389,6 +390,9 @@ fn redis_cli_can_talk_to_the_server() {
         .output()
         .expect("redis-cli 可执行");
     let rendered = String::from_utf8_lossy(&output.stdout);
-    assert!(rendered.contains("proto"), "{rendered}");
-    assert!(rendered.contains('3'), "{rendered}");
+    let mut tokens = rendered.split_whitespace();
+    assert!(
+        tokens.any(|token| token == "proto") && tokens.next() == Some("3"),
+        "{rendered}"
+    );
 }

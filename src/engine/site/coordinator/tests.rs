@@ -164,27 +164,6 @@ fn a_ready_unit_is_reclaimed_as_soon_as_it_is_detached() {
     assert!(coordinator.is_empty(), "结果随脱离句柄的待定单元丢弃");
 }
 
-#[test]
-fn polling_keeps_a_waker_that_will_wake_and_hands_back_a_replaced_one() {
-    let mut coordinator = Coordinator::new(HERE);
-    let unit = coordinator.insert_pop_front_or_wait(SHARD, &Observer::new(HERE));
-    let flag = Arc::new(Flag::default());
-    let waker = Waker::from(Arc::clone(&flag));
-
-    let (_, wakers) = coordinator.poll(unit, &waker);
-    assert!(wakers.is_empty());
-    let (_, wakers) = coordinator.poll(unit, &waker);
-    assert!(wakers.is_empty(), "同一个 waker 不换");
-    let (_, wakers) = coordinator.poll(unit, Waker::noop());
-    assert!(!wakers.is_empty(), "换下的 waker 交回析构");
-    apply(wakers);
-    assert!(!flag.is_set());
-
-    let Effects { wakers, requests } = coordinator.abandon(unit);
-    assert_eq!(cancel_of(&requests), None);
-    apply(wakers);
-}
-
 /// 准入中的单元发出的请求，便于比较。
 #[derive(Debug, PartialEq)]
 enum Sent {

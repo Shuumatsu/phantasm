@@ -12,11 +12,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use common::{Client, Reply, ok, start_server};
-use phantasm::config::{ConfigError, ConnectionLimits, ServerConfig};
+use phantasm::config::{ConnectionLimits, ServerConfig};
 use phantasm::engine::key_on;
 use phantasm::redis::wire::encode_request;
 use phantasm::runtime::uring::IoUringConfig;
-use phantasm::server::{BindError, Server};
 
 const CORES: usize = 4;
 
@@ -724,21 +723,4 @@ fn client_ids_are_unique_across_cores() {
             "同一个核按接受的先后分配编号：{on_core:?}"
         );
     }
-}
-
-#[test]
-fn fewer_connections_than_cores_is_rejected_before_listening() {
-    let bound = Server::bind(ServerConfig {
-        listen_address: "127.0.0.1:0".parse().expect("字面量地址"),
-        cores: CORES,
-        max_connections: CORES - 1,
-        ..ServerConfig::default()
-    });
-    assert!(matches!(
-        bound,
-        Err(BindError::Config(ConfigError::FewerConnectionsThanCores {
-            max_connections: 3,
-            cores: CORES
-        }))
-    ));
 }

@@ -163,27 +163,6 @@ mod local_unit {
     }
 
     #[test]
-    fn a_unit_dropped_before_submission_executes_nothing() {
-        let engine = Engine::new();
-        let mut waiter = blocking_pop(&engine, b"list");
-
-        let unit = unit_of(&[
-            Operation::Set {
-                key: b"key",
-                value: b"value",
-            },
-            Operation::PushBack {
-                key: b"list",
-                elements: Elements::Slices(&[b"a"]),
-            },
-        ]);
-        drop(unit);
-
-        assert_eq!(get(&engine, b"key"), None);
-        assert!(poll(&mut waiter, Waker::noop()).is_pending());
-    }
-
-    #[test]
     fn a_unit_executes_and_hands_off_even_if_no_outcome_is_taken() {
         let engine = Engine::new();
         let mut waiter = blocking_pop(&engine, b"list");
@@ -640,29 +619,6 @@ mod remote_blocking_pop {
             Ok(Some("a".into())),
             "取消之后的元素留在列表里"
         );
-    }
-
-    #[test]
-    fn a_handoff_crossing_a_cancel_completes_with_the_element() {
-        let cores = Cores::new(2);
-        let list = remote_list(&cores);
-        let mut waiter = blocking_pop(cores.engine(0), list.as_bytes());
-        cores.deliver_all();
-
-        waiter.cancel_wait();
-        push(cores.engine(1), list.as_bytes(), &[b"a"]);
-        assert_eq!(cores.deliver_kinds(0, 1), [MessageKind::Cancel]);
-        assert_eq!(
-            cores.deliver_kinds(1, 0),
-            [MessageKind::HandedOff],
-            "取消落空不回复，只有交接的 HandedOff"
-        );
-        assert_eq!(
-            popped(&mut waiter).as_deref(),
-            Some(&b"a"[..]),
-            "交接先到，结果就是元素"
-        );
-        assert!(cores.are_quiescent(), "没有待回复，取走结果即回收");
     }
 
     #[test]

@@ -24,6 +24,7 @@ use phantasm::runtime::mailbox::{CoreMailbox, Inbox};
 use phantasm::runtime::timers::sleep_until;
 use phantasm::runtime::uring::IoUringConfig;
 use phantasm::runtime::{EventLoop, EventLoopError};
+use rstest::rstest;
 
 const WATCHDOG: Duration = Duration::from_secs(10);
 /// 压力测试整体的时限：调试构建里十万次往返也只需几秒。
@@ -483,26 +484,17 @@ fn a_core_that_joins_after_the_stop_sees_it_when_it_first_parks() {
     expect_stopped(&stop_reports(members), CORES);
 }
 
-#[test]
-fn a_single_core_group_stops_too() {
-    let (members, shutdown) = group(1);
-    let reported = stop_reports(members);
-    thread::sleep(Duration::from_millis(100));
-    let failures = shutdown.stop();
-    assert!(failures.is_empty(), "唤醒失败：{failures:?}");
-    expect_stopped(&reported, 1);
-}
-
-#[test]
-fn stopping_wakes_cores_parked_in_the_kernel() {
-    const CORES: usize = 3;
-    let (members, shutdown) = group(CORES);
+#[rstest]
+#[case::single_core(1)]
+#[case::several_cores(3)]
+fn stopping_wakes_cores_parked_in_the_kernel(#[case] cores: usize) {
+    let (members, shutdown) = group(cores);
     let reported = stop_reports(members);
     // 各核加入核组之后无事可做，在内核里停泊。
     thread::sleep(Duration::from_millis(100));
     let failures = shutdown.stop();
     assert!(failures.is_empty(), "唤醒失败：{failures:?}");
-    expect_stopped(&reported, CORES);
+    expect_stopped(&reported, cores);
 }
 
 /// 析构时报告自己，并唤醒另一个任务，像连接结束时归还名额、唤醒等名额的接受循环。

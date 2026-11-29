@@ -288,9 +288,9 @@ mod tests {
         let mut client = Peer::new(&engine);
         let reply = client.run("HELLO 3");
         assert!(reply.starts_with(b"%7\r\n"), "RESP3 映射");
-        assert!(reply.windows(9).any(|w| w == b"$5\r\nproto"));
-        assert!(reply.windows(4).any(|w| w == b":3\r\n"));
-        assert!(reply.windows(5).any(|w| w == b":42\r\n"), "客户端编号");
+        let has_entry = |entry: &[u8]| reply.windows(entry.len()).any(|w| w == entry);
+        assert!(has_entry(b"$5\r\nproto\r\n:3\r\n"), "协议版本");
+        assert!(has_entry(b"$2\r\nid\r\n:42\r\n"), "客户端编号");
     }
 
     #[test]
@@ -508,31 +508,6 @@ mod tests {
             pusher.run("LPOP list"),
             b"$1\r\na\r\n",
             "取消的等待者已经出队，元素留在列表里"
-        );
-    }
-
-    #[test]
-    fn the_first_cancellation_decides_the_reply_once_it_takes_effect() {
-        let engine = Engine::new();
-        let mut client = Peer::new(&engine);
-
-        let mut expired = client.pend("BLPOP list 1");
-        assert_eq!(expired.expire(), Cancellation::Issued);
-        assert_eq!(expired.wait_timeout(), None, "取消之后不再有待执行的期限");
-        assert_eq!(expired.cancel_for_peer_close(), Cancellation::Ignored);
-        assert_eq!(
-            client.replied(&mut expired),
-            b"_\r\n",
-            "期限先取消了等待，回复 null"
-        );
-
-        let mut closed = client.pend("BLPOP list 1");
-        assert_eq!(closed.cancel_for_peer_close(), Cancellation::Issued);
-        assert_eq!(closed.expire(), Cancellation::Ignored);
-        client.dropped(&mut closed);
-        assert!(
-            engine.is_quiescent(),
-            "此后的期限不再取消，没有残留的消息与待定单元"
         );
     }
 

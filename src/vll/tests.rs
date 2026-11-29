@@ -170,7 +170,7 @@ fn a_late_arrival_overtakes_queued_registrations_but_not_granted_ones() {
     let (x, y) = (1, 2);
     let mut vll = vll_for(&[x, y]);
     let writer = granted(admit(&mut vll, 10, &[(x, WRITE)], 10));
-    let behind = queued(admit(&mut vll, 30, &[(x, WRITE)], 30));
+    let behind = queued(admit(&mut vll, 30, &[(x, WRITE), (y, WRITE)], 30));
     let late = queued(admit(&mut vll, 20, &[(x, READ)], 20));
     let first = granted(admit(&mut vll, 5, &[(y, WRITE)], 5));
     assert_eq!(

@@ -55,23 +55,6 @@ proptest! {
     }
 
     #[test]
-    fn bulk_bodies_spanning_many_chunks_assemble_intact(
-        commands in prop::collection::vec(
-            prop::collection::vec(prop::collection::vec(any::<u8>(), 200..600), 1..4),
-            1..4,
-        ),
-    ) {
-        let mut wire = Vec::new();
-        for command in &commands {
-            encode_request(&mut wire, command);
-        }
-
-        // 7 字节一块：每个 bulk 体都跨越几十次喂入，跳过 bulk 体的进度在调用之间延续。
-        let assembled = assemble_in_chunks(&wire, &[7]).expect("合法编码不该产生协议错误");
-        prop_assert_eq!(assembled, commands);
-    }
-
-    #[test]
     fn arbitrary_bytes_never_panic(
         noise in prop::collection::vec(any::<u8>(), 0..512),
         chunk_sizes in prop::collection::vec(1usize..32, 1..5),

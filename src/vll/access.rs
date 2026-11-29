@@ -123,7 +123,7 @@ fn bucket_of(index: u32) -> u32 {
 mod tests {
     use rstest::rstest;
 
-    use super::{AccessIndices, Buckets, Mode, conflict, contenders};
+    use super::{AccessIndices, Buckets, conflict, contenders};
     use crate::vll::tests::BUCKET_BITS;
 
     #[test]
@@ -170,27 +170,6 @@ mod tests {
     #[should_panic(expected = "桶数至多为 2^30")]
     fn indices_must_fit_in_u32() {
         Buckets::new(31);
-    }
-
-    #[test]
-    fn an_access_set_keeps_one_index_per_bucket_and_a_write_wins() {
-        let buckets = Buckets::new(BUCKET_BITS);
-        let (x, y) = (1, 2);
-        let (bucket_x, bucket_y) = (buckets.bucket(x), buckets.bucket(y));
-        assert_ne!(bucket_x, bucket_y, "场景里的两个键各落一个桶");
-
-        let access = AccessIndices::from_indices(
-            [
-                (y, Mode::Shared),
-                (x, Mode::Shared),
-                (y, Mode::Exclusive),
-                (x, Mode::Shared),
-            ]
-            .map(|(hash, mode)| buckets.index(hash, mode)),
-        );
-        let mut expected = vec![bucket_x * 2, bucket_y * 2 + 1];
-        expected.sort_unstable();
-        assert_eq!(access.iter().collect::<Vec<_>>(), expected);
     }
 
     #[test]

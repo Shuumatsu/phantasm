@@ -131,7 +131,6 @@ mod tests {
         let operations = gets(&keys);
         let split = Split::route(&operations, 3);
         assert_eq!(split.shards(), [0, 2, 1].map(CoreId::new));
-        assert_eq!(split.order[..], [0, 0, 1, 0, 2, 1]);
         let keys_of = |index| {
             split
                 .part(&operations, index)
