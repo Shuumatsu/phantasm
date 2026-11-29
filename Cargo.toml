@@ -46,7 +46,6 @@ await_holding_invalid_type = "deny"
 
 [dev-dependencies]
 rstest = "0.27"
-insta = "1.48"
 proptest = "1.11"
 
 [profile.release]
