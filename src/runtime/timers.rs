@@ -6,7 +6,7 @@ use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 use std::future::Future;
 use std::pin::Pin;
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 use std::time::Instant;
 
@@ -45,7 +45,7 @@ impl Future for Sleep {
 
     fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<()> {
         match &self.state {
-            Some(state) if state.fired.get() => Poll::Ready(()),
+            Some(state) if state.phase.get() == Phase::Fired => Poll::Ready(()),
             Some(state) => {
                 state.waker.replace(Some(context.waker().clone()));
                 Poll::Pending
@@ -55,7 +55,7 @@ impl Future for Sleep {
                     return Poll::Ready(());
                 }
                 let state = Rc::new(TimerState {
-                    fired: Cell::new(false),
+                    phase: Cell::new(Phase::Armed),
                     waker: RefCell::new(Some(context.waker().clone())),
                 });
                 TIMERS.with_borrow_mut(|timers| timers.register(self.deadline, &state));
@@ -68,41 +68,43 @@ impl Future for Sleep {
 
 impl Drop for Sleep {
     fn drop(&mut self) {
-        // 堆里持有 `Weak`，释放 `Rc` 即放弃。已触发的定时器已经出堆，不计为放弃。
-        if self.state.take().is_some_and(|state| !state.fired.get()) {
-            let _ = TIMERS.try_with(|timers| {
-                if let Ok(mut timers) = timers.try_borrow_mut() {
-                    timers.note_abandonment();
-                }
-            });
-        }
+        let Some(state) = self.state.take() else {
+            return;
+        };
+        let released_waker = TIMERS.try_with(|timers| timers.borrow_mut().abandon(&state));
+        drop(released_waker);
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Armed,
+    Fired,
+    Abandoned,
+}
+
 struct TimerState {
-    fired: Cell<bool>,
+    phase: Cell<Phase>,
     waker: RefCell<Option<Waker>>,
 }
 
 struct TimerQueue {
     entries: BinaryHeap<Reverse<TimerEntry>>,
-    /// 尚未触发也未放弃的定时器数。死条目数由 `entries.len() - live` 推出，弹出死条目
-    /// 不用记账。
-    live: usize,
+    abandoned_entries: usize,
     next_sequence: u64,
 }
 
 struct TimerEntry {
     deadline: Instant,
     sequence: u64,
-    state: Weak<TimerState>,
+    state: Rc<TimerState>,
 }
 
 impl TimerQueue {
     fn new() -> Self {
         Self {
             entries: BinaryHeap::new(),
-            live: 0,
+            abandoned_entries: 0,
             next_sequence: 0,
         }
     }
@@ -113,34 +115,36 @@ impl TimerQueue {
         self.entries.push(Reverse(TimerEntry {
             deadline,
             sequence,
-            state: Rc::downgrade(state),
+            state: Rc::clone(state),
         }));
-        self.live += 1;
     }
 
-    fn note_abandonment(&mut self) {
-        self.live -= 1;
-        // 死条目要到原定到期时间才从堆顶弹出，长超时被提前放弃时会堆积；过半时移除，
-        // 摊销 O(1)。`Rc` 释放之后、记账之前，waker 的析构可能重入队列弹掉死条目，
-        // 所以 `live` 可能暂时多于堆长。
-        let dead = self.entries.len().saturating_sub(self.live);
-        if dead > self.entries.len() / 2 {
+    fn abandon(&mut self, state: &TimerState) -> Option<Waker> {
+        if state.phase.get() != Phase::Armed {
+            return None;
+        }
+        state.phase.set(Phase::Abandoned);
+        self.abandoned_entries += 1;
+        if self.abandoned_entries > self.entries.len() / 2 {
             self.remove_abandoned();
         }
+        state.waker.take()
     }
 
     fn remove_abandoned(&mut self) {
         self.entries
-            .retain(|entry| entry.0.state.strong_count() > 0);
+            .retain(|entry| entry.0.state.phase.get() == Phase::Armed);
+        self.abandoned_entries = 0;
     }
 
     fn next_deadline(&mut self) -> Option<Instant> {
         loop {
             let top = self.entries.peek()?;
-            if top.0.state.strong_count() > 0 {
+            if top.0.state.phase.get() == Phase::Armed {
                 return Some(top.0.deadline);
             }
             self.entries.pop();
+            self.abandoned_entries -= 1;
         }
     }
 
@@ -152,13 +156,13 @@ impl TimerQueue {
                 break;
             }
             let Reverse(expired) = self.entries.pop().expect("刚刚 peek 到");
-            let Some(state) = expired.state.upgrade() else {
-                continue;
-            };
-            state.fired.set(true);
-            self.live -= 1;
-            if let Some(waker) = state.waker.take() {
-                wakers.push(waker);
+            match expired.state.phase.get() {
+                Phase::Armed => {
+                    expired.state.phase.set(Phase::Fired);
+                    wakers.extend(expired.state.waker.take());
+                }
+                Phase::Abandoned => self.abandoned_entries -= 1,
+                Phase::Fired => unreachable!("已触发的定时器不在堆里"),
             }
         }
         wakers
@@ -193,8 +197,8 @@ fn entry_count() -> usize {
 }
 
 #[cfg(test)]
-fn live_count() -> usize {
-    TIMERS.with_borrow(|timers| timers.live)
+fn abandoned_entry_count() -> usize {
+    TIMERS.with_borrow(|timers| timers.abandoned_entries)
 }
 
 #[cfg(test)]
@@ -207,7 +211,7 @@ mod tests {
     use std::task::{Context, Poll, Wake, Waker};
     use std::time::{Duration, Instant};
 
-    use super::{entry_count, live_count, next_deadline, sleep_until, wake_expired};
+    use super::{abandoned_entry_count, entry_count, next_deadline, sleep_until, wake_expired};
     use crate::runtime::executor::{run_ready_tasks, spawn};
 
     fn poll_once<F: Future>(future: &mut Pin<Box<F>>) -> Poll<F::Output> {
@@ -271,7 +275,7 @@ mod tests {
         }
 
         assert_eq!(entry_count(), 1);
-        assert_eq!(live_count(), 1, "已触发的定时器出堆时就不再计入");
+        assert_eq!(abandoned_entry_count(), 0, "已触发的定时器不计为放弃");
     }
 
     struct ReenteringWaker;
@@ -307,10 +311,9 @@ mod tests {
             assert!(poll_once(sleep).is_pending());
         }
 
-        // waker 随 `Rc` 释放，析构时重入 `next_deadline`，在记账之前弹掉刚失效的堆顶。
         drop(earliest);
 
         assert_eq!(entry_count(), 2);
-        assert_eq!(live_count(), 2, "活定时器数与堆里的活条目一致");
+        assert_eq!(abandoned_entry_count(), 0, "重入弹掉的放弃条目不再计数");
     }
 }
