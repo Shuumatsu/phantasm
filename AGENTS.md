@@ -3,7 +3,7 @@
 - **Reason from first principles.** Ground all architecture, logic, and abstractions strictly in intrinsic domain requirements. Cut off circular rationalizations, downstream caller accommodations, and treating legacy implementations as proof of necessity.
 - **Root-cause resolution.** Trace and solve problems at their fundamental architectural origin. Cut off symptomatic patches and local workarounds, regardless of implementation effort.
 - **Single source of truth (SSOT).** Maintain each piece of state, domain knowledge, and logic in exactly one authoritative location. Disallow redundant state tracking, duplicate representations, and split-brain synchronization.
-- **Modular decomposition.** Divide responsibilities across cohesive, decoupled modules with minimal public interfaces. Cut off monolithic structures, flat namespaces, and leaky internal abstractions.
+- **Modular decomposition.** Divide responsibilities across cohesive, decoupled modules with minimal public interfaces arranged as a clear, comprehensible directed acyclic graph (DAG), ensuring module boundaries and dependency directions are identifiable from directory structure and public interfaces alone. Eliminate circular dependencies by redefining module boundaries and responsibility ownership. Cut off monolithic structures, flat namespaces, and internal abstractions leaking beyond their intended scope.
 
 ---
 
@@ -18,14 +18,13 @@
 
 - **Grounding in active code.** Derive system behavior and facts strictly from the active workspace codebase. Disregard Git history and past iterations.
 - **Optimal end-state architecture.** Refactor decisively toward the cleanest global design. Disregard backward compatibility constraints and transitional or incremental stopgaps.
-- **Intentional documentation.** Express intent primarily through self-documenting code, reserving concise comments solely for non-obvious domain decisions; continuously reconcile and prune outdated comments. Do not generate documentation files unless explicitly requested.
+- **Zero code comments.** Express intent strictly through self-documenting code. Disallow code comments, which commonly cause—among other failure modes—redundancy (restating visible code), excuse-making that lets hacky workarounds pass and propagate across the codebase, and staleness (referencing obsolete implementation details). Move significant, non-obvious design decisions into ADRs instead of inline comments. Do not generate other documentation files unless explicitly requested.
 - **Atomic commits.** Write single-line commit messages that concisely capture core intent. Disallow multi-line bodies and verbose descriptions.
 
 ---
 
-## Documentation & Comment Editing
+## Documentation & ADR Editing
 
 - **Authoritative reference material.** Record only confirmed conclusions and official invariants as standalone reference material. Strip all discussion traces, historical narratives, debunked hypotheses, and conversational negations (e.g., "unlike before", "not A"). Retain negation strictly when defining an essential structural boundary.
 
 ---
-
