@@ -20,7 +20,7 @@ use super::operation_table::{
 };
 use super::provided_buffers::{PROVIDED_BUFFER_GROUP, ProvidedBufferLease, ProvidedBufferPool};
 use super::single_shot::{SingleShot, SingleShotShared, StableResources};
-use super::wake::{self, Rings};
+use super::wake::{self, Rings, WakeFailure};
 use crate::runtime::cores::{CoreId, WakeError};
 
 thread_local! {
@@ -140,8 +140,8 @@ pub(in crate::runtime) fn join(rings: Arc<Rings>, core: CoreId) -> io::Result<()
     })
 }
 
-/// 唤醒同组的 `core` 号核，随本核下一次进入内核提交；SQ 满时按序留到之后提交。暂时失败
-/// （`ENOMEM`、`EAGAIN`）的唤醒由 reactor 重发，别的失败由 [`drive`] 报告。
+/// 唤醒同组的 `core` 号核，随本核下一次进入内核提交；SQ 满时按序留到之后提交。暂时失败的唤醒由
+/// reactor 重发，别的失败由 [`drive`] 报告。
 pub(in crate::runtime) fn submit_wake(core: CoreId) {
     with_reactor(|reactor| {
         reactor
@@ -477,20 +477,18 @@ impl Reactor {
         Some(effects)
     }
 
-    /// 本核唤醒 `core` 号核失败，`result` 是负的 errno：暂时失败时重新排队，下一次进入内核时重发，
-    /// 别的失败交回。
-    ///
-    /// 目标环的属主线程已经退出（`EOWNERDEAD`）在这里是失败，在停机的唤醒
-    /// （[`wake::wake_from_outside`]）里不是，两者有意不同：运行期间同组的核消失是致命的，任何一个
-    /// 核退出，服务都会停下；停机时目标核已经退出，正是停机要达到的状态。
+    /// 目标环的属主线程已经退出在这里是失败，在停机的唤醒（[`wake::wake_from_outside`]）里不是：
+    /// 运行期间同组的核消失是致命的，任何一个核退出，服务都会停下；停机时目标核已经退出，正是停机
+    /// 要达到的状态。
     fn wake_failed(&mut self, core: CoreId, result: i32) -> Result<(), WakeError> {
-        match -result {
-            libc::ENOMEM | libc::EAGAIN => {
+        let errno = -result;
+        match WakeFailure::of(errno) {
+            WakeFailure::Transient => {
                 self.pending_submissions
                     .push_back(PendingSubmission::Wake(core));
                 Ok(())
             }
-            errno => Err(WakeError {
+            WakeFailure::TargetExited | WakeFailure::Permanent => Err(WakeError {
                 peer: core,
                 source: io::Error::from_raw_os_error(errno),
             }),

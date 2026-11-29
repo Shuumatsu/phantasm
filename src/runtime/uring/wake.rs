@@ -39,12 +39,26 @@ pub(super) fn entry(ring: RawFd, core: CoreId) -> squeue::Entry {
         .user_data(user_data)
 }
 
-/// 暂时失败的唤醒在 [`wake_from_outside`] 里至多重发的次数。
+pub(super) enum WakeFailure {
+    Transient,
+    TargetExited,
+    Permanent,
+}
+
+impl WakeFailure {
+    pub(super) fn of(errno: i32) -> Self {
+        match errno {
+            libc::ENOMEM | libc::EAGAIN => Self::Transient,
+            libc::EOWNERDEAD => Self::TargetExited,
+            _ => Self::Permanent,
+        }
+    }
+}
+
 const OUTSIDE_WAKE_ATTEMPTS: usize = 3;
 
 /// 不经本线程的 reactor 唤醒 `rings` 里每个已经发布了环的核：建一个临时环逐个投递，收齐全部结果，
-/// 返回唤醒失败的核。暂时失败（`ENOMEM`、`EAGAIN`）的唤醒重发；目标环的属主线程已经退出
-/// （`EOWNERDEAD`）不算失败，缘由见 `Reactor::wake_failed`。
+/// 返回唤醒失败的核。目标环的属主线程已经退出不算失败，缘由见 `Reactor::wake_failed`。
 pub(in crate::runtime) fn wake_from_outside(rings: &Rings) -> Vec<WakeError> {
     let mut pending: Vec<_> = rings
         .0
@@ -72,9 +86,13 @@ pub(in crate::runtime) fn wake_from_outside(rings: &Rings) -> Vec<WakeError> {
         };
         let mut retry = Vec::new();
         for (core, result) in results {
-            match -result {
-                0 | libc::EOWNERDEAD => {}
-                libc::ENOMEM | libc::EAGAIN if attempt < OUTSIDE_WAKE_ATTEMPTS => {
+            let errno = -result;
+            if errno == 0 {
+                continue;
+            }
+            match WakeFailure::of(errno) {
+                WakeFailure::TargetExited => {}
+                WakeFailure::Transient if attempt < OUTSIDE_WAKE_ATTEMPTS => {
                     retry.extend(
                         pending
                             .iter()
@@ -82,7 +100,9 @@ pub(in crate::runtime) fn wake_from_outside(rings: &Rings) -> Vec<WakeError> {
                             .filter(|&(_, target)| target == core),
                     );
                 }
-                errno => failures.push(failed(core, errno)),
+                WakeFailure::Transient | WakeFailure::Permanent => {
+                    failures.push(failed(core, errno));
+                }
             }
         }
         pending = retry;
