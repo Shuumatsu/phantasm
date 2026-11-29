@@ -1,68 +1,43 @@
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) enum CommandName {
-    Get,
-    Set,
-    GetMany,
-    SetMany,
-    Delete,
-    PushBack,
-    PopFront,
-    PopFrontBlocking,
-    BeginTransaction,
-    CommitTransaction,
-    DiscardTransaction,
-    Ping,
-    Hello,
+macro_rules! command_names {
+    ($($variant:ident => $name:literal),+ $(,)?) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub(super) enum CommandName {
+            $($variant),+
+        }
+
+        impl CommandName {
+            pub(super) fn parse(name: &[u8]) -> Option<Self> {
+                $(
+                    if name.eq_ignore_ascii_case($name.as_bytes()) {
+                        return Some(Self::$variant);
+                    }
+                )+
+                None
+            }
+
+            pub(super) fn canonical_name(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $name),+
+                }
+            }
+        }
+    };
 }
 
-/// 不得小于最长的受支持命令名。
-const MAX_COMMAND_NAME_LENGTH: usize = 16;
-
-impl CommandName {
-    pub(super) fn parse(name: &[u8]) -> Option<Self> {
-        if name.len() > MAX_COMMAND_NAME_LENGTH {
-            return None;
-        }
-        let mut uppercased = [0u8; MAX_COMMAND_NAME_LENGTH];
-        for (slot, byte) in uppercased.iter_mut().zip(name) {
-            *slot = byte.to_ascii_uppercase();
-        }
-
-        Some(match &uppercased[..name.len()] {
-            b"GET" => Self::Get,
-            b"SET" => Self::Set,
-            b"MGET" => Self::GetMany,
-            b"MSET" => Self::SetMany,
-            b"DEL" => Self::Delete,
-            b"RPUSH" => Self::PushBack,
-            b"LPOP" => Self::PopFront,
-            b"BLPOP" => Self::PopFrontBlocking,
-            b"MULTI" => Self::BeginTransaction,
-            b"EXEC" => Self::CommitTransaction,
-            b"DISCARD" => Self::DiscardTransaction,
-            b"PING" => Self::Ping,
-            b"HELLO" => Self::Hello,
-            _ => return None,
-        })
-    }
-
-    pub(super) fn canonical_name(self) -> &'static str {
-        match self {
-            Self::Get => "get",
-            Self::Set => "set",
-            Self::GetMany => "mget",
-            Self::SetMany => "mset",
-            Self::Delete => "del",
-            Self::PushBack => "rpush",
-            Self::PopFront => "lpop",
-            Self::PopFrontBlocking => "blpop",
-            Self::BeginTransaction => "multi",
-            Self::CommitTransaction => "exec",
-            Self::DiscardTransaction => "discard",
-            Self::Ping => "ping",
-            Self::Hello => "hello",
-        }
-    }
+command_names! {
+    Get => "get",
+    Set => "set",
+    GetMany => "mget",
+    SetMany => "mset",
+    Delete => "del",
+    PushBack => "rpush",
+    PopFront => "lpop",
+    PopFrontBlocking => "blpop",
+    BeginTransaction => "multi",
+    CommitTransaction => "exec",
+    DiscardTransaction => "discard",
+    Ping => "ping",
+    Hello => "hello",
 }
 
 #[cfg(test)]
