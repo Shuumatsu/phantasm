@@ -92,8 +92,9 @@ fn spawn_target(
     let (report, reported) = mpsc::channel();
     thread::spawn(move || {
         let mut ring = ring();
-        ring_sender.send(duplicate(&ring)).unwrap();
+        // 交回环之前计时：调用方拿到环之后才可能唤醒它，等过的下限不受本线程何时被调度影响。
         let started = Instant::now();
+        ring_sender.send(duplicate(&ring)).unwrap();
         wait(&mut ring);
         let waited = started.elapsed();
         let _ = report.send(Woken {

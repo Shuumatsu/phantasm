@@ -1129,6 +1129,8 @@ mod tests {
         let rings = join_group(1, here);
         let shared = rings.get(here).unwrap().try_clone_to_owned().unwrap();
         let wake = wake_user_data(here);
+        // 先计时再起线程：唤醒总在计时之后至少 50 ms，下限不受本线程何时被调度影响。
+        let started = Instant::now();
         thread::spawn(move || {
             thread::sleep(Duration::from_millis(50));
             let mut ring = IoUring::new(4).unwrap();
@@ -1139,7 +1141,6 @@ mod tests {
             ring.submit_and_wait(1).unwrap();
         });
 
-        let started = Instant::now();
         drive(Wait::Indefinitely).expect("加入之后，别的核的唤醒也值得等，且不是本核的唤醒失败");
         assert!(
             started.elapsed() >= Duration::from_millis(40),
