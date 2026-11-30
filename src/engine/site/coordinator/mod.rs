@@ -44,6 +44,19 @@ pub(super) struct Coordinator {
     /// 本核的核号：发出的单元地址带着它，存取时据此核对地址指向本核。
     here: CoreId,
     units: Slots<PendingUnit>,
+    units_local_contended: u64,
+    units_remote_single_shard: u64,
+    units_multi_shard: u64,
+    restarts: u64,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct CoordinatorSnapshot {
+    pub(super) pending_units: usize,
+    pub(super) units_local_contended: u64,
+    pub(super) units_remote_single_shard: u64,
+    pub(super) units_multi_shard: u64,
+    pub(super) restarts: u64,
 }
 
 struct PendingUnit {
@@ -115,8 +128,9 @@ impl PendingUnit {
         matches!(self.attachment, Attachment::Detached) && self.replies_due() == 0
     }
 
-    fn accept(&mut self, from: CoreId, report: Report, clock: &mut Clock) -> Effects {
+    fn accept(&mut self, from: CoreId, report: Report, clock: &mut Clock) -> (Effects, bool) {
         let mut effects = Effects::default();
+        let mut restarted = false;
         match (&mut self.phase, report) {
             (Phase::Gathering(gathering), Report::Executed(outcomes)) => {
                 gathering.fill(from, outcomes);
@@ -126,7 +140,7 @@ impl PendingUnit {
                 }
             }
             (Phase::Admitting(round), Report::Verdict(verdict)) => {
-                round.decide(from, verdict, clock, &mut effects.requests);
+                restarted = round.decide(from, verdict, clock, &mut effects.requests);
                 self.pass_lock_point(&mut effects);
             }
             (Phase::Admitting(round), Report::Granted(grant)) => {
@@ -176,7 +190,7 @@ impl PendingUnit {
             }
             _ => unreachable!("报告只交给阶段在等它的待定单元"),
         }
-        effects
+        (effects, restarted)
     }
 
     /// 准入中的单元各部分都获得授予时越过锁点，转去汇集含写部分的结果；只读的单元随即定下结果。
@@ -270,6 +284,20 @@ impl Coordinator {
         Self {
             here,
             units: Slots::new(),
+            units_local_contended: 0,
+            units_remote_single_shard: 0,
+            units_multi_shard: 0,
+            restarts: 0,
+        }
+    }
+
+    pub(super) fn snapshot(&self) -> CoordinatorSnapshot {
+        CoordinatorSnapshot {
+            pending_units: self.units.len(),
+            units_local_contended: self.units_local_contended,
+            units_remote_single_shard: self.units_remote_single_shard,
+            units_multi_shard: self.units_multi_shard,
+            restarts: self.restarts,
         }
     }
 
@@ -286,6 +314,7 @@ impl Coordinator {
         // 拆分重算站点判定当场准入时算过的散列：只发生在冷路径上，开销远小于跨核往返。
         let split = Split::route(operations, cores);
         if let &[shard] = split.shards() {
+            self.record_single_shard(shard);
             let part = split
                 .part(operations, 0)
                 .map(BorrowedOperation::into_owned)
@@ -293,6 +322,7 @@ impl Coordinator {
             let unit = self.insert(Phase::Gathering(Gathering::new(split)), observer);
             return (unit, Effects::requesting([(shard, Request::Execute(part))]));
         }
+        self.units_multi_shard += 1;
         let (round, requests) = AdmissionRound::new(split, clock.next(), operations);
         let unit = self.insert(Phase::Admitting(round), observer);
         (unit, Effects::requesting(requests))
@@ -305,9 +335,18 @@ impl Coordinator {
         key: Bytes,
         observer: &Observer,
     ) -> (UnitAddress, Effects) {
+        self.record_single_shard(shard);
         let unit = self.insert_pop_front_or_wait(shard, observer);
         let effects = Effects::requesting([(shard, Request::PopFrontOrWait { key })]);
         (unit, effects)
+    }
+
+    fn record_single_shard(&mut self, shard: CoreId) {
+        if shard == self.here {
+            self.units_local_contended += 1;
+        } else {
+            self.units_remote_single_shard += 1;
+        }
     }
 
     /// 插入附着于句柄、阻塞弹出已交给 `shard` 的待定单元，等它的 `Pop`。
@@ -343,8 +382,13 @@ impl Coordinator {
         report: Report,
         clock: &mut Clock,
     ) -> Effects {
-        self.transition(unit, |pending| pending.accept(from, report, clock))
-            .expect("待回复到齐之前待定单元不会回收")
+        let (effects, restarted) = self
+            .transition(unit, |pending| pending.accept(from, report, clock))
+            .expect("待回复到齐之前待定单元不会回收");
+        if restarted {
+            self.restarts += 1;
+        }
+        effects
     }
 
     /// 结果已定时取走结果，待定单元脱离句柄；否则留下 `waker`，换下的 waker 留到借用之外析构。

@@ -8,5 +8,6 @@ mod cross_thread;
 mod simulated;
 
 pub use cross_thread::{CoreMailbox, Inbox};
+pub(crate) use cross_thread::{MailboxMonitor, MailboxSnapshot};
 #[cfg(test)]
 pub(crate) use simulated::SimulatedNetwork;

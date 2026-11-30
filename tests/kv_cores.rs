@@ -724,3 +724,56 @@ fn client_ids_are_unique_across_cores() {
         );
     }
 }
+
+#[test]
+fn shared_memory_metrics_track_multi_core_unit_paths_and_vll() {
+    let metrics_path = std::env::temp_dir().join(format!(
+        "phantasm-kv-cores-metrics-{}.shm",
+        std::process::id()
+    ));
+    let cores = 2;
+    let address = start_server(ServerConfig {
+        cores,
+        vll_bucket_bits: 0,
+        metrics_path: Some(metrics_path.clone()),
+        ..ServerConfig::default()
+    });
+
+    let mut client = Client::connect_to(address);
+    let core = (client.hello() % cores as u64) as usize;
+    let local_key = phantasm::engine::key_on(cores, core, "m_local");
+    let remote_key = phantasm::engine::key_on(cores, 1 - core, "m_remote");
+
+    client.expect_reply_to(&["SET", &local_key, "1"], ok());
+    client.expect_reply_to(&["SET", &remote_key, "2"], ok());
+    client.expect_reply_to(&["MSET", &local_key, "3", &remote_key, "4"], ok());
+    // 让对端核也有一轮机会完成轮末发布：连接并向两个核各发一次请求。
+    let mut second = Client::connect_to(address);
+    second.expect_reply_to(&["GET", &local_key], Reply::bulk("3"));
+    second.expect_reply_to(&["GET", &remote_key], Reply::bulk("4"));
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let snapshot = loop {
+        let snap = phantasm::server::metrics::read_metrics(&metrics_path).expect("读取多核指标");
+        let totals = snap.totals();
+        if totals.shard_keys == 2
+            && totals.units_local_fast_total >= 1
+            && totals.units_remote_single_shard_total >= 1
+            && totals.units_multi_shard_total >= 1
+        {
+            break snap;
+        }
+        assert!(Instant::now() < deadline, "多核指标未及时收敛: {snap:?}");
+        thread::sleep(Duration::from_millis(5));
+    };
+
+    let totals = snapshot.totals();
+    assert_eq!(totals.shard_keys, 2);
+    assert!(
+        totals.vll_admitted_granted_total + totals.vll_admitted_queued_total >= 2,
+        "{totals:?}"
+    );
+    assert!(snapshot.cores.iter().all(|c| c.shard_keys == 1));
+
+    let _ = std::fs::remove_file(&metrics_path);
+}

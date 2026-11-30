@@ -7,7 +7,7 @@ use proptest::sample::Index;
 use super::access::Buckets;
 use super::{
     AccessIndices, Admitted, Departed, Mode, NotOutstanding, Phase, RegistrationId, Rejected,
-    SortKey, Vll,
+    SortKey, Vll, VllSnapshot,
 };
 
 const READ: Mode = Mode::Shared;
@@ -631,6 +631,66 @@ fn follows_the_model(
         harness.run(step)?;
     }
     harness.depart_all(order)
+}
+
+#[test]
+fn snapshot_tracks_admissions_rejections_and_sweep_truncation() {
+    let mut vll = vll_for(&[10, 20, 30]);
+    assert_eq!(vll.snapshot(), VllSnapshot::default());
+
+    let head = granted(admit(&mut vll, 10, &[(10, WRITE)], "head"));
+    let blocker = granted(admit(&mut vll, 20, &[(20, WRITE)], "blocker"));
+    // 后缀里已有排序键 20 的独占授予，排序键 15 冲突遭拒。
+    assert!(admit(&mut vll, 15, &[(20, READ)], "rejected").is_err());
+    // 排序键 30 等 blocker，排序键 40 等 head。
+    let behind_blocker = queued(admit(&mut vll, 30, &[(20, WRITE)], "behind_blocker"));
+    let behind_head = queued(admit(&mut vll, 40, &[(10, WRITE)], "behind_head"));
+
+    assert_eq!(
+        vll.snapshot(),
+        VllSnapshot {
+            in_flight: 4,
+            queued: 2,
+            admitted_granted: 2,
+            admitted_queued: 2,
+            rejected: 1,
+            sweeps: 0,
+            sweep_scanned: 0,
+            sweep_granted: 0,
+            sweep_budget_exhausted: 0,
+            sweep_max_scanned: 0,
+        }
+    );
+
+    // blocker 离开之后队列剩 [10(G), 30(Q), 40(Q)]：预算 1 只扫过 10，身后还有排队登记。
+    assert_eq!(depart(&mut vll, blocker).granted, None);
+    assert!(sweep(&mut vll, 1).is_empty());
+    assert_eq!(vll.snapshot().sweeps, 1);
+    assert_eq!(vll.snapshot().sweep_scanned, 1);
+    assert_eq!(vll.snapshot().sweep_budget_exhausted, 1);
+    assert_eq!(vll.snapshot().sweep_max_scanned, 1);
+
+    // 足够预算扫完 3 个登记，授予 30，40 仍等 10。
+    assert_eq!(sweep(&mut vll, 8), [behind_blocker]);
+    assert_eq!(depart(&mut vll, head).granted, None);
+    assert_eq!(depart(&mut vll, behind_blocker).granted, Some(behind_head));
+    assert_eq!(depart(&mut vll, behind_head).granted, None);
+
+    assert_eq!(
+        vll.snapshot(),
+        VllSnapshot {
+            in_flight: 0,
+            queued: 0,
+            admitted_granted: 2,
+            admitted_queued: 2,
+            rejected: 1,
+            sweeps: 2,
+            sweep_scanned: 4,
+            sweep_granted: 1,
+            sweep_budget_exhausted: 1,
+            sweep_max_scanned: 3,
+        }
+    );
 }
 
 proptest! {

@@ -27,7 +27,9 @@ use crate::engine::shard::{BlockingPopKey, Handoff, PopOutcome, Shard, WaiterId}
 use crate::engine::vocabulary::operation::{AccessMode, BorrowedOperation, Outcome, OwnedOutcomes};
 use crate::engine::vocabulary::unit::Operations;
 use crate::engine::vocabulary::unit_address::UnitAddress;
-use crate::vll::{AccessIndices, Admitted, Departed, Mode, RegistrationId, Rejected, SortKey, Vll};
+use crate::vll::{
+    AccessIndices, Admitted, Departed, Mode, RegistrationId, Rejected, SortKey, Vll, VllSnapshot,
+};
 
 /// VLL 的桶哈希散列整个键，种子与路由不同：路由只散列 hash tag，同一个 tag 下的键仍落进各自的桶。
 const BUCKETS: FixedState = FixedState::with_seed(0x766c_6c5f_6275_636b);
@@ -215,6 +217,14 @@ impl Participant {
     /// 本 shard 需要扫描：最近一次离开之后仍有排队的登记，并且此后没有扫描过。
     pub(super) fn needs_sweep(&self) -> bool {
         self.vll.needs_sweep()
+    }
+
+    pub(super) fn shard_counts(&self) -> (usize, usize) {
+        (self.shard.key_count(), self.shard.waiter_count())
+    }
+
+    pub(super) fn vll_snapshot(&self) -> VllSnapshot {
+        self.vll.snapshot()
     }
 
     /// shard 上没有等待者，VLL 里没有登记。

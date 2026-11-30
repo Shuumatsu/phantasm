@@ -46,7 +46,29 @@ struct Outbound<M> {
     to: usize,
     producer: OnceCell<Producer<M>>,
     overflow: RefCell<VecDeque<M>>,
+    overflow_messages: Cell<u64>,
     pushed: Cell<bool>,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MailboxSnapshot {
+    pub(crate) overflow_depth: usize,
+    pub(crate) overflow_messages_total: u64,
+}
+
+trait MailboxProbe {
+    fn snapshot(&self) -> MailboxSnapshot;
+}
+
+#[derive(Clone)]
+pub(crate) struct MailboxMonitor {
+    probe: Rc<dyn MailboxProbe>,
+}
+
+impl MailboxMonitor {
+    pub(crate) fn snapshot(&self) -> MailboxSnapshot {
+        self.probe.snapshot()
+    }
 }
 
 struct Inbound<M> {
@@ -127,6 +149,7 @@ impl<M> CoreMailbox<M> {
                     to: peer,
                     producer: OnceCell::new(),
                     overflow: RefCell::default(),
+                    overflow_messages: Cell::new(0),
                     pushed: Cell::new(false),
                 })
             })
@@ -167,6 +190,29 @@ impl<M> AttachedMailbox<M> {
             .iter()
             .flatten()
             .any(|inbound| inbound.consumer.has_message())
+    }
+}
+
+impl<M: 'static> Inbox<M> {
+    pub(crate) fn monitor(&self) -> MailboxMonitor {
+        MailboxMonitor {
+            probe: Rc::clone(&self.mailbox) as Rc<dyn MailboxProbe>,
+        }
+    }
+}
+
+impl<M> MailboxProbe for AttachedMailbox<M> {
+    fn snapshot(&self) -> MailboxSnapshot {
+        let mut overflow_depth = 0;
+        let mut overflow_messages_total = 0;
+        for outbound in self.outbound.iter().flatten() {
+            overflow_depth += outbound.overflow.borrow().len();
+            overflow_messages_total += outbound.overflow_messages.get();
+        }
+        MailboxSnapshot {
+            overflow_depth,
+            overflow_messages_total,
+        }
     }
 }
 
@@ -212,6 +258,7 @@ impl<M> Outbound<M> {
         let mut overflow = self.overflow.borrow_mut();
         if !overflow.is_empty() {
             overflow.push_back(message);
+            self.overflow_messages.set(self.overflow_messages.get() + 1);
             return false;
         }
         if let Some(producer) = self.connect_producer() {
@@ -222,6 +269,7 @@ impl<M> Outbound<M> {
                 }
                 Err(message) => {
                     overflow.push_back(message);
+                    self.overflow_messages.set(self.overflow_messages.get() + 1);
                     producer.set_congested(true);
                     false
                 }
@@ -229,6 +277,7 @@ impl<M> Outbound<M> {
         }
 
         overflow.push_back(message);
+        self.overflow_messages.set(self.overflow_messages.get() + 1);
         let link = self.network.link(self.from, self.to);
         link.sender_waiting.store(true, Ordering::Release);
         fence(Ordering::SeqCst);
@@ -436,11 +485,14 @@ mod tests {
 
         let mut mailboxes = CoreMailbox::network(2, 2);
         let peer_mailbox = mailboxes.pop().unwrap();
-        let (sender_mailbox, _sender_inbox) = mailboxes.pop().unwrap().split();
+        let (sender_mailbox, sender_inbox) = mailboxes.pop().unwrap().split();
+        let sender_monitor = sender_inbox.monitor();
 
         for message in [10, 20, 30] {
             sender_mailbox.send(PEER, message);
         }
+        assert_eq!(sender_monitor.snapshot().overflow_depth, 3);
+        assert_eq!(sender_monitor.snapshot().overflow_messages_total, 3);
         sender_stand_in.park();
 
         let mut peer_loop = EventLoop::join(&IoUringConfig::default(), peer_member).unwrap();
@@ -449,6 +501,7 @@ mod tests {
         assert_eq!(wakes(&mut sender_ring), 1);
 
         sender_mailbox.poll();
+        assert_eq!(sender_monitor.snapshot().overflow_depth, 1);
         assert_eq!(peer_inbox.try_receive(), Some((CoreId::new(0), 10)));
         assert_eq!(peer_inbox.try_receive(), Some((CoreId::new(0), 20)));
         assert_eq!(peer_inbox.try_receive(), None);
@@ -456,6 +509,8 @@ mod tests {
         peer_loop.block_on(async {}).unwrap();
         assert_eq!(wakes(&mut sender_ring), 1);
         sender_mailbox.poll();
+        assert_eq!(sender_monitor.snapshot().overflow_depth, 0);
+        assert_eq!(sender_monitor.snapshot().overflow_messages_total, 3);
         assert_eq!(peer_inbox.try_receive(), Some((CoreId::new(0), 30)));
     }
 

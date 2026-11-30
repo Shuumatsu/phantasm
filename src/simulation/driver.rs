@@ -6,6 +6,7 @@
 use std::collections::VecDeque;
 use std::mem;
 use std::ops::ControlFlow;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
@@ -18,7 +19,8 @@ use crate::engine::{Engine, key_on};
 use crate::redis::testing::Replies;
 use crate::redis::wire::encode_request;
 use crate::redis::{
-    BlockingTimeout, Cancellation, Processed, ReplyFate, Sequencer, TransactionQueueLimits,
+    BlockingTimeout, Cancellation, Processed, ProtocolStats, ReplyFate, Sequencer,
+    TransactionQueueLimits,
 };
 use crate::runtime::testing::Flag;
 
@@ -86,6 +88,7 @@ impl<'e> Live<'e> {
             flag,
             sequencer: Sequencer::new(
                 engine,
+                Rc::new(ProtocolStats::new()),
                 client_id,
                 TransactionQueueLimits::default(),
                 INPUT_LIMIT,

@@ -7,6 +7,7 @@ use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
+use super::metrics::ClusterMetrics;
 use super::per_core::{self, CoreError, CoreSetup};
 use super::placement::plan_placements;
 use crate::config::{ConfigError, ServerConfig};
@@ -27,6 +28,8 @@ pub enum BindError {
     Config(#[from] ConfigError),
     #[error("无法监听：{0}")]
     Io(#[from] io::Error),
+    #[error("无法建立共享内存指标表：{0}")]
+    Metrics(#[source] io::Error),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -43,6 +46,7 @@ pub enum RunError {
 pub struct Server {
     config: ServerConfig,
     listeners: Vec<TcpListener>,
+    metrics: Arc<ClusterMetrics>,
 }
 
 impl Server {
@@ -61,7 +65,13 @@ impl Server {
             }
             listeners
         };
-        Ok(Self { config, listeners })
+        let port = listeners[0].local_address().port();
+        let metrics = Arc::new(ClusterMetrics::create(&config, port).map_err(BindError::Metrics)?);
+        Ok(Self {
+            config,
+            listeners,
+            metrics,
+        })
     }
 
     pub fn local_address(&self) -> SocketAddr {
@@ -73,7 +83,11 @@ impl Server {
     /// 返回第一个退出的核的缘由；唤醒失败的核不等它的线程。panic 展开的构建（开发与测试）里，核
     /// 的 panic 也作为缘由返回；release 构建的 panic 直接中止进程。
     pub fn run(self) -> Result<Infallible, RunError> {
-        let Self { config, listeners } = self;
+        let Self {
+            config,
+            listeners,
+            metrics,
+        } = self;
         let cores = listeners.len();
         let placements = plan_placements(cores);
         let (members, shutdown) = group(cores);
@@ -87,6 +101,7 @@ impl Server {
         };
         let config = Arc::new(config);
         let epoch = Instant::now();
+        metrics.mark_started();
         let (exits, first_exit) = mpsc::channel();
         let mut threads = Vec::with_capacity(cores);
         let mut spawn_failure = None;
@@ -105,6 +120,7 @@ impl Server {
                 mailbox,
                 epoch,
                 config: Arc::clone(&config),
+                metrics: Arc::clone(&metrics),
             };
             let exits = exits.clone();
             let spawned = thread::Builder::new()

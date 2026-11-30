@@ -32,8 +32,7 @@ impl KeyValueStore {
         }
     }
 
-    #[cfg(test)]
-    fn key_count(&self) -> usize {
+    pub(super) fn key_count(&self) -> usize {
         self.entries.len()
     }
 

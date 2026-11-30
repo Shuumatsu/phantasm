@@ -106,6 +106,21 @@ pub(crate) use vocabulary::unit::Unit;
 use vocabulary::unit_address::UnitAddress;
 
 use crate::runtime::cores::{CoreId, Mailbox};
+use crate::vll::VllSnapshot;
+
+/// 本核 engine 的瞬时状态与累计执行计数快照。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct EngineSnapshot {
+    pub(crate) keys: usize,
+    pub(crate) blocked_waiters: usize,
+    pub(crate) pending_units: usize,
+    pub(crate) units_local_fast: u64,
+    pub(crate) units_local_contended: u64,
+    pub(crate) units_remote_single_shard: u64,
+    pub(crate) units_multi_shard: u64,
+    pub(crate) vll_restarts: u64,
+    pub(crate) vll: VllSnapshot,
+}
 
 /// 本核的 engine 门面。
 pub(crate) struct Engine {
@@ -139,7 +154,7 @@ impl Engine {
     #[inline(always)]
     pub(crate) fn submit<'k>(&self, unit: Unit<'k>) -> Submitted<'_, 'k> {
         let operations = unit.into_operations();
-        let site = self.site.borrow_mut();
+        let mut site = self.site.borrow_mut();
         if !site.admits_locally(&operations) {
             hint::cold_path();
             return Submitted::Pending(Handle::new(&self.site, coordinate(site, operations)));
@@ -185,6 +200,10 @@ impl Engine {
                 site.poll_until_sweep_needed(context.waker())
             })
         })
+    }
+
+    pub(crate) fn snapshot(&self) -> EngineSnapshot {
+        self.site.borrow().snapshot()
     }
 
     /// 本核的队列为空，协调者没有待定单元，shard 上没有等待者，VLL 里没有登记。

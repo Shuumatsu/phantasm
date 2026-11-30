@@ -16,7 +16,7 @@ use crate::config::ConnectionLimits;
 use crate::engine::Engine;
 use crate::net::{Receiver, TcpStream};
 use crate::redis::wire::AssemblyError;
-use crate::redis::{Cancellation, Processed, ReplyFate, Sequencer, write_error};
+use crate::redis::{Cancellation, Processed, ProtocolStats, ReplyFate, Sequencer, write_error};
 use crate::runtime::executor::{spawn, yield_now};
 use crate::runtime::timers::sleep_until;
 use crate::runtime::uring::ProvidedBufferLease;
@@ -39,6 +39,7 @@ pub(super) fn serve(
     permit: ConnectionPermit,
     client_id: u64,
     engine: &Rc<Engine>,
+    protocol_stats: &Rc<ProtocolStats>,
     limits: ConnectionLimits,
     core_output: &Rc<WatermarkGate>,
 ) {
@@ -46,11 +47,17 @@ pub(super) fn serve(
         client_id,
         stream,
         outbox: Outbox::new(limits.output, Rc::clone(core_output)),
-        _permit: permit,
+        _permit: permit.into_connected(),
     });
 
     spawn(write_loop(Rc::clone(&connection))).detach();
-    spawn(read_loop(connection, Rc::clone(engine), limits)).detach();
+    spawn(read_loop(
+        connection,
+        Rc::clone(engine),
+        Rc::clone(protocol_stats),
+        limits,
+    ))
+    .detach();
 }
 
 /// 读取任务停驻时等的是什么，据此选出交给 outbox 的 [`HoldPolicy`]：此前编码的回复先冲刷还是
@@ -112,8 +119,15 @@ impl From<Aborted> for ReadEnd {
     }
 }
 
-async fn read_loop(connection: Rc<Connection>, engine: Rc<Engine>, limits: ConnectionLimits) {
-    let Err(end) = Reader::new(&connection, &engine, &limits).run().await;
+async fn read_loop(
+    connection: Rc<Connection>,
+    engine: Rc<Engine>,
+    protocol_stats: Rc<ProtocolStats>,
+    limits: ConnectionLimits,
+) {
+    let Err(end) = Reader::new(&connection, &engine, protocol_stats, &limits)
+        .run()
+        .await;
     let Connection {
         client_id, outbox, ..
     } = &*connection;
@@ -143,6 +157,7 @@ impl<'connection> Reader<'connection> {
     fn new(
         connection: &'connection Connection,
         engine: &'connection Engine,
+        protocol_stats: Rc<ProtocolStats>,
         limits: &ConnectionLimits,
     ) -> Self {
         Self {
@@ -151,6 +166,7 @@ impl<'connection> Reader<'connection> {
                 .receiver(limits.unclaimed_buffer_threshold),
             sequencer: Sequencer::new(
                 engine,
+                protocol_stats,
                 connection.client_id,
                 limits.transaction_queue,
                 limits.unprocessed_input_limit,
@@ -344,8 +360,8 @@ mod tests {
     use socket2::{Domain, Socket, Type};
 
     use super::{
-        Connection, Engine, HoldPolicy, Outbox, Pause, Processed, Reader, ReaderWait, Sequencer,
-        pace, serve, write_responses,
+        Connection, Engine, HoldPolicy, Outbox, Pause, Processed, ProtocolStats, Reader,
+        ReaderWait, Sequencer, pace, serve, write_responses,
     };
     use crate::config::{ConnectionLimits, ServerConfig};
     use crate::engine::key_on;
@@ -375,6 +391,7 @@ mod tests {
     /// 默认配置下单核服务里连接取用的一切。
     struct Core {
         engine: Rc<Engine>,
+        protocol_stats: Rc<ProtocolStats>,
         limits: ConnectionLimits,
         output: Rc<WatermarkGate>,
     }
@@ -387,13 +404,22 @@ mod tests {
             };
             Self {
                 engine: Rc::new(engine),
+                protocol_stats: Rc::new(ProtocolStats::new()),
                 limits: config.limits,
                 output: Rc::new(WatermarkGate::new(config.core_output())),
             }
         }
 
         fn serve(&self, stream: TcpStream, permit: ConnectionPermit) {
-            serve(stream, permit, 1, &self.engine, self.limits, &self.output);
+            serve(
+                stream,
+                permit,
+                1,
+                &self.engine,
+                &self.protocol_stats,
+                self.limits,
+                &self.output,
+            );
         }
     }
 
@@ -426,9 +452,12 @@ mod tests {
         spawn({
             let connection = Rc::clone(&connection);
             let engine = Rc::clone(&core.engine);
+            let protocol_stats = Rc::clone(&core.protocol_stats);
             let limits = core.limits;
             async move {
-                let Err(_end) = Reader::new(&connection, &engine, &limits).run().await;
+                let Err(_end) = Reader::new(&connection, &engine, protocol_stats, &limits)
+                    .run()
+                    .await;
             }
         })
         .detach();
@@ -571,6 +600,7 @@ mod tests {
         let limits = ConnectionLimits::default();
         let mut sequencer = Sequencer::new(
             engine,
+            Rc::new(ProtocolStats::new()),
             1,
             limits.transaction_queue,
             limits.unprocessed_input_limit,

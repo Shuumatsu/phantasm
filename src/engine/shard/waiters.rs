@@ -83,6 +83,10 @@ impl<T> ListWaiters<T> {
         }
     }
 
+    pub(super) fn waiter_count(&self) -> usize {
+        self.nodes.len()
+    }
+
     #[cfg(test)]
     pub(super) fn queue_count(&self) -> usize {
         self.queues.len()

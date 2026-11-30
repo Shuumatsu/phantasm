@@ -115,14 +115,14 @@ impl AdmissionRound {
             .count()
     }
 
-    /// `from` 上那个部分的裁决。
+    /// `from` 上那个部分的裁决；开启了新一轮时返回 `true`。
     pub(super) fn decide(
         &mut self,
         from: CoreId,
         verdict: Verdict,
         clock: &mut Clock,
         requests: &mut Requests,
-    ) {
+    ) -> bool {
         let index = position(&self.split, from);
         let PartAdmission::Requested { key } = self.admissions[index] else {
             unreachable!("裁决只交给在等它的部分")
@@ -131,9 +131,11 @@ impl AdmissionRound {
         match verdict {
             Verdict::Granted(grant) if !outdated => {
                 self.admissions[index] = PartAdmission::Granted(grant);
+                false
             }
             Verdict::Queued(registration) if !outdated => {
                 self.admissions[index] = PartAdmission::Queued { registration };
+                false
             }
             // 过时的登记以本轮的排序键重新准入。
             Verdict::Granted(Grant { registration, .. }) | Verdict::Queued(registration) => {
@@ -141,6 +143,7 @@ impl AdmissionRound {
                     registration,
                     key,
                 });
+                false
             }
             Verdict::Rejected {
                 conflict,
@@ -149,10 +152,12 @@ impl AdmissionRound {
                 clock.observe(conflict);
                 if conflict > self.key {
                     self.restart(index, operations, clock, requests);
+                    true
                 } else {
                     assert!(outdated, "拒绝来自排序键更大的已授予登记");
                     // 冲突的登记排在本轮之前：以本轮的排序键重新准入，至多排队。
                     self.request(index, requests, |key| Request::Admit { key, operations });
+                    false
                 }
             }
         }

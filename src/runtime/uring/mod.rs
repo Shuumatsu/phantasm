@@ -24,8 +24,11 @@ pub(crate) use multi_shot::{MultiShot, ResultKind};
 pub(crate) use provided_buffers::{PROVIDED_BUFFER_GROUP, ProvidedBufferLease};
 pub use reactor::IoUringConfig;
 pub(super) use reactor::{DriveError, ReactorGuard, Wait, drive, install, join, submit_wake};
+pub(crate) use reactor::{
+    UringSnapshot, snapshot, start_multi_shot, start_single_shot,
+    wait_for_provided_buffer_admission,
+};
 #[cfg(test)]
 pub(crate) use reactor::{leased_provided_buffer_count, tracked_operation_count};
-pub(crate) use reactor::{start_multi_shot, start_single_shot, wait_for_provided_buffer_admission};
 pub(crate) use rearm::{Arm, RearmingMultiShot};
 pub(super) use wake::{Rings, wake_from_outside};

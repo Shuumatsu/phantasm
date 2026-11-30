@@ -43,11 +43,24 @@ pub(super) trait Poller {
     fn has_work(&self) -> bool;
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct EventLoopSnapshot {
+    pub(crate) rounds: u64,
+    pub(crate) busy_nanos_total: u64,
+    pub(crate) max_round_nanos: u64,
+}
+
+type RoundObserver = Box<dyn Fn(Instant, EventLoopSnapshot)>;
+
 pub struct EventLoop {
     /// 卸载时最先放下，见 [`EventLoop`] 的 `Drop`。
     reactor: Option<uring::ReactorGuard>,
     member: Member,
     pollers: Vec<Rc<dyn Poller>>,
+    rounds: u64,
+    busy_nanos_total: u64,
+    max_round_nanos: u64,
+    round_observer: Option<RoundObserver>,
 }
 
 impl Drop for EventLoop {
@@ -80,7 +93,27 @@ impl EventLoop {
             reactor: Some(uring::install(config)?),
             member,
             pollers: Vec::new(),
+            rounds: 0,
+            busy_nanos_total: 0,
+            max_round_nanos: 0,
+            round_observer: None,
         })
+    }
+
+    /// 注册每轮用户态任务执行完毕、进入内核之前的观察回调。
+    pub(crate) fn set_round_observer(
+        &mut self,
+        observer: impl Fn(Instant, EventLoopSnapshot) + 'static,
+    ) {
+        self.round_observer = Some(Box::new(observer));
+    }
+
+    pub(crate) fn snapshot(&self) -> EventLoopSnapshot {
+        EventLoopSnapshot {
+            rounds: self.rounds,
+            busy_nanos_total: self.busy_nanos_total,
+            max_round_nanos: self.max_round_nanos,
+        }
     }
 
     pub(super) fn core(&self) -> CoreId {
@@ -111,11 +144,22 @@ impl EventLoop {
         executor::spawn(async move { sink.set(Some(future.await)) }).detach();
 
         loop {
+            let round_start = Instant::now();
             for poller in &self.pollers {
                 poller.poll();
             }
             executor::requeue_yielded_tasks();
             executor::run_ready_tasks();
+            let round_end = Instant::now();
+            let round_nanos =
+                u64::try_from(round_end.saturating_duration_since(round_start).as_nanos())
+                    .unwrap_or(u64::MAX);
+            self.rounds += 1;
+            self.busy_nanos_total = self.busy_nanos_total.saturating_add(round_nanos);
+            self.max_round_nanos = self.max_round_nanos.max(round_nanos);
+            if let Some(observer) = &self.round_observer {
+                observer(round_end, self.snapshot());
+            }
             if let Some(output) = output.take() {
                 if !self.pollers.is_empty() {
                     self.enter_kernel(Wait::Never)?;
@@ -123,7 +167,7 @@ impl EventLoop {
                 return Ok(output);
             }
 
-            timers::wake_expired(Instant::now());
+            timers::wake_expired(round_end);
             let max_wait = match (
                 executor::has_tasks_for_next_round(),
                 timers::next_deadline(),

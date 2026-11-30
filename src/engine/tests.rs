@@ -1962,4 +1962,83 @@ mod observe {
         assert_eq!(popped(&mut waiter), None);
         assert!(cores.are_quiescent());
     }
+
+    #[test]
+    fn snapshot_classifies_unit_paths_restarts_and_shard_state() {
+        // 1 个桶：同 shard 上的写与一切后续访问冲突，便于构造本核冲突排队与跨核拒绝重启。
+        let cores = Cores::with_bucket_bits(2, 0);
+        let (local, remote, list) = (
+            key_on(cores.count(), 0, "local"),
+            key_on(cores.count(), 1, "remote"),
+            key_on(cores.count(), 0, "list"),
+        );
+
+        // 1. 本核当场准入：写 local + 本核空列表阻塞弹出入队等待者。
+        ready(
+            cores
+                .engine(0)
+                .submit(unit_of(&[set_operation(&local, b"v0")])),
+        )
+        .stored();
+        let mut waiter = blocking_pop(cores.engine(0), list.as_bytes());
+        assert_eq!(cores.engine(0).snapshot().keys, 1);
+        assert_eq!(cores.engine(0).snapshot().blocked_waiters, 1);
+        assert_eq!(cores.engine(0).snapshot().units_local_fast, 2);
+
+        // 2. 远端单 shard 单元。
+        let mut remote_set = pending(
+            cores
+                .engine(0)
+                .submit(unit_of(&[set_operation(&remote, b"v0")])),
+        );
+        cores.settle();
+        completed(&mut remote_set).stored();
+        assert_eq!(cores.engine(0).snapshot().units_remote_single_shard, 1);
+
+        // 3. 多 shard 单元占据核 0 的 VLL 授予之后，核 0 上的本核单 shard 写进入冲突排队。
+        cores.clock(0).set(10);
+        cores.clock(1).set(20);
+        let mut first_multi = pending(cores.engine(0).submit(unit_of(&[
+            set_operation(&local, b"v1"),
+            set_operation(&remote, b"v1"),
+        ])));
+        // 核 1 上排序键更大的多 shard 单元先在核 1 获得授予，随后让核 0 的 `Admit` 在核 1 遭拒并开启新一轮。
+        let mut second_multi = pending(cores.engine(1).submit(unit_of(&[
+            set_operation(&local, b"v2"),
+            set_operation(&remote, b"v2"),
+        ])));
+        let mut contended_local = pending(
+            cores
+                .engine(0)
+                .submit(unit_of(&[set_operation(&local, b"v3")])),
+        );
+        assert_eq!(cores.engine(0).snapshot().units_local_contended, 1);
+        assert_eq!(cores.engine(0).snapshot().units_multi_shard, 1);
+        assert!(cores.engine(0).snapshot().pending_units >= 3);
+
+        cores.settle();
+        let mut out1 = completed(&mut first_multi);
+        out1.stored();
+        out1.stored();
+        drop(out1);
+        let mut out2 = completed(&mut second_multi);
+        out2.stored();
+        out2.stored();
+        drop(out2);
+        completed(&mut contended_local).stored();
+
+        waiter.cancel_wait();
+        assert_eq!(popped(&mut waiter), None);
+        assert!(cores.are_quiescent());
+
+        let core0 = cores.engine(0).snapshot();
+        let core1 = cores.engine(1).snapshot();
+        assert_eq!(core0.blocked_waiters, 0);
+        assert_eq!(core0.pending_units, 0);
+        assert!(
+            core0.vll_restarts + core1.vll_restarts >= 1,
+            "乱序的多 shard 竞争应当触发至少一次新一轮重启"
+        );
+        assert!(core0.vll.rejected + core1.vll.rejected >= 1);
+    }
 }

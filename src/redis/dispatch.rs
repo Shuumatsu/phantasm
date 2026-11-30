@@ -1,11 +1,14 @@
 //! 一帧请求的处理：解析之后事务打开时交给会话排队，否则按 [`plan`] 执行；当场完成的写回复，
 //! 没有当场完成的交回挂起的回复。
 
-use super::command::{BorrowedCommand, OwnedCommand, Request, TransactionControl, parse_request};
+use super::command::{
+    BorrowedCommand, CommandName, OwnedCommand, Request, TransactionControl, parse_request,
+};
 use super::pending::PendingReply;
 use super::reply::{write_blocking_pop, write_engine_free, write_outcomes};
 use super::session::{Enqueued, Session, TransactionError};
 use super::sink::{ReplySink, write_error};
+use super::stats::ProtocolStats;
 use super::translate::{Plan, UnitReply, plan, unit_for_transaction};
 use super::wire::{ErrorReply, RequestFrame};
 use crate::engine::{Engine, Submitted};
@@ -23,23 +26,27 @@ pub(super) fn handle_request<'engine>(
     frame: &RequestFrame<'_>,
     session: &mut Session,
     engine: &'engine Engine,
+    stats: &ProtocolStats,
     sink: &impl ReplySink,
 ) -> Handled<'engine> {
     let command = match parse_request(frame.name(), frame.arguments()) {
         Ok(Request::Transaction(control)) => {
-            return control_transaction(control, session, engine, sink);
+            return control_transaction(control, session, engine, stats, sink);
         }
         Ok(Request::Command(command)) => command,
-        Err(error) => return reject(session, sink, &error),
+        Err(error) => return reject(session, stats, sink, &error),
     };
 
     match session.enqueue(command) {
-        Enqueued::NoTransaction => run(&command, session.client_id(), engine, sink),
+        Enqueued::NoTransaction => {
+            stats.record_command(command.name());
+            run(&command, session.client_id(), engine, stats, sink)
+        }
         Enqueued::Queued => {
             sink.reply(|encoder| encoder.simple_string("QUEUED"));
             Handled::Replied
         }
-        Enqueued::Rejected(error) => reject(session, sink, &error),
+        Enqueued::Rejected(error) => reject(session, stats, sink, &error),
     }
 }
 
@@ -47,6 +54,7 @@ fn run<'engine>(
     command: &BorrowedCommand<'_>,
     client_id: u64,
     engine: &'engine Engine,
+    stats: &ProtocolStats,
     sink: &impl ReplySink,
 ) -> Handled<'engine> {
     match plan(command, client_id) {
@@ -55,11 +63,11 @@ fn run<'engine>(
             Handled::Replied
         }
 
-        Plan::Unit(unit, reply) => reply_or_pend(engine.submit(unit), reply, sink),
+        Plan::Unit(unit, reply) => reply_or_pend(engine.submit(unit), reply, stats, sink),
 
         Plan::BlockingPop { key, timeout } => match engine.pop_front_or_wait(key) {
             Submitted::Ready(mut outcomes) => {
-                sink.reply(|encoder| write_blocking_pop(encoder, key, outcomes.popped()));
+                sink.reply(|encoder| write_blocking_pop(encoder, key, outcomes.popped(), stats));
                 Handled::Replied
             }
             Submitted::Pending(handle) => {
@@ -73,14 +81,30 @@ fn control_transaction<'engine>(
     control: TransactionControl,
     session: &mut Session,
     engine: &'engine Engine,
+    stats: &ProtocolStats,
     sink: &impl ReplySink,
 ) -> Handled<'engine> {
     match control {
-        TransactionControl::Begin => write_ok_or_error(sink, session.multi()),
-        TransactionControl::Discard => write_ok_or_error(sink, session.discard()),
+        TransactionControl::Begin => {
+            write_ok_or_error(sink, stats, CommandName::BeginTransaction, session.multi());
+        }
+        TransactionControl::Discard => {
+            write_ok_or_error(
+                sink,
+                stats,
+                CommandName::DiscardTransaction,
+                session.discard(),
+            );
+        }
         TransactionControl::Commit => match session.exec() {
-            Ok(queued) => return exec_queued(&queued, session.client_id(), engine, sink),
-            Err(error) => write_error(sink, &error),
+            Ok(queued) => {
+                stats.record_command(CommandName::CommitTransaction);
+                return exec_queued(&queued, session.client_id(), engine, stats, sink);
+            }
+            Err(error) => {
+                stats.record_rejected();
+                write_error(sink, &error);
+            }
         },
     }
     Handled::Replied
@@ -90,10 +114,14 @@ fn exec_queued<'engine>(
     queued: &[OwnedCommand],
     client_id: u64,
     engine: &'engine Engine,
+    stats: &ProtocolStats,
     sink: &impl ReplySink,
 ) -> Handled<'engine> {
+    for command in queued {
+        stats.record_command(command.name());
+    }
     let (unit, reply) = unit_for_transaction(queued, client_id);
-    reply_or_pend(engine.submit(unit), reply, sink)
+    reply_or_pend(engine.submit(unit), reply, stats, sink)
 }
 
 /// 单元当场完成时立即写回复，否则连同回复的形状交给调用方等待。
@@ -102,11 +130,12 @@ fn exec_queued<'engine>(
 fn reply_or_pend<'engine>(
     submitted: Submitted<'engine, '_>,
     reply: UnitReply,
+    stats: &ProtocolStats,
     sink: &impl ReplySink,
 ) -> Handled<'engine> {
     match submitted {
         Submitted::Ready(mut outcomes) => {
-            sink.reply(|encoder| write_outcomes(encoder, &reply, &mut outcomes));
+            sink.reply(|encoder| write_outcomes(encoder, &reply, &mut outcomes, stats));
             Handled::Replied
         }
         Submitted::Pending(handle) => Handled::Awaiting(PendingReply::outcomes(handle, reply)),
@@ -115,18 +144,31 @@ fn reply_or_pend<'engine>(
 
 fn reject<'engine>(
     session: &mut Session,
+    stats: &ProtocolStats,
     sink: &impl ReplySink,
     error: &impl ErrorReply,
 ) -> Handled<'engine> {
+    stats.record_rejected();
     write_error(sink, error);
     session.command_rejected();
     Handled::Replied
 }
 
-fn write_ok_or_error(sink: &impl ReplySink, result: Result<(), TransactionError>) {
+fn write_ok_or_error(
+    sink: &impl ReplySink,
+    stats: &ProtocolStats,
+    command: CommandName,
+    result: Result<(), TransactionError>,
+) {
     match result {
-        Ok(()) => sink.reply(|encoder| encoder.simple_string("OK")),
-        Err(error) => write_error(sink, &error),
+        Ok(()) => {
+            stats.record_command(command);
+            sink.reply(|encoder| encoder.simple_string("OK"));
+        }
+        Err(error) => {
+            stats.record_rejected();
+            write_error(sink, &error);
+        }
     }
 }
 
@@ -135,7 +177,7 @@ mod tests {
     use std::ops::ControlFlow;
     use std::task::{Context, Poll, Waker};
 
-    use super::{Handled, PendingReply, Session, handle_request};
+    use super::{CommandName, Handled, PendingReply, ProtocolStats, Session, handle_request};
     use crate::engine::testing::Cores;
     use crate::engine::{Engine, key_on};
     use crate::redis::testing::Replies;
@@ -144,6 +186,7 @@ mod tests {
 
     struct Peer<'engine> {
         engine: &'engine Engine,
+        stats: ProtocolStats,
         session: Session,
         output: Replies,
     }
@@ -156,6 +199,7 @@ mod tests {
         fn with_limits(engine: &'engine Engine, limits: TransactionQueueLimits) -> Self {
             Self {
                 engine,
+                stats: ProtocolStats::new(),
                 session: Session::new(42, limits),
                 output: Replies::default(),
             }
@@ -183,7 +227,11 @@ mod tests {
         #[track_caller]
         fn replied(&mut self, pending: &mut PendingReply<'engine>) -> Vec<u8> {
             assert_eq!(
-                pending.poll_reply(&mut Context::from_waker(Waker::noop()), &self.output),
+                pending.poll_reply(
+                    &mut Context::from_waker(Waker::noop()),
+                    &self.stats,
+                    &self.output
+                ),
                 Poll::Ready(ReplyFate::Replied),
                 "单元应当已经完成并回复"
             );
@@ -194,7 +242,11 @@ mod tests {
         #[track_caller]
         fn dropped(&mut self, pending: &mut PendingReply<'engine>) {
             assert_eq!(
-                pending.poll_reply(&mut Context::from_waker(Waker::noop()), &self.output),
+                pending.poll_reply(
+                    &mut Context::from_waker(Waker::noop()),
+                    &self.stats,
+                    &self.output
+                ),
                 Poll::Ready(ReplyFate::Dropped),
                 "回复应当已经丢弃"
             );
@@ -213,6 +265,7 @@ mod tests {
                         &frame,
                         &mut self.session,
                         self.engine,
+                        &self.stats,
                         &self.output,
                     ))
                 })
@@ -524,7 +577,45 @@ mod tests {
         assert_eq!(
             client.replied(&mut blocked),
             b"*2\r\n$4\r\nlist\r\n$1\r\na\r\n",
-            "交接先于取消生效，元素照常回复，不随对端关闭丢失"
+            "交接已经先于取消生效，元素照常回复，不随对端关闭丢失"
         );
+    }
+
+    #[test]
+    fn protocol_stats_count_executed_commands_rejections_and_wrongtype_only_when_replied() {
+        let engine = Engine::new();
+        let mut client = Peer::new(&engine);
+
+        client.run("SET s 1");
+        client.run("GET s");
+        // 排入后放弃的事务不计入子命令执行。
+        client.run("MULTI");
+        client.run("SET s 2");
+        client.run("DISCARD");
+
+        // 提交的事务计入 EXEC 与其中的子命令；MGET 对类型不符回 null，不计入 WRONGTYPE。
+        client.run("MULTI");
+        client.run("RPUSH list a");
+        client.run("MGET s list");
+        client.run("GET list");
+        client.run("EXEC");
+
+        // 未知命令与非法事务控制都计入拒绝。
+        let _ = client.run("NOPE");
+        let _ = client.run("EXEC");
+
+        let snapshot = client.stats.snapshot();
+        assert_eq!(snapshot.commands[CommandName::Set.index()], 1);
+        assert_eq!(snapshot.commands[CommandName::Get.index()], 2);
+        assert_eq!(snapshot.commands[CommandName::PushBack.index()], 1);
+        assert_eq!(snapshot.commands[CommandName::GetMany.index()], 1);
+        assert_eq!(snapshot.commands[CommandName::BeginTransaction.index()], 2);
+        assert_eq!(
+            snapshot.commands[CommandName::DiscardTransaction.index()],
+            1
+        );
+        assert_eq!(snapshot.commands[CommandName::CommitTransaction.index()], 1);
+        assert_eq!(snapshot.rejected_commands, 2);
+        assert_eq!(snapshot.wrongtype_errors, 1);
     }
 }

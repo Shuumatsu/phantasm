@@ -1,0 +1,274 @@
+//! 无状态的共享内存指标查看器：只读映射 `phantasm --metrics-path` 输出的指标文件，按人类可读表格或
+//! JSON 输出集群汇总与逐核明细。
+
+use std::fmt::Write as _;
+use std::path::PathBuf;
+
+use anyhow::Result;
+use clap::Parser;
+use phantasm::server::metrics::{COMMAND_NAMES, ClusterSnapshot, CoreSnapshot, read_metrics};
+
+#[derive(Debug, Parser)]
+#[command(version, about = "读取 phantasm 共享内存指标快照")]
+struct CommandLine {
+    #[arg(help = "共享内存指标文件路径。")]
+    path: PathBuf,
+
+    #[arg(long, help = "以 JSON 格式输出全部字段。")]
+    json: bool,
+}
+
+fn main() -> Result<()> {
+    let args = CommandLine::parse();
+    let snapshot = read_metrics(&args.path)?;
+    if args.json {
+        println!("{}", render_json(&snapshot));
+    } else {
+        print!("{}", render_table(&snapshot));
+    }
+    Ok(())
+}
+
+fn render_table(snapshot: &ClusterSnapshot) -> String {
+    let mut out = String::with_capacity(2048);
+    let header = &snapshot.header;
+    let totals = snapshot.totals();
+    let status = if snapshot.process_alive {
+        "live"
+    } else {
+        "exited (post-mortem)"
+    };
+    let uptime_secs = totals.uptime_nanos as f64 / 1e9;
+
+    let _ = writeln!(
+        out,
+        "phantasm pid={} status={} port={} cores={} uptime={uptime_secs:.3}s",
+        header.pid, status, header.listen_port, header.cores,
+    );
+    let _ = writeln!(
+        out,
+        "config: max_connections={} output_high_watermark={}B vll_bucket_bits={} provided_buffers={}x{}B",
+        header.max_connections,
+        header.output_high_watermark_bytes,
+        header.vll_bucket_bits,
+        header.provided_buffers_per_core,
+        header.provided_buffer_size_bytes,
+    );
+    let _ = writeln!(
+        out,
+        "totals: clients={} accepted={} keys={} blocked={} out_buf={}B commands={} rejected={} wrongtype={}",
+        totals.connected_clients,
+        totals.connections_accepted_total,
+        totals.shard_keys,
+        totals.blocked_clients,
+        totals.output_buffer_bytes,
+        totals.commands_processed_total(),
+        totals.commands_rejected_total,
+        totals.wrongtype_errors_total,
+    );
+    let _ = writeln!(
+        out,
+        "units : local_fast={} local_contended={} remote_single={} multi_shard={} pending={}",
+        totals.units_local_fast_total,
+        totals.units_local_contended_total,
+        totals.units_remote_single_shard_total,
+        totals.units_multi_shard_total,
+        totals.pending_units,
+    );
+    let _ = writeln!(
+        out,
+        "vll   : in_flight={} queued={} granted={} admitted_queued={} rejected={} restarts={} sweeps={} scanned={} sweep_granted={} budget_exhausted={} max_scan={}",
+        totals.vll_in_flight,
+        totals.vll_queued,
+        totals.vll_admitted_granted_total,
+        totals.vll_admitted_queued_total,
+        totals.vll_rejected_total,
+        totals.vll_restarts_total,
+        totals.vll_sweeps_total,
+        totals.vll_sweep_scanned_total,
+        totals.vll_sweep_granted_total,
+        totals.vll_sweep_budget_exhausted_total,
+        totals.vll_sweep_max_scanned,
+    );
+    let _ = writeln!(
+        out,
+        "io    : mailbox_overflow_depth={} mailbox_overflow_total={} buf_leased={} enobufs={} rounds={} busy_ms={:.3} max_round_us={:.1}",
+        totals.mailbox_overflow_depth,
+        totals.mailbox_overflow_messages_total,
+        totals.provided_buffers_leased,
+        totals.provided_buffers_enobufs_total,
+        totals.event_loop_rounds_total,
+        totals.event_loop_busy_nanos_total as f64 / 1e6,
+        totals.event_loop_max_round_nanos as f64 / 1e3,
+    );
+
+    let mut has_commands = false;
+    for (name, &count) in COMMAND_NAMES.iter().zip(&totals.commands_total) {
+        if count > 0 {
+            if !has_commands {
+                let _ = write!(out, "cmds  :");
+                has_commands = true;
+            }
+            let _ = write!(out, " {name}={count}");
+        }
+    }
+    if has_commands {
+        out.push('\n');
+    }
+
+    let _ = writeln!(
+        out,
+        "\n{:>4} {:>7} {:>8} {:>7} {:>7} {:>10} {:>9} {:>9} {:>8} {:>7} {:>9} {:>10}",
+        "core",
+        "clients",
+        "keys",
+        "pending",
+        "vll_q",
+        "vll_rej",
+        "mbox_ovf",
+        "buf_lease",
+        "enobufs",
+        "rounds",
+        "busy_ms",
+        "max_us",
+    );
+    for (index, core) in snapshot.cores.iter().enumerate() {
+        let _ = writeln!(
+            out,
+            "{:>4} {:>7} {:>8} {:>7} {:>7} {:>10} {:>9} {:>9} {:>8} {:>7} {:>9.2} {:>10.1}{}",
+            index,
+            core.connected_clients,
+            core.shard_keys,
+            core.pending_units,
+            core.vll_queued,
+            core.vll_rejected_total,
+            core.mailbox_overflow_depth,
+            core.provided_buffers_leased,
+            core.provided_buffers_enobufs_total,
+            core.event_loop_rounds_total,
+            core.event_loop_busy_nanos_total as f64 / 1e6,
+            core.event_loop_max_round_nanos as f64 / 1e3,
+            if core.interrupted { " !" } else { "" },
+        );
+    }
+    out
+}
+
+fn render_json(snapshot: &ClusterSnapshot) -> String {
+    let mut out = String::with_capacity(4096);
+    let h = &snapshot.header;
+    let t = snapshot.totals();
+    let _ = write!(
+        out,
+        "{{\"header\":{{\"pid\":{},\"process_alive\":{},\"cores\":{},\"listen_port\":{},\"vll_bucket_bits\":{},\"provided_buffers_per_core\":{},\"provided_buffer_size_bytes\":{},\"max_connections\":{},\"output_high_watermark_bytes\":{},\"started_unix_nanos\":{}}},",
+        h.pid,
+        snapshot.process_alive,
+        h.cores,
+        h.listen_port,
+        h.vll_bucket_bits,
+        h.provided_buffers_per_core,
+        h.provided_buffer_size_bytes,
+        h.max_connections,
+        h.output_high_watermark_bytes,
+        h.started_unix_nanos,
+    );
+    let _ = write!(
+        out,
+        "\"totals\":{{\"uptime_nanos\":{},\"connected_clients\":{},\"connections_accepted_total\":{},\"output_buffer_bytes\":{},\"shard_keys\":{},\"blocked_clients\":{},\"units_local_fast_total\":{},\"units_local_contended_total\":{},\"units_remote_single_shard_total\":{},\"units_multi_shard_total\":{},\"pending_units\":{},\"vll_in_flight\":{},\"vll_queued\":{},\"vll_admitted_granted_total\":{},\"vll_admitted_queued_total\":{},\"vll_rejected_total\":{},\"vll_restarts_total\":{},\"vll_sweeps_total\":{},\"vll_sweep_scanned_total\":{},\"vll_sweep_granted_total\":{},\"vll_sweep_budget_exhausted_total\":{},\"vll_sweep_max_scanned\":{},\"mailbox_overflow_depth\":{},\"mailbox_overflow_messages_total\":{},\"provided_buffers_leased\":{},\"provided_buffers_enobufs_total\":{},\"event_loop_rounds_total\":{},\"event_loop_busy_nanos_total\":{},\"event_loop_max_round_nanos\":{},\"commands_rejected_total\":{},\"wrongtype_errors_total\":{},\"commands\":",
+        t.uptime_nanos,
+        t.connected_clients,
+        t.connections_accepted_total,
+        t.output_buffer_bytes,
+        t.shard_keys,
+        t.blocked_clients,
+        t.units_local_fast_total,
+        t.units_local_contended_total,
+        t.units_remote_single_shard_total,
+        t.units_multi_shard_total,
+        t.pending_units,
+        t.vll_in_flight,
+        t.vll_queued,
+        t.vll_admitted_granted_total,
+        t.vll_admitted_queued_total,
+        t.vll_rejected_total,
+        t.vll_restarts_total,
+        t.vll_sweeps_total,
+        t.vll_sweep_scanned_total,
+        t.vll_sweep_granted_total,
+        t.vll_sweep_budget_exhausted_total,
+        t.vll_sweep_max_scanned,
+        t.mailbox_overflow_depth,
+        t.mailbox_overflow_messages_total,
+        t.provided_buffers_leased,
+        t.provided_buffers_enobufs_total,
+        t.event_loop_rounds_total,
+        t.event_loop_busy_nanos_total,
+        t.event_loop_max_round_nanos,
+        t.commands_rejected_total,
+        t.wrongtype_errors_total,
+    );
+    write_commands_json(&mut out, &t.commands_total);
+    out.push_str("},\"cores\":[");
+    for (index, core) in snapshot.cores.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        write_core_json(&mut out, index, core);
+    }
+    out.push_str("]}");
+    out
+}
+
+fn write_core_json(out: &mut String, core_id: usize, c: &CoreSnapshot) {
+    let _ = write!(
+        out,
+        "{{\"core\":{},\"sequence\":{},\"interrupted\":{},\"updated_elapsed_nanos\":{},\"connected_clients\":{},\"connections_accepted_total\":{},\"output_buffer_bytes\":{},\"shard_keys\":{},\"blocked_clients\":{},\"units_local_fast_total\":{},\"units_local_contended_total\":{},\"units_remote_single_shard_total\":{},\"units_multi_shard_total\":{},\"pending_units\":{},\"vll_in_flight\":{},\"vll_queued\":{},\"vll_admitted_granted_total\":{},\"vll_admitted_queued_total\":{},\"vll_rejected_total\":{},\"vll_restarts_total\":{},\"vll_sweeps_total\":{},\"vll_sweep_scanned_total\":{},\"vll_sweep_granted_total\":{},\"vll_sweep_budget_exhausted_total\":{},\"vll_sweep_max_scanned\":{},\"mailbox_overflow_depth\":{},\"mailbox_overflow_messages_total\":{},\"provided_buffers_leased\":{},\"provided_buffers_enobufs_total\":{},\"event_loop_rounds_total\":{},\"event_loop_busy_nanos_total\":{},\"event_loop_max_round_nanos\":{},\"commands_rejected_total\":{},\"wrongtype_errors_total\":{},\"commands\":",
+        core_id,
+        c.sequence,
+        c.interrupted,
+        c.updated_elapsed_nanos,
+        c.connected_clients,
+        c.connections_accepted_total,
+        c.output_buffer_bytes,
+        c.shard_keys,
+        c.blocked_clients,
+        c.units_local_fast_total,
+        c.units_local_contended_total,
+        c.units_remote_single_shard_total,
+        c.units_multi_shard_total,
+        c.pending_units,
+        c.vll_in_flight,
+        c.vll_queued,
+        c.vll_admitted_granted_total,
+        c.vll_admitted_queued_total,
+        c.vll_rejected_total,
+        c.vll_restarts_total,
+        c.vll_sweeps_total,
+        c.vll_sweep_scanned_total,
+        c.vll_sweep_granted_total,
+        c.vll_sweep_budget_exhausted_total,
+        c.vll_sweep_max_scanned,
+        c.mailbox_overflow_depth,
+        c.mailbox_overflow_messages_total,
+        c.provided_buffers_leased,
+        c.provided_buffers_enobufs_total,
+        c.event_loop_rounds_total,
+        c.event_loop_busy_nanos_total,
+        c.event_loop_max_round_nanos,
+        c.commands_rejected_total,
+        c.wrongtype_errors_total,
+    );
+    write_commands_json(out, &c.commands_total);
+    out.push('}');
+}
+
+fn write_commands_json(out: &mut String, counts: &[u64; COMMAND_NAMES.len()]) {
+    out.push('{');
+    for (index, (name, &count)) in COMMAND_NAMES.iter().zip(counts).enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "\"{name}\":{count}");
+    }
+    out.push('}');
+}

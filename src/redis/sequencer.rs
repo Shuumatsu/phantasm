@@ -9,6 +9,7 @@
 //! 决定；这里只持有一条连接的协议状态，并做状态转移。
 
 use std::ops::ControlFlow;
+use std::rc::Rc;
 use std::task::{Context, Poll, ready};
 
 use super::command::BlockingTimeout;
@@ -16,12 +17,14 @@ use super::dispatch::{Handled, handle_request};
 use super::pending::{Cancellation, PendingReply, ReplyFate};
 use super::session::{Session, TransactionQueueLimits};
 use super::sink::ReplySink;
+use super::stats::ProtocolStats;
 use super::wire::{AssemblyError, RequestAssembler};
 use crate::engine::Engine;
 
 /// 一条连接的请求序列，协议见模块文档。
 pub(crate) struct Sequencer<'engine> {
     engine: &'engine Engine,
+    stats: Rc<ProtocolStats>,
     session: Session,
     assembler: RequestAssembler,
     /// 挂起的单元：它完成之前不处理后续的帧。
@@ -52,12 +55,14 @@ enum Stop<'engine, P> {
 impl<'engine> Sequencer<'engine> {
     pub(crate) fn new(
         engine: &'engine Engine,
+        stats: Rc<ProtocolStats>,
         client_id: u64,
         transaction_queue: TransactionQueueLimits,
         unprocessed_input_limit: usize,
     ) -> Self {
         Self {
             engine,
+            stats,
             session: Session::new(client_id, transaction_queue),
             assembler: RequestAssembler::new(unprocessed_input_limit),
             pending: None,
@@ -80,17 +85,20 @@ impl<'engine> Sequencer<'engine> {
         );
         let Self {
             engine,
+            stats,
             session,
             assembler,
             ..
         } = self;
         let engine: &'engine Engine = engine;
-        let flow = assembler.feed(input, |frame| {
-            match handle_request(&frame, session, engine, sink) {
-                Handled::Replied => pace().map_break(Stop::Paused),
-                Handled::Awaiting(pending) => ControlFlow::Break(Stop::Awaiting(pending)),
-            }
-        })?;
+        let flow = assembler
+            .feed(input, |frame| {
+                match handle_request(&frame, session, engine, stats, sink) {
+                    Handled::Replied => pace().map_break(Stop::Paused),
+                    Handled::Awaiting(pending) => ControlFlow::Break(Stop::Awaiting(pending)),
+                }
+            })
+            .inspect_err(|_| stats.record_rejected())?;
         Ok(match flow {
             ControlFlow::Continue(()) => Processed::Exhausted,
             ControlFlow::Break(Stop::Paused(pause)) => Processed::Paused(pause),
@@ -107,7 +115,9 @@ impl<'engine> Sequencer<'engine> {
 
     /// 单元挂起期间到达的输入：暂存，单元完成之后由 [`Self::feed`] 接着处理。
     pub(crate) fn stash(&mut self, input: &[u8]) -> Result<(), AssemblyError> {
-        self.assembler.stash(input)
+        self.assembler
+            .stash(input)
+            .inspect_err(|_| self.stats.record_rejected())
     }
 
     /// 轮询挂起的单元：完成时回复已按请求的次序写进 `sink`，或者丢弃。回复丢弃时读取随之结束，
@@ -118,7 +128,7 @@ impl<'engine> Sequencer<'engine> {
         sink: &impl ReplySink,
     ) -> Poll<ReplyFate> {
         let pending = self.pending.as_mut().expect("轮询的是挂起的单元");
-        let fate = ready!(pending.poll_reply(context, sink));
+        let fate = ready!(pending.poll_reply(context, &self.stats, sink));
         self.pending = None;
         Poll::Ready(fate)
     }
@@ -164,9 +174,10 @@ impl<'engine> Sequencer<'engine> {
 mod tests {
     use std::convert::Infallible;
     use std::ops::ControlFlow;
+    use std::rc::Rc;
     use std::task::{Context, Poll, Waker};
 
-    use super::{Processed, Sequencer};
+    use super::{Processed, ProtocolStats, Sequencer};
     use crate::engine::testing::{Cores, push};
     use crate::engine::{Engine, key_on};
     use crate::redis::testing::Replies;
@@ -175,14 +186,23 @@ mod tests {
 
     /// 一条连接的序列器与它收到的回复。
     struct Client<'engine> {
+        stats: Rc<ProtocolStats>,
         sequencer: Sequencer<'engine>,
         output: Replies,
     }
 
     impl<'engine> Client<'engine> {
         fn new(engine: &'engine Engine) -> Self {
+            let stats = Rc::new(ProtocolStats::new());
             Self {
-                sequencer: Sequencer::new(engine, 1, TransactionQueueLimits::default(), 1 << 20),
+                sequencer: Sequencer::new(
+                    engine,
+                    Rc::clone(&stats),
+                    1,
+                    TransactionQueueLimits::default(),
+                    1 << 20,
+                ),
+                stats,
                 output: Replies::default(),
             }
         }
@@ -394,6 +414,41 @@ mod tests {
             "shard 上的弹出先于取消，元素照常回复，之后的请求照常处理"
         );
         assert!(cores.are_quiescent());
+    }
+
+    #[test]
+    fn framing_rejections_in_feed_and_stash_increment_rejected_commands() {
+        let engine = Engine::new();
+        let mut client = Client::new(&engine);
+        assert!(
+            client
+                .sequencer
+                .feed(b"invalid\r\n", &client.output, || {
+                    ControlFlow::<()>::Continue(())
+                })
+                .is_err()
+        );
+        assert_eq!(client.stats.snapshot().rejected_commands, 1);
+
+        let stats = Rc::new(ProtocolStats::new());
+        let mut small = Sequencer::new(
+            &engine,
+            Rc::clone(&stats),
+            1,
+            TransactionQueueLimits::default(),
+            32,
+        );
+        let output = Replies::default();
+        assert_eq!(
+            small
+                .feed(&wire(&["BLPOP l 0"]), &output, || {
+                    ControlFlow::<()>::Continue(())
+                })
+                .unwrap(),
+            Processed::Awaiting
+        );
+        assert!(small.stash(&[b'x'; 64]).is_err());
+        assert_eq!(stats.snapshot().rejected_commands, 1);
     }
 
     #[test]

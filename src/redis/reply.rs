@@ -4,6 +4,7 @@ use std::fmt;
 
 use bytes::Bytes;
 
+use super::stats::ProtocolStats;
 use super::translate::{EngineFree, Shape, UnitReply};
 use super::wire::{ErrorReply, PROTOCOL_VERSION, ResponseEncoder};
 use crate::engine::{Outcomes, WrongType};
@@ -13,24 +14,30 @@ pub(super) fn write_outcomes(
     encoder: &mut ResponseEncoder<'_>,
     reply: &UnitReply,
     outcomes: &mut Outcomes<'_, '_>,
+    stats: &ProtocolStats,
 ) {
     match reply {
-        UnitReply::Command(shape) => write_shape(encoder, shape, outcomes),
+        UnitReply::Command(shape) => write_shape(encoder, shape, outcomes, stats),
         UnitReply::Transaction(shapes) => {
             encoder.array_header(shapes.len());
             for shape in shapes {
-                write_shape(encoder, shape, outcomes);
+                write_shape(encoder, shape, outcomes, stats);
             }
         }
     }
 }
 
-fn write_shape(encoder: &mut ResponseEncoder<'_>, shape: &Shape, outcomes: &mut Outcomes<'_, '_>) {
+fn write_shape(
+    encoder: &mut ResponseEncoder<'_>,
+    shape: &Shape,
+    outcomes: &mut Outcomes<'_, '_>,
+    stats: &ProtocolStats,
+) {
     match shape {
         Shape::Get => match outcomes.got() {
             Ok(Some(value)) => encoder.bulk_string(value),
             Ok(None) => encoder.null(),
-            Err(_) => write_wrong_type(encoder),
+            Err(_) => write_wrong_type(encoder, stats),
         },
 
         Shape::Set => {
@@ -68,16 +75,18 @@ fn write_shape(encoder: &mut ResponseEncoder<'_>, shape: &Shape, outcomes: &mut 
 
         Shape::PushBack => match outcomes.pushed() {
             Ok(length) => encoder.integer(length as i64),
-            Err(_) => write_wrong_type(encoder),
+            Err(_) => write_wrong_type(encoder, stats),
         },
 
         Shape::PopFront => match outcomes.popped() {
             Ok(Some(element)) => encoder.bulk_string(&element),
             Ok(None) => encoder.null(),
-            Err(_) => write_wrong_type(encoder),
+            Err(_) => write_wrong_type(encoder, stats),
         },
 
-        Shape::PopFrontBlocking { key } => write_blocking_pop(encoder, key, outcomes.popped()),
+        Shape::PopFrontBlocking { key } => {
+            write_blocking_pop(encoder, key, outcomes.popped(), stats);
+        }
 
         Shape::EngineFree(reply) => write_engine_free(encoder, reply),
     }
@@ -99,6 +108,7 @@ pub(super) fn write_blocking_pop(
     encoder: &mut ResponseEncoder<'_>,
     key: &[u8],
     popped: Result<Option<Bytes>, WrongType>,
+    stats: &ProtocolStats,
 ) {
     match popped {
         Ok(Some(element)) => {
@@ -107,7 +117,7 @@ pub(super) fn write_blocking_pop(
             encoder.bulk_string(&element);
         }
         Ok(None) => encoder.null(),
-        Err(_) => write_wrong_type(encoder),
+        Err(_) => write_wrong_type(encoder, stats),
     }
 }
 
@@ -129,7 +139,8 @@ fn write_hello(encoder: &mut ResponseEncoder<'_>, client_id: u64) {
     encoder.array_header(0);
 }
 
-fn write_wrong_type(encoder: &mut ResponseEncoder<'_>) {
+fn write_wrong_type(encoder: &mut ResponseEncoder<'_>, stats: &ProtocolStats) {
+    stats.record_wrongtype();
     encoder.error(&WrongTypeReply);
 }
 

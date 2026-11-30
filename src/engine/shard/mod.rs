@@ -148,6 +148,14 @@ impl<T> Shard<T> {
         self.waiters.cancel(id)
     }
 
+    pub(in crate::engine) fn key_count(&self) -> usize {
+        self.store.key_count()
+    }
+
+    pub(in crate::engine) fn waiter_count(&self) -> usize {
+        self.waiters.waiter_count()
+    }
+
     #[cfg(test)]
     pub(in crate::engine) fn has_waiters(&self) -> bool {
         self.waiters.queue_count() > 0

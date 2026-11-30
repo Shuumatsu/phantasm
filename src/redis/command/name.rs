@@ -1,11 +1,21 @@
 macro_rules! command_names {
     ($($variant:ident => $name:literal),+ $(,)?) => {
+        #[repr(usize)]
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-        pub(super) enum CommandName {
+        pub(crate) enum CommandName {
             $($variant),+
         }
 
         impl CommandName {
+            pub(crate) const COUNT: usize = <[&str]>::len(&[$($name),+]);
+
+            pub(crate) const NAMES: [&'static str; Self::COUNT] = [$($name),+];
+
+            #[inline(always)]
+            pub(crate) const fn index(self) -> usize {
+                self as usize
+            }
+
             pub(super) fn parse(name: &[u8]) -> Option<Self> {
                 $(
                     if name.eq_ignore_ascii_case($name.as_bytes()) {
@@ -15,7 +25,7 @@ macro_rules! command_names {
                 None
             }
 
-            pub(super) fn canonical_name(self) -> &'static str {
+            pub(crate) const fn canonical_name(self) -> &'static str {
                 match self {
                     $(Self::$variant => $name),+
                 }

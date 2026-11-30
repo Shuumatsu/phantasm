@@ -81,6 +81,24 @@ pub(in crate::redis) type BorrowedCommand<'frame> = Command<&'frame [u8], &'fram
 /// 排进事务的命令要活到 `EXEC`，那时请求帧早已归还。
 pub(in crate::redis) type OwnedCommand = Command<Bytes, Box<[Bytes]>>;
 
+impl<B, L> Command<B, L> {
+    #[inline(always)]
+    pub(in crate::redis) const fn name(&self) -> CommandName {
+        match self {
+            Self::Get { .. } => CommandName::Get,
+            Self::Set { .. } => CommandName::Set,
+            Self::GetMany { .. } => CommandName::GetMany,
+            Self::SetMany { .. } => CommandName::SetMany,
+            Self::Delete { .. } => CommandName::Delete,
+            Self::PushBack { .. } => CommandName::PushBack,
+            Self::PopFront { .. } => CommandName::PopFront,
+            Self::PopFrontBlocking { .. } => CommandName::PopFrontBlocking,
+            Self::Ping { .. } => CommandName::Ping,
+            Self::Hello => CommandName::Hello,
+        }
+    }
+}
+
 impl<B: AsRef<[u8]>, L: AsRef<[B]>> Command<B, L> {
     pub(in crate::redis) fn payload_len(&self) -> usize {
         fn total<B: AsRef<[u8]>>(items: &[B]) -> usize {

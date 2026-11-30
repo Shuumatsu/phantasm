@@ -168,8 +168,15 @@ mod tests {
                 }
                 assert_eq!(received, [1, 2, 3, 4], "停下对调用方透明，字节流连续");
                 assert_eq!(receiving.arm.arms.get(), 2, "取尽之后重新提交一次");
+                if buffer_count == 2 {
+                    assert!(
+                        crate::runtime::uring::snapshot().provided_buffers_enobufs_total >= 1,
+                        "池耗尽停下时应当计入 ENOBUFS"
+                    );
+                }
             })
             .unwrap();
+        assert!(event_loop.snapshot().rounds >= 1);
     }
 
     #[test]

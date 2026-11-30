@@ -26,6 +26,7 @@ mod reply;
 mod sequencer;
 mod session;
 mod sink;
+mod stats;
 #[cfg(test)]
 pub(crate) mod testing;
 mod translate;
@@ -34,7 +35,9 @@ pub mod wire;
 // 本层之外只有测试按名字用到它。
 #[cfg(test)]
 pub(crate) use command::BlockingTimeout;
+pub(crate) use command::CommandName;
 pub(crate) use pending::{Cancellation, ReplyFate};
 pub(crate) use sequencer::{Processed, Sequencer};
 pub use session::TransactionQueueLimits;
 pub(crate) use sink::{ReplySink, write_error};
+pub(crate) use stats::{ProtocolSnapshot, ProtocolStats};

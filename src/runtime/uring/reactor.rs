@@ -155,6 +155,19 @@ pub(crate) async fn wait_for_provided_buffer_admission() {
     pool.wait_for_admission().await;
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct UringSnapshot {
+    pub(crate) provided_buffers_leased: usize,
+    pub(crate) provided_buffers_enobufs_total: u64,
+}
+
+pub(crate) fn snapshot() -> UringSnapshot {
+    with_reactor(|reactor| UringSnapshot {
+        provided_buffers_leased: reactor.provided_buffers.leased_count(),
+        provided_buffers_enobufs_total: reactor.enobufs_total,
+    })
+}
+
 #[cfg(test)]
 pub(crate) fn leased_provided_buffer_count() -> usize {
     with_reactor(|reactor| reactor.provided_buffers.leased_count())
@@ -215,6 +228,8 @@ struct Reactor {
     rings: Option<Arc<Rings>>,
     /// 内核按描述符环取用的 buffer 内存。析构时先从环上注销（见 `Drop`），之后才释放。
     provided_buffers: Rc<ProvidedBufferPool>,
+    /// 多发接收因 provided buffer 池耗尽以 `-ENOBUFS` 停下的累计次数。
+    enobufs_total: u64,
 }
 
 /// 按提交次序排队的一项。操作与取消只记身份，SQE 留在登记表里，发布时按完整身份核对登记表，
@@ -291,6 +306,7 @@ impl Reactor {
             pending_submissions: VecDeque::new(),
             rings: None,
             provided_buffers,
+            enobufs_total: 0,
         })
     }
 
@@ -456,6 +472,9 @@ impl Reactor {
                 effects.retired_operation = self.operations.remove(id);
             }
             CompletionTarget::MultiShot(shared) => {
+                if completion.result == -libc::ENOBUFS {
+                    self.enobufs_total += 1;
+                }
                 let is_last = !cqueue::more(completion.flags);
                 match shared.deliver(completion, effects.unused_buffer.take(), is_last) {
                     Delivered::Queued {

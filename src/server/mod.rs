@@ -6,6 +6,7 @@
 //!
 //! - `permits`：本核的连接名额。
 //! - `outbox`：一条连接的读取与写出任务之间的响应缓冲，按本连接与本核的输出闸门记账。
+//! - `metrics`：跨核无锁共享内存指标表与只读快照读取器。
 //! - `connection`：一条连接的读取与写出任务。读取任务管接收、帧数预算、停驻与期限，请求经
 //!   protocol 层的序列器按序处理。
 //! - `per_core`：一个核的服务：本核的状态、收件与扫描任务、接受循环。本核的状态归它，连接只取
@@ -14,6 +15,7 @@
 
 mod connection;
 mod listen;
+pub mod metrics;
 mod outbox;
 mod per_core;
 mod permits;

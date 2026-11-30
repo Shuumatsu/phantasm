@@ -24,6 +24,7 @@ use std::task::{Poll, Waker};
 
 use bytes::Bytes;
 
+use super::EngineSnapshot;
 use super::observe::Observer;
 use super::shard::PopOutcome;
 use super::vocabulary::operation::{
@@ -65,6 +66,8 @@ pub(super) struct Site {
     observer: Observer,
     /// 扫描任务等 VLL 需要扫描时留下的 waker。
     sweep_waker: WakerSlot,
+    /// 本核当场准入完成的单元计数（含当场弹出或入队等待者的本核阻塞弹出）。
+    units_local_fast: u64,
 }
 
 /// 阻塞弹出当场弹出的结果，或者等结果的待定单元。
@@ -97,6 +100,23 @@ impl Site {
             clock: Clock::new(here, cores, physical),
             observer: Observer::new(here),
             sweep_waker: WakerSlot::default(),
+            units_local_fast: 0,
+        }
+    }
+
+    pub(super) fn snapshot(&self) -> EngineSnapshot {
+        let (keys, blocked_waiters) = self.participant.shard_counts();
+        let coordinator = self.coordinator.snapshot();
+        EngineSnapshot {
+            keys,
+            blocked_waiters,
+            pending_units: coordinator.pending_units,
+            units_local_fast: self.units_local_fast,
+            units_local_contended: coordinator.units_local_contended,
+            units_remote_single_shard: coordinator.units_remote_single_shard,
+            units_multi_shard: coordinator.units_multi_shard,
+            vll_restarts: coordinator.restarts,
+            vll: self.participant.vll_snapshot(),
         }
     }
 
@@ -115,7 +135,8 @@ impl Site {
 
     /// 本核当场准入的单元开始执行：记下执行。
     #[inline(always)]
-    pub(super) fn executing_locally(&self) {
+    pub(super) fn executing_locally(&mut self) {
+        self.units_local_fast += 1;
         self.observer.executed(None);
     }
 
@@ -173,6 +194,7 @@ impl Site {
                 return PopOrPending::Pending(unit);
             }
             // 参与者入队等待者的同一步，向协调者插入等待者的待定单元。
+            site.units_local_fast += 1;
             let Self {
                 here,
                 participant,

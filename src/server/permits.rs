@@ -11,7 +11,19 @@ pub(super) struct ConnectionPermits {
 
 struct PermitState {
     free: Cell<usize>,
+    connected: Cell<usize>,
     waker: Cell<Option<Waker>>,
+}
+
+#[derive(Clone)]
+pub(super) struct PermitsMonitor {
+    shared: Rc<PermitState>,
+}
+
+impl PermitsMonitor {
+    pub(super) fn connected(&self) -> usize {
+        self.shared.connected.get()
+    }
 }
 
 impl ConnectionPermits {
@@ -19,8 +31,15 @@ impl ConnectionPermits {
         Self {
             shared: Rc::new(PermitState {
                 free: Cell::new(permits),
+                connected: Cell::new(0),
                 waker: Cell::new(None),
             }),
+        }
+    }
+
+    pub(super) fn monitor(&self) -> PermitsMonitor {
+        PermitsMonitor {
+            shared: Rc::clone(&self.shared),
         }
     }
 
@@ -36,19 +55,46 @@ impl ConnectionPermits {
             self.shared.waker.take();
             Poll::Ready(ConnectionPermit {
                 shared: Rc::clone(&self.shared),
+                connected: false,
             })
         })
         .await
     }
 }
 
-/// 析构时归还名额。
+/// 析构时归还名额；已绑定到实际连接时一并扣减活跃连接计数。
 pub(super) struct ConnectionPermit {
     shared: Rc<PermitState>,
+    connected: bool,
+}
+
+impl ConnectionPermit {
+    pub(super) fn into_connected(mut self) -> Self {
+        if !self.connected {
+            self.connected = true;
+            self.shared.connected.set(
+                self.shared
+                    .connected
+                    .get()
+                    .checked_add(1)
+                    .expect("活跃连接计数溢出"),
+            );
+        }
+        self
+    }
 }
 
 impl Drop for ConnectionPermit {
     fn drop(&mut self) {
+        if self.connected {
+            self.shared.connected.set(
+                self.shared
+                    .connected
+                    .get()
+                    .checked_sub(1)
+                    .expect("活跃连接计数下溢"),
+            );
+        }
         self.shared.free.set(
             self.shared
                 .free

@@ -396,3 +396,75 @@ fn redis_cli_can_talk_to_the_server() {
         "{rendered}"
     );
 }
+
+#[test]
+fn shared_memory_metrics_and_stat_binary_observe_requests_and_errors() {
+    let metrics_path = std::env::temp_dir().join(format!(
+        "phantasm-kv-server-metrics-{}.shm",
+        std::process::id()
+    ));
+    let address = start_server(ServerConfig {
+        cores: 1,
+        metrics_path: Some(metrics_path.clone()),
+        ..ServerConfig::default()
+    });
+
+    let mut client = Client::connect_to(address);
+    client.expect_reply_to(&["SET", "m:str", "val"], ok());
+    client.expect_reply_to(&["GET", "m:str"], Reply::bulk("val"));
+    client.expect_reply_to(
+        &["LPOP", "m:str"],
+        Reply::error("WRONGTYPE Operation against a key holding the wrong kind of value"),
+    );
+    client.expect_reply_to(&["NOPE"], Reply::error("ERR unknown command 'NOPE'"));
+    // 再走一轮 PING，确保前一轮末已发布上面的全部计数。
+    client.expect_reply_to(&["PING"], Reply::simple("PONG"));
+
+    let snapshot =
+        phantasm::server::metrics::read_metrics(&metrics_path).expect("读取共享内存指标");
+    assert!(snapshot.process_alive);
+    assert_eq!(snapshot.header.listen_port, address.port());
+    assert_eq!(snapshot.header.vll_bucket_bits, 0, "单核不启用 VLL");
+
+    let totals = snapshot.totals();
+    assert_eq!(totals.connected_clients, 1);
+    assert_eq!(totals.connections_accepted_total, 1);
+    assert_eq!(totals.shard_keys, 1);
+    assert_eq!(totals.commands_rejected_total, 1);
+    assert_eq!(totals.wrongtype_errors_total, 1);
+    assert!(totals.commands_processed_total() >= 4);
+    assert!(totals.event_loop_rounds_total >= 1);
+
+    let bin = env!("CARGO_BIN_EXE_phantasm-stat");
+    let table = Command::new(bin)
+        .arg(&metrics_path)
+        .output()
+        .expect("执行 phantasm-stat");
+    assert!(
+        table.status.success(),
+        "{}",
+        String::from_utf8_lossy(&table.stderr)
+    );
+    let table_stdout = String::from_utf8_lossy(&table.stdout);
+    assert!(table_stdout.contains("status=live"), "{table_stdout}");
+    assert!(table_stdout.contains("set=1"), "{table_stdout}");
+
+    let json = Command::new(bin)
+        .arg("--json")
+        .arg(&metrics_path)
+        .output()
+        .expect("执行 phantasm-stat --json");
+    assert!(
+        json.status.success(),
+        "{}",
+        String::from_utf8_lossy(&json.stderr)
+    );
+    let json_stdout = String::from_utf8_lossy(&json.stdout);
+    assert!(json_stdout.contains("\"shard_keys\":1"), "{json_stdout}");
+    assert!(
+        json_stdout.contains("\"wrongtype_errors_total\":1"),
+        "{json_stdout}"
+    );
+
+    let _ = std::fs::remove_file(&metrics_path);
+}

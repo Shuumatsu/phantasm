@@ -2,6 +2,7 @@
 //! 层读取，下层不依赖这里。
 
 use std::num::NonZeroUsize;
+use std::path::PathBuf;
 
 use crate::redis::TransactionQueueLimits;
 use crate::redis::wire::MAX_BULK_LENGTH;
@@ -23,6 +24,8 @@ pub struct ServerConfig {
     /// 每个 shard 的 VLL 有 `2^vll_bucket_bits` 个桶，`vll_bucket_bits` 至多为
     /// [`MAX_BUCKET_BITS`]，桶数的取舍见 [`Vll::new`](crate::vll::Vll::new)；只有多核部署用到 VLL。
     pub vll_bucket_bits: u32,
+    /// 共享内存指标文件的目标路径（建议置于 `/dev/shm`）；为 `None` 时只映射进程私有匿名页。
+    pub metrics_path: Option<PathBuf>,
 }
 
 /// 按连接计的限额，各核原样使用。
@@ -163,6 +166,7 @@ impl Default for ServerConfig {
             limits: ConnectionLimits::default(),
             io_uring: IoUringConfig::default(),
             vll_bucket_bits: 16,
+            metrics_path: None,
         }
     }
 }

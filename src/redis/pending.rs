@@ -9,6 +9,7 @@ use bytes::Bytes;
 use super::command::BlockingTimeout;
 use super::reply::{write_blocking_pop, write_outcomes};
 use super::sink::ReplySink;
+use super::stats::ProtocolStats;
 use super::translate::UnitReply;
 use crate::engine::Handle;
 
@@ -133,6 +134,7 @@ impl<'engine> PendingReply<'engine> {
     pub(super) fn poll_reply(
         &mut self,
         context: &mut Context<'_>,
+        stats: &ProtocolStats,
         sink: &impl ReplySink,
     ) -> Poll<ReplyFate> {
         let mut outcomes = ready!(Pin::new(&mut self.handle).poll(context));
@@ -144,10 +146,10 @@ impl<'engine> PendingReply<'engine> {
                 {
                     return Poll::Ready(ReplyFate::Dropped);
                 }
-                sink.reply(|encoder| write_blocking_pop(encoder, key, popped));
+                sink.reply(|encoder| write_blocking_pop(encoder, key, popped, stats));
             }
             Awaiting::Outcomes { reply } => {
-                sink.reply(|encoder| write_outcomes(encoder, reply, &mut outcomes));
+                sink.reply(|encoder| write_outcomes(encoder, reply, &mut outcomes, stats));
             }
         }
         Poll::Ready(ReplyFate::Replied)

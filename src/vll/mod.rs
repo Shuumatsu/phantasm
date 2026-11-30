@@ -84,6 +84,43 @@ pub struct Departed<P> {
 #[error("登记编号不指向在途的登记")]
 pub struct NotOutstanding;
 
+/// 一个 [`Vll`] 的瞬时状态与累计计数快照。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct VllSnapshot {
+    /// 当前在途登记总数（含已授予与排队中）。
+    pub in_flight: usize,
+    /// 当前排队等待授予的登记数。
+    pub queued: usize,
+    /// `admit` 当场授予的累计次数。
+    pub admitted_granted: u64,
+    /// `admit` 进入排队的累计次数。
+    pub admitted_queued: u64,
+    /// `admit` 因后缀已授予冲突而拒绝的累计次数。
+    pub rejected: u64,
+    /// `sweep` 调用累计次数。
+    pub sweeps: u64,
+    /// `sweep` 累计扫描过的登记数。
+    pub sweep_scanned: u64,
+    /// `sweep` 提前授予排队登记的累计个数。
+    pub sweep_granted: u64,
+    /// `sweep` 因触及预算上限而截断、且身后仍有排队登记的累计次数。
+    pub sweep_budget_exhausted: u64,
+    /// 单次 `sweep` 扫描登记数的历史峰值。
+    pub sweep_max_scanned: u64,
+}
+
+#[derive(Default, Clone, Copy)]
+struct VllCounters {
+    admitted_granted: u64,
+    admitted_queued: u64,
+    rejected: u64,
+    sweeps: u64,
+    sweep_scanned: u64,
+    sweep_granted: u64,
+    sweep_budget_exhausted: u64,
+    sweep_max_scanned: u64,
+}
+
 /// 一个 shard 的 VLL。载荷对 VLL 不透明，登记离开时交还。
 pub struct Vll<P> {
     buckets: Buckets,
@@ -96,6 +133,7 @@ pub struct Vll<P> {
     queued: usize,
     /// 见 [`Self::needs_sweep`]。
     departed_since_sweep: bool,
+    counters: VllCounters,
 }
 
 struct Registration<P> {
@@ -132,6 +170,23 @@ impl<P> Vll<P> {
             scratch: Scratch::new(buckets.index_count()),
             queued: 0,
             departed_since_sweep: false,
+            counters: VllCounters::default(),
+        }
+    }
+
+    /// 当前瞬时队列深度与累计裁决、扫描计数。
+    pub fn snapshot(&self) -> VllSnapshot {
+        VllSnapshot {
+            in_flight: self.registrations.len(),
+            queued: self.queued,
+            admitted_granted: self.counters.admitted_granted,
+            admitted_queued: self.counters.admitted_queued,
+            rejected: self.counters.rejected,
+            sweeps: self.counters.sweeps,
+            sweep_scanned: self.counters.sweep_scanned,
+            sweep_granted: self.counters.sweep_granted,
+            sweep_budget_exhausted: self.counters.sweep_budget_exhausted,
+            sweep_max_scanned: self.counters.sweep_max_scanned,
         }
     }
 
@@ -167,6 +222,7 @@ impl<P> Vll<P> {
                 break;
             }
             if later.phase == Phase::Granted && later.access.conflicts(&access) {
+                self.counters.rejected += 1;
                 return Err(Rejected {
                     payload,
                     conflict: later.key,
@@ -176,8 +232,10 @@ impl<P> Vll<P> {
         }
 
         let phase = if self.conflicts_before(successor, &access) {
+            self.counters.admitted_queued += 1;
             Phase::Queued
         } else {
+            self.counters.admitted_granted += 1;
             Phase::Granted
         };
         self.occupancy.occupy(&access);
@@ -259,6 +317,7 @@ impl<P> Vll<P> {
     pub(crate) fn sweep(&mut self, budget: usize, granted: &mut impl Extend<RegistrationId>) {
         self.departed_since_sweep = false;
         let mut scanned = 0;
+        let mut newly_granted = 0;
         // 最后一个排队的登记之后都已授予，扫描到那里为止。
         let mut queued_ahead = self.queued;
         let mut cursor = self.order.head(&self.registrations);
@@ -277,6 +336,7 @@ impl<P> Vll<P> {
                 queued_ahead -= 1;
                 if !contended {
                     grant(registration, &mut self.queued);
+                    newly_granted += 1;
                     granted.extend([RegistrationId(ticket)]);
                 }
             }
@@ -285,6 +345,14 @@ impl<P> Vll<P> {
         for (_, registration) in self.order.iter(&self.registrations).take(scanned) {
             self.scratch.clear(&registration.access);
         }
+        let scanned_count = scanned as u64;
+        self.counters.sweeps += 1;
+        self.counters.sweep_scanned += scanned_count;
+        self.counters.sweep_granted += newly_granted;
+        if scanned == budget && queued_ahead > 0 {
+            self.counters.sweep_budget_exhausted += 1;
+        }
+        self.counters.sweep_max_scanned = self.counters.sweep_max_scanned.max(scanned_count);
     }
 
     /// 待扫描标记：最近一次离开之后仍有排队的登记，并且此后没有扫描过。只有离开会让排队的登记

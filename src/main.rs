@@ -1,4 +1,5 @@
 use std::net::SocketAddr;
+use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::Parser;
@@ -45,6 +46,9 @@ struct CommandLine {
         help = "每个 provided buffer 的字节数。"
     )]
     buffer_size: usize,
+
+    #[arg(long, help = "共享内存指标表的映射文件路径（建议置于 /dev/shm 下）。")]
+    metrics_path: Option<PathBuf>,
 }
 
 impl CommandLine {
@@ -59,6 +63,7 @@ impl CommandLine {
                 provided_buffer_size: self.buffer_size,
                 ..defaults
             },
+            metrics_path: self.metrics_path,
             ..ServerConfig::default()
         }
     }

@@ -1,5 +1,6 @@
 //! 一个核的服务：绑核的线程上，本核的事件循环、engine、输出闸门、连接名额与监听。
 
+use std::cell::Cell;
 use std::convert::Infallible;
 use std::io;
 use std::rc::Rc;
@@ -7,15 +8,18 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use super::connection;
+use super::metrics::{ClusterMetrics, CoreMetricsInput};
 use super::permits::ConnectionPermits;
 use super::placement::CorePlacement;
 use crate::config::{ConnectionLimits, ServerConfig};
 use crate::engine::{Engine, Message, PhysicalClock};
 use crate::net::TcpListener;
+use crate::redis::ProtocolStats;
 use crate::runtime::cores::CoreId;
 use crate::runtime::executor::{spawn, yield_now};
 use crate::runtime::group::Member;
-use crate::runtime::mailbox::{CoreMailbox, Inbox};
+use crate::runtime::mailbox::{CoreMailbox, Inbox, MailboxMonitor, MailboxSnapshot};
+use crate::runtime::uring;
 use crate::runtime::watermark_gate::WatermarkGate;
 use crate::runtime::{EventLoop, EventLoopError};
 
@@ -44,12 +48,14 @@ pub(super) struct CoreSetup {
     pub(super) mailbox: Option<CoreMailbox<Message>>,
     pub(super) epoch: Instant,
     pub(super) config: Arc<ServerConfig>,
+    pub(super) metrics: Arc<ClusterMetrics>,
 }
 
 /// 本核的状态，只在本核的线程上：engine 由收件、扫描任务与本核的连接共用，限额与输出闸门交给
 /// 本核的每个连接。
 struct CoreState {
     engine: Rc<Engine>,
+    protocol_stats: Rc<ProtocolStats>,
     /// 本核的每个连接原样使用。
     limits: ConnectionLimits,
     /// 本核全部连接合计的输出占用，按均分到本核的份额放行。
@@ -64,29 +70,62 @@ pub(super) fn run(setup: CoreSetup) -> Result<Infallible, CoreError> {
         mailbox,
         epoch,
         config,
+        metrics,
     } = setup;
     let core = member.core();
     let _heap_guard = placement.and_then(|target| target.apply(core));
 
     let mut event_loop = EventLoop::join(&config.io_uring, member).map_err(CoreError::Setup)?;
-    let (engine, inbox) = match mailbox {
-        None => (Engine::new(), None),
+    let (engine, inbox, mailbox_monitor) = match mailbox {
+        None => (Engine::new(), None, None),
         Some(mailbox) => {
             let (mailbox, inbox) = mailbox.attach(&mut event_loop);
+            let monitor = inbox.monitor();
             let clock = Rc::new(MonotonicClock { epoch });
             (
                 Engine::with_mailbox(mailbox, clock, config.vll_bucket_bits),
                 Some(inbox),
+                Some(monitor),
             )
         }
     };
     let state = CoreState {
         engine: Rc::new(engine),
+        protocol_stats: Rc::new(ProtocolStats::new()),
         limits: config.limits,
         output: Rc::new(WatermarkGate::new(config.core_output())),
     };
     let permits = ConnectionPermits::new(config.connection_permits(core.index()));
-    let client_ids = ClientIds::new(core, config.cores);
+    let client_ids = Rc::new(ClientIds::new(core, config.cores));
+
+    event_loop.set_round_observer({
+        let engine = Rc::clone(&state.engine);
+        let protocol_stats = Rc::clone(&state.protocol_stats);
+        let output = Rc::clone(&state.output);
+        let permits_monitor = permits.monitor();
+        let client_ids = Rc::clone(&client_ids);
+        move |now, event_loop_snapshot| {
+            let updated_elapsed_nanos =
+                u64::try_from(now.saturating_duration_since(epoch).as_nanos()).unwrap_or(u64::MAX);
+            let mailbox_snapshot = mailbox_monitor
+                .as_ref()
+                .map_or_else(MailboxSnapshot::default, MailboxMonitor::snapshot);
+            metrics.publish_core(
+                core,
+                &CoreMetricsInput {
+                    updated_elapsed_nanos,
+                    connected_clients: permits_monitor.connected(),
+                    connections_accepted_total: client_ids.accepted(),
+                    output_buffer_bytes: output.used(),
+                    engine: engine.snapshot(),
+                    protocol: protocol_stats.snapshot(),
+                    mailbox: mailbox_snapshot,
+                    uring: uring::snapshot(),
+                    event_loop: event_loop_snapshot,
+                },
+            );
+        }
+    });
 
     let served = event_loop.block_on(serve(listener, state, permits, client_ids, inbox));
     let Err(error) = served.map_err(CoreError::EventLoop)?;
@@ -99,7 +138,7 @@ async fn serve(
     listener: TcpListener,
     state: CoreState,
     permits: ConnectionPermits,
-    client_ids: ClientIds,
+    client_ids: Rc<ClientIds>,
     inbox: Option<Inbox<Message>>,
 ) -> io::Result<Infallible> {
     if let Some(inbox) = inbox {
@@ -140,7 +179,7 @@ async fn accept_loop(
     listener: TcpListener,
     state: CoreState,
     mut connection_permits: ConnectionPermits,
-    mut client_ids: ClientIds,
+    client_ids: Rc<ClientIds>,
 ) -> io::Result<Infallible> {
     tracing::info!(address = %listener.local_address(), "开始监听");
     let mut acceptor = listener.acceptor(UNCLAIMED_CONNECTION_THRESHOLD);
@@ -167,6 +206,7 @@ async fn accept_loop(
             permit,
             client_id,
             &state.engine,
+            &state.protocol_stats,
             state.limits,
             &state.output,
         );
@@ -200,8 +240,8 @@ impl PhysicalClock for MonotonicClock {
 
 /// 客户端编号取“本核计数 × 核数 + 核号”：各核独立分配，全局不重复；单核时与连续计数一致。
 struct ClientIds {
-    /// 本核下一个连接的计数，从 1 开始。
-    next: u64,
+    /// 本核累计已分配的连接数。
+    accepted: Cell<u64>,
     core: u64,
     cores: u64,
 }
@@ -209,16 +249,20 @@ struct ClientIds {
 impl ClientIds {
     fn new(core: CoreId, cores: usize) -> Self {
         Self {
-            next: 1,
+            accepted: Cell::new(0),
             core: core.index() as u64,
             cores: cores as u64,
         }
     }
 
-    fn allocate(&mut self) -> u64 {
-        let id = self.next * self.cores + self.core;
-        self.next += 1;
-        id
+    fn allocate(&self) -> u64 {
+        let ordinal = self.accepted.get() + 1;
+        self.accepted.set(ordinal);
+        ordinal * self.cores + self.core
+    }
+
+    fn accepted(&self) -> u64 {
+        self.accepted.get()
     }
 }
 
@@ -229,24 +273,21 @@ mod tests {
 
     #[test]
     fn client_ids_interleave_the_core_number() {
-        let mut cores: Vec<_> = (0..3)
+        let cores: Vec<_> = (0..3)
             .map(|core| ClientIds::new(CoreId::new(core), 3))
             .collect();
         let ids: Vec<u64> = (0..2)
-            .flat_map(|_| {
-                cores
-                    .iter_mut()
-                    .map(ClientIds::allocate)
-                    .collect::<Vec<_>>()
-            })
+            .flat_map(|_| cores.iter().map(ClientIds::allocate).collect::<Vec<_>>())
             .collect();
         assert_eq!(ids, [3, 4, 5, 6, 7, 8], "编号对核数取模即核号");
+        assert!(cores.iter().all(|ids| ids.accepted() == 2));
 
-        let mut single = ClientIds::new(CoreId::new(0), 1);
+        let single = ClientIds::new(CoreId::new(0), 1);
         assert_eq!(
             [single.allocate(), single.allocate()],
             [1, 2],
             "单核时与连续计数一致"
         );
+        assert_eq!(single.accepted(), 2);
     }
 }
