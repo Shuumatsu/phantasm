@@ -31,15 +31,11 @@ impl From<DriveError> for EventLoopError {
     }
 }
 
-/// 别的核经共享内存交来的工作：没有完成事件报告它，事件循环每轮轮询。
 pub(super) trait Poller {
-    /// 每轮开头：把交来的工作转给等着它的任务，把本核积压的写进共享内存。
     fn poll(&self);
 
-    /// 轮末：本轮写进共享内存、别的核要看见的，先过一道 SeqCst 栅栏，再把那些核逐个交给 `wake`。
     fn wake_peers(&self, wake: &mut dyn FnMut(CoreId));
 
-    /// 本核即将阻塞，停泊标志已经置位：有没有工作。只读。
     fn has_work(&self) -> bool;
 }
 

@@ -84,8 +84,8 @@ struct RawCoreSlot {
     vll_sweep_granted_total: AtomicU64,
     vll_sweep_budget_exhausted_total: AtomicU64,
     vll_sweep_max_scanned: AtomicU64,
-    mailbox_overflow_depth: AtomicU64,
-    mailbox_overflow_messages_total: AtomicU64,
+    mailbox_inbound_depth: AtomicU64,
+    mailbox_outbound_segments: AtomicU64,
     provided_buffers_leased: AtomicU64,
     provided_buffers_enobufs_total: AtomicU64,
     event_loop_rounds_total: AtomicU64,
@@ -146,8 +146,8 @@ pub struct CoreSnapshot {
     pub vll_sweep_granted_total: u64,
     pub vll_sweep_budget_exhausted_total: u64,
     pub vll_sweep_max_scanned: u64,
-    pub mailbox_overflow_depth: u64,
-    pub mailbox_overflow_messages_total: u64,
+    pub mailbox_inbound_depth: u64,
+    pub mailbox_outbound_segments: u64,
     pub provided_buffers_leased: u64,
     pub provided_buffers_enobufs_total: u64,
     pub event_loop_rounds_total: u64,
@@ -189,8 +189,8 @@ pub struct ClusterTotals {
     pub vll_sweep_granted_total: u64,
     pub vll_sweep_budget_exhausted_total: u64,
     pub vll_sweep_max_scanned: u64,
-    pub mailbox_overflow_depth: u64,
-    pub mailbox_overflow_messages_total: u64,
+    pub mailbox_inbound_depth: u64,
+    pub mailbox_outbound_segments: u64,
     pub provided_buffers_leased: u64,
     pub provided_buffers_enobufs_total: u64,
     pub event_loop_rounds_total: u64,
@@ -242,8 +242,8 @@ impl ClusterSnapshot {
             totals.vll_sweep_budget_exhausted_total += core.vll_sweep_budget_exhausted_total;
             totals.vll_sweep_max_scanned =
                 totals.vll_sweep_max_scanned.max(core.vll_sweep_max_scanned);
-            totals.mailbox_overflow_depth += core.mailbox_overflow_depth;
-            totals.mailbox_overflow_messages_total += core.mailbox_overflow_messages_total;
+            totals.mailbox_inbound_depth += core.mailbox_inbound_depth;
+            totals.mailbox_outbound_segments += core.mailbox_outbound_segments;
             totals.provided_buffers_leased += core.provided_buffers_leased;
             totals.provided_buffers_enobufs_total += core.provided_buffers_enobufs_total;
             totals.event_loop_rounds_total += core.event_loop_rounds_total;
@@ -437,10 +437,10 @@ impl ClusterMetrics {
         slot.vll_sweep_max_scanned
             .store(vll.sweep_max_scanned, Ordering::Relaxed);
 
-        slot.mailbox_overflow_depth
-            .store(input.mailbox.overflow_depth as u64, Ordering::Relaxed);
-        slot.mailbox_overflow_messages_total
-            .store(input.mailbox.overflow_messages_total, Ordering::Relaxed);
+        slot.mailbox_inbound_depth
+            .store(input.mailbox.inbound_depth as u64, Ordering::Relaxed);
+        slot.mailbox_outbound_segments
+            .store(input.mailbox.outbound_segments as u64, Ordering::Relaxed);
         slot.provided_buffers_leased.store(
             input.uring.provided_buffers_leased as u64,
             Ordering::Relaxed,
@@ -620,10 +620,8 @@ fn load_slot_fields(slot: &RawCoreSlot, sequence: u64, interrupted: bool) -> Cor
             .vll_sweep_budget_exhausted_total
             .load(Ordering::Relaxed),
         vll_sweep_max_scanned: slot.vll_sweep_max_scanned.load(Ordering::Relaxed),
-        mailbox_overflow_depth: slot.mailbox_overflow_depth.load(Ordering::Relaxed),
-        mailbox_overflow_messages_total: slot
-            .mailbox_overflow_messages_total
-            .load(Ordering::Relaxed),
+        mailbox_inbound_depth: slot.mailbox_inbound_depth.load(Ordering::Relaxed),
+        mailbox_outbound_segments: slot.mailbox_outbound_segments.load(Ordering::Relaxed),
         provided_buffers_leased: slot.provided_buffers_leased.load(Ordering::Relaxed),
         provided_buffers_enobufs_total: slot.provided_buffers_enobufs_total.load(Ordering::Relaxed),
         event_loop_rounds_total: slot.event_loop_rounds_total.load(Ordering::Relaxed),
@@ -852,8 +850,8 @@ mod tests {
                 wrongtype_errors: 2,
             },
             mailbox: MailboxSnapshot {
-                overflow_depth: seed as usize,
-                overflow_messages_total: seed * 8,
+                inbound_depth: seed as usize,
+                outbound_segments: (seed * 2) as usize,
             },
             uring: UringSnapshot {
                 provided_buffers_leased: (seed * 2) as usize,

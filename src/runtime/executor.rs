@@ -49,12 +49,14 @@ where
     task
 }
 
-/// 截断就绪任务极多或反复自我唤醒的一轮，让事件循环及时提交并收割 I/O。
 const MAX_TASK_RUNS_PER_ROUND: usize = 8192;
 
-pub(super) fn has_tasks_for_next_round() -> bool {
+pub(crate) fn has_ready_tasks() -> bool {
     RUN_QUEUE.with_borrow(|queue| !queue.is_empty())
-        || YIELDED.with_borrow(|yielded| !yielded.is_empty())
+}
+
+pub(super) fn has_tasks_for_next_round() -> bool {
+    has_ready_tasks() || YIELDED.with_borrow(|yielded| !yielded.is_empty())
 }
 
 pub(super) fn requeue_yielded_tasks() -> usize {

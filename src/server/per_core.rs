@@ -5,7 +5,7 @@ use std::convert::Infallible;
 use std::io;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::connection;
 use super::metrics::{ClusterMetrics, CoreMetricsInput};
@@ -16,19 +16,16 @@ use crate::engine::{Engine, Message, PhysicalClock};
 use crate::net::TcpListener;
 use crate::redis::ProtocolStats;
 use crate::runtime::cores::CoreId;
-use crate::runtime::executor::{spawn, yield_now};
+use crate::runtime::executor::{has_ready_tasks, spawn, yield_now};
 use crate::runtime::group::Member;
 use crate::runtime::mailbox::{CoreMailbox, Inbox, MailboxMonitor, MailboxSnapshot};
 use crate::runtime::uring;
 use crate::runtime::watermark_gate::WatermarkGate;
 use crate::runtime::{EventLoop, EventLoopError};
 
-/// 本核待取的连接到达此值时触发多发 accept 的停止，占用的界见 `runtime::uring::multi_shot` 的模块
-/// 文档；待取的连接已经占着 fd，所以一个核打开的连接 fd 可能超过它的连接名额。
 const UNCLAIMED_CONNECTION_THRESHOLD: usize = 64;
-
-/// 收件任务每次轮询至多交给 engine 的消息数。
-const MESSAGES_PER_POLL: usize = 256;
+const DELIVERY_CLOCK_STRIDE: usize = 32;
+const DELIVERY_CONTENDED_QUOTA: Duration = Duration::from_micros(50);
 
 /// 一个核停止服务的缘由。
 #[derive(Debug, thiserror::Error)]
@@ -148,18 +145,24 @@ async fn serve(
     accept_loop(listener, state, permits, client_ids).await
 }
 
-/// 收件任务：把别的核发来的消息逐条交给本核的 engine；每次轮询至多一批，其余让到下一轮，不饿死
-/// 连接任务。
 async fn deliver_messages(engine: Rc<Engine>, mut inbox: Inbox<Message>) {
-    // 计数只在让出时清零：有消息时 `ready` 当场完成，不结束这次轮询。
-    let mut taken = 0;
     loop {
+        let mut stride = 0;
+        let mut slice_start: Option<Instant> = None;
         while let Some((from, message)) = inbox.try_receive() {
             engine.receive(from, message);
-            taken += 1;
-            if taken == MESSAGES_PER_POLL {
-                taken = 0;
-                yield_now().await;
+            stride += 1;
+            if stride == DELIVERY_CLOCK_STRIDE {
+                stride = 0;
+                if has_ready_tasks() {
+                    let started = *slice_start.get_or_insert_with(Instant::now);
+                    if started.elapsed() >= DELIVERY_CONTENDED_QUOTA {
+                        slice_start = None;
+                        yield_now().await;
+                    }
+                } else {
+                    slice_start = None;
+                }
             }
         }
         inbox.ready().await;

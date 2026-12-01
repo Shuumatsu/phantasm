@@ -9,8 +9,6 @@ use std::cell::Cell;
 use std::future::{Future, pending, poll_fn};
 use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
 use std::rc::Rc;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -270,7 +268,7 @@ const SECOND: CoreId = CoreId::new(1);
 const ACKNOWLEDGED: u64 = u64::MAX;
 
 #[test]
-fn an_overflowing_channel_delivers_every_message_in_send_order() {
+fn multi_segment_bursts_deliver_every_message_in_send_order() {
     const MESSAGES: u64 = 100_000;
     let mut cores = cores_with_mailboxes(2, 4);
     let receiver = cores.pop().unwrap();
@@ -283,7 +281,6 @@ fn an_overflowing_channel_delivers_every_message_in_send_order() {
             }
             yield_now().await;
         }
-        // 接收方收齐之后才确认：在此之前事件循环一直在转，溢出队列随轮末刷出。
         inbox.ready().await;
         inbox.try_receive()
     });
@@ -291,7 +288,6 @@ fn an_overflowing_channel_delivers_every_message_in_send_order() {
         let mut next = 0;
         while next < MESSAGES {
             inbox.ready().await;
-            // 慢接收方：每轮至多取 16 条，每取 4096 条睡一毫秒。
             for _ in 0..16 {
                 let Some((from, message)) = inbox.try_receive() else {
                     break;
@@ -313,8 +309,8 @@ fn an_overflowing_channel_delivers_every_message_in_send_order() {
 }
 
 #[test]
-fn a_parked_sender_resumes_flushing_when_the_receiver_drains() {
-    const MESSAGES: u64 = 64;
+fn receiver_drains_all_published_segments_while_sender_stays_parked() {
+    const MESSAGES: u64 = 1024;
     let mut cores = cores_with_mailboxes(2, 4);
     let receiver = cores.pop().unwrap();
     let sender = cores.pop().unwrap();
@@ -323,22 +319,18 @@ fn a_parked_sender_resumes_flushing_when_the_receiver_drains() {
         for message in 0..MESSAGES {
             mailbox.send(SECOND, message);
         }
-        // 通道只装得下 4 条，其余留在溢出队列；本核随即停泊，只有接收方腾出空位时唤醒它，才能
-        // 继续刷出。
         inbox.ready().await;
         inbox.try_receive()
     });
-    // 让发送方先在满了的通道前停泊。
     thread::sleep(Duration::from_millis(100));
     let received = run_core(receiver, |mailbox, mut inbox| async move {
         let mut received = Vec::new();
         while received.len() < MESSAGES as usize {
             inbox.ready().await;
-            // 每轮只取一条：发送方每刷出一批，都要等接收方再唤醒它。
-            let (from, message) = inbox.try_receive().expect("有消息才就绪");
-            assert_eq!(from, FIRST);
-            received.push(message);
-            yield_now().await;
+            while let Some((from, message)) = inbox.try_receive() {
+                assert_eq!(from, FIRST);
+                received.push(message);
+            }
         }
         mailbox.send(FIRST, ACKNOWLEDGED);
         received
@@ -355,7 +347,6 @@ fn parking_racing_with_sends_never_loses_a_wake() {
     let answering = cores.pop().unwrap();
     let asking = cores.pop().unwrap();
 
-    // 两边每次都等对方的消息，等待时停泊：每条消息都与对方的停泊竞争。
     let asked = run_core(asking, |mailbox, mut inbox| async move {
         for round in 0..ROUNDS {
             mailbox.send(SECOND, round);
@@ -377,7 +368,6 @@ fn parking_racing_with_sends_never_loses_a_wake() {
     assert_eq!(outcome(&asked), ROUNDS);
 }
 
-/// xorshift64：各核以不同的种子取随机数，结果可复现。
 struct Random(u64);
 
 impl Random {
@@ -393,13 +383,11 @@ impl Random {
 fn all_to_all_traffic_keeps_per_channel_order() {
     const CORES: usize = 4;
     const PER_CHANNEL: u64 = 20_000;
-    let finished = Arc::new(AtomicUsize::new(0));
 
     let reports: Vec<_> = cores_with_mailboxes(CORES, 8)
         .into_iter()
         .enumerate()
         .map(|(core, member)| {
-            let finished = Arc::clone(&finished);
             run_core(member, move |mailbox, mut inbox| async move {
                 let mut random = Random(0x9e37_79b9_7f4a_7c15 ^ core as u64);
                 let mut sent = [0_u64; CORES];
@@ -425,15 +413,9 @@ fn all_to_all_traffic_keeps_per_channel_order() {
                     }
                     match random.below(4) {
                         0 => sleep_for(Duration::from_micros(random.below(500))).await,
-                        // 发完之后只靠别的核唤醒。
                         1 if !sending => inbox.ready().await,
                         _ => yield_now().await,
                     }
-                }
-                // 别的核还在收时继续转：溢出队列只在事件循环运转时刷出，腾出空位的唤醒也照常响应。
-                finished.fetch_add(1, Ordering::SeqCst);
-                while finished.load(Ordering::SeqCst) < CORES {
-                    sleep_for(Duration::from_millis(1)).await;
                 }
                 received
             })

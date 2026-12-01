@@ -256,11 +256,19 @@ mod tests {
                     let (outbound, mut inbox) = mailbox.attach(&mut event_loop);
                     assert_eq!(owning_heap(&*outbound), heap.id());
                     let peer = CoreId::new(1 - core.index());
-                    outbound.send(peer, 42_u64);
+                    for item in 0..16_u64 {
+                        outbound.send(peer, 42 + item);
+                    }
                     event_loop
                         .block_on(async move {
-                            inbox.ready().await;
-                            assert_eq!(inbox.try_receive(), Some((peer, 42)));
+                            let mut received = 0;
+                            while received < 16 {
+                                inbox.ready().await;
+                                while let Some((from, value)) = inbox.try_receive() {
+                                    assert_eq!((from, value), (peer, 42 + received));
+                                    received += 1;
+                                }
+                            }
                         })
                         .unwrap();
                 })

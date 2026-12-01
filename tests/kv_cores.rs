@@ -773,6 +773,7 @@ fn shared_memory_metrics_track_multi_core_unit_paths_and_vll() {
         totals.vll_admitted_granted_total + totals.vll_admitted_queued_total >= 2,
         "{totals:?}"
     );
+    assert!(totals.mailbox_outbound_segments >= 2, "{totals:?}");
     assert!(snapshot.cores.iter().all(|c| c.shard_keys == 1));
 
     let _ = std::fs::remove_file(&metrics_path);

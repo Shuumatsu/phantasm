@@ -92,9 +92,9 @@ fn render_table(snapshot: &ClusterSnapshot) -> String {
     );
     let _ = writeln!(
         out,
-        "io    : mailbox_overflow_depth={} mailbox_overflow_total={} buf_leased={} enobufs={} rounds={} busy_ms={:.3} max_round_us={:.1}",
-        totals.mailbox_overflow_depth,
-        totals.mailbox_overflow_messages_total,
+        "io    : mailbox_inbound_depth={} mailbox_segments={} buf_leased={} enobufs={} rounds={} busy_ms={:.3} max_round_us={:.1}",
+        totals.mailbox_inbound_depth,
+        totals.mailbox_outbound_segments,
         totals.provided_buffers_leased,
         totals.provided_buffers_enobufs_total,
         totals.event_loop_rounds_total,
@@ -118,14 +118,15 @@ fn render_table(snapshot: &ClusterSnapshot) -> String {
 
     let _ = writeln!(
         out,
-        "\n{:>4} {:>7} {:>8} {:>7} {:>7} {:>10} {:>9} {:>9} {:>8} {:>7} {:>9} {:>10}",
+        "\n{:>4} {:>7} {:>8} {:>7} {:>7} {:>10} {:>8} {:>8} {:>9} {:>8} {:>7} {:>9} {:>10}",
         "core",
         "clients",
         "keys",
         "pending",
         "vll_q",
         "vll_rej",
-        "mbox_ovf",
+        "mbox_in",
+        "mbox_seg",
         "buf_lease",
         "enobufs",
         "rounds",
@@ -135,14 +136,15 @@ fn render_table(snapshot: &ClusterSnapshot) -> String {
     for (index, core) in snapshot.cores.iter().enumerate() {
         let _ = writeln!(
             out,
-            "{:>4} {:>7} {:>8} {:>7} {:>7} {:>10} {:>9} {:>9} {:>8} {:>7} {:>9.2} {:>10.1}{}",
+            "{:>4} {:>7} {:>8} {:>7} {:>7} {:>10} {:>8} {:>8} {:>9} {:>8} {:>7} {:>9.2} {:>10.1}{}",
             index,
             core.connected_clients,
             core.shard_keys,
             core.pending_units,
             core.vll_queued,
             core.vll_rejected_total,
-            core.mailbox_overflow_depth,
+            core.mailbox_inbound_depth,
+            core.mailbox_outbound_segments,
             core.provided_buffers_leased,
             core.provided_buffers_enobufs_total,
             core.event_loop_rounds_total,
@@ -174,7 +176,7 @@ fn render_json(snapshot: &ClusterSnapshot) -> String {
     );
     let _ = write!(
         out,
-        "\"totals\":{{\"uptime_nanos\":{},\"connected_clients\":{},\"connections_accepted_total\":{},\"output_buffer_bytes\":{},\"shard_keys\":{},\"blocked_clients\":{},\"units_local_fast_total\":{},\"units_local_contended_total\":{},\"units_remote_single_shard_total\":{},\"units_multi_shard_total\":{},\"pending_units\":{},\"vll_in_flight\":{},\"vll_queued\":{},\"vll_admitted_granted_total\":{},\"vll_admitted_queued_total\":{},\"vll_rejected_total\":{},\"vll_restarts_total\":{},\"vll_sweeps_total\":{},\"vll_sweep_scanned_total\":{},\"vll_sweep_granted_total\":{},\"vll_sweep_budget_exhausted_total\":{},\"vll_sweep_max_scanned\":{},\"mailbox_overflow_depth\":{},\"mailbox_overflow_messages_total\":{},\"provided_buffers_leased\":{},\"provided_buffers_enobufs_total\":{},\"event_loop_rounds_total\":{},\"event_loop_busy_nanos_total\":{},\"event_loop_max_round_nanos\":{},\"commands_rejected_total\":{},\"wrongtype_errors_total\":{},\"commands\":",
+        "\"totals\":{{\"uptime_nanos\":{},\"connected_clients\":{},\"connections_accepted_total\":{},\"output_buffer_bytes\":{},\"shard_keys\":{},\"blocked_clients\":{},\"units_local_fast_total\":{},\"units_local_contended_total\":{},\"units_remote_single_shard_total\":{},\"units_multi_shard_total\":{},\"pending_units\":{},\"vll_in_flight\":{},\"vll_queued\":{},\"vll_admitted_granted_total\":{},\"vll_admitted_queued_total\":{},\"vll_rejected_total\":{},\"vll_restarts_total\":{},\"vll_sweeps_total\":{},\"vll_sweep_scanned_total\":{},\"vll_sweep_granted_total\":{},\"vll_sweep_budget_exhausted_total\":{},\"vll_sweep_max_scanned\":{},\"mailbox_inbound_depth\":{},\"mailbox_outbound_segments\":{},\"provided_buffers_leased\":{},\"provided_buffers_enobufs_total\":{},\"event_loop_rounds_total\":{},\"event_loop_busy_nanos_total\":{},\"event_loop_max_round_nanos\":{},\"commands_rejected_total\":{},\"wrongtype_errors_total\":{},\"commands\":",
         t.uptime_nanos,
         t.connected_clients,
         t.connections_accepted_total,
@@ -197,8 +199,8 @@ fn render_json(snapshot: &ClusterSnapshot) -> String {
         t.vll_sweep_granted_total,
         t.vll_sweep_budget_exhausted_total,
         t.vll_sweep_max_scanned,
-        t.mailbox_overflow_depth,
-        t.mailbox_overflow_messages_total,
+        t.mailbox_inbound_depth,
+        t.mailbox_outbound_segments,
         t.provided_buffers_leased,
         t.provided_buffers_enobufs_total,
         t.event_loop_rounds_total,
@@ -222,7 +224,7 @@ fn render_json(snapshot: &ClusterSnapshot) -> String {
 fn write_core_json(out: &mut String, core_id: usize, c: &CoreSnapshot) {
     let _ = write!(
         out,
-        "{{\"core\":{},\"sequence\":{},\"interrupted\":{},\"updated_elapsed_nanos\":{},\"connected_clients\":{},\"connections_accepted_total\":{},\"output_buffer_bytes\":{},\"shard_keys\":{},\"blocked_clients\":{},\"units_local_fast_total\":{},\"units_local_contended_total\":{},\"units_remote_single_shard_total\":{},\"units_multi_shard_total\":{},\"pending_units\":{},\"vll_in_flight\":{},\"vll_queued\":{},\"vll_admitted_granted_total\":{},\"vll_admitted_queued_total\":{},\"vll_rejected_total\":{},\"vll_restarts_total\":{},\"vll_sweeps_total\":{},\"vll_sweep_scanned_total\":{},\"vll_sweep_granted_total\":{},\"vll_sweep_budget_exhausted_total\":{},\"vll_sweep_max_scanned\":{},\"mailbox_overflow_depth\":{},\"mailbox_overflow_messages_total\":{},\"provided_buffers_leased\":{},\"provided_buffers_enobufs_total\":{},\"event_loop_rounds_total\":{},\"event_loop_busy_nanos_total\":{},\"event_loop_max_round_nanos\":{},\"commands_rejected_total\":{},\"wrongtype_errors_total\":{},\"commands\":",
+        "{{\"core\":{},\"sequence\":{},\"interrupted\":{},\"updated_elapsed_nanos\":{},\"connected_clients\":{},\"connections_accepted_total\":{},\"output_buffer_bytes\":{},\"shard_keys\":{},\"blocked_clients\":{},\"units_local_fast_total\":{},\"units_local_contended_total\":{},\"units_remote_single_shard_total\":{},\"units_multi_shard_total\":{},\"pending_units\":{},\"vll_in_flight\":{},\"vll_queued\":{},\"vll_admitted_granted_total\":{},\"vll_admitted_queued_total\":{},\"vll_rejected_total\":{},\"vll_restarts_total\":{},\"vll_sweeps_total\":{},\"vll_sweep_scanned_total\":{},\"vll_sweep_granted_total\":{},\"vll_sweep_budget_exhausted_total\":{},\"vll_sweep_max_scanned\":{},\"mailbox_inbound_depth\":{},\"mailbox_outbound_segments\":{},\"provided_buffers_leased\":{},\"provided_buffers_enobufs_total\":{},\"event_loop_rounds_total\":{},\"event_loop_busy_nanos_total\":{},\"event_loop_max_round_nanos\":{},\"commands_rejected_total\":{},\"wrongtype_errors_total\":{},\"commands\":",
         core_id,
         c.sequence,
         c.interrupted,
@@ -248,8 +250,8 @@ fn write_core_json(out: &mut String, core_id: usize, c: &CoreSnapshot) {
         c.vll_sweep_granted_total,
         c.vll_sweep_budget_exhausted_total,
         c.vll_sweep_max_scanned,
-        c.mailbox_overflow_depth,
-        c.mailbox_overflow_messages_total,
+        c.mailbox_inbound_depth,
+        c.mailbox_outbound_segments,
         c.provided_buffers_leased,
         c.provided_buffers_enobufs_total,
         c.event_loop_rounds_total,

@@ -1,182 +1,245 @@
-//! 一个核发往另一个核的有界通道：单生产者单消费者的环，消息按发送次序到达。
-
 use std::cell::{Cell, UnsafeCell};
 use std::mem::MaybeUninit;
+use std::ptr::{self, NonNull};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 
-pub(super) fn new_inbound<M>(capacity: usize) -> (Arc<Ring<M>>, Consumer<M>) {
-    let ring = Ring::new(capacity, 0);
-    let consumer = Consumer {
-        ring: Arc::clone(&ring),
-        head: Cell::new(0),
-        cached_tail: Cell::new(0),
-    };
-    (ring, consumer)
-}
-
-#[cfg(test)]
-fn channel<M>(capacity: usize) -> (Producer<M>, Consumer<M>) {
-    channel_from(capacity, 0)
-}
-
-#[cfg(test)]
-fn channel_from<M>(capacity: usize, start: usize) -> (Producer<M>, Consumer<M>) {
-    let ring = Ring::new(capacity, start);
+pub(super) fn channel<M>(segment_capacity: usize) -> (Producer<M>, Consumer<M>) {
+    assert!(segment_capacity.is_power_of_two(), "通道每段容量取 2 的幂");
+    let initial = Segment::allocate(segment_capacity);
+    let shared = Arc::new(SharedState {
+        read_segment: CachePadded(AtomicPtr::new(initial.as_ptr())),
+        sent: CachePadded(AtomicU64::new(0)),
+        reclaim_head: UnsafeCell::new(initial),
+        read_index: UnsafeCell::new(0),
+        segment_capacity,
+    });
     let producer = Producer {
-        ring: Arc::clone(&ring),
-        tail: Cell::new(start),
-        cached_head: Cell::new(start),
+        shared: Arc::clone(&shared),
+        tail_segment: Cell::new(initial),
+        write_index: Cell::new(0),
+        spare_segment: Cell::new(None),
+        allocated_segments: Cell::new(1),
+        sent: Cell::new(0),
     };
     let consumer = Consumer {
-        ring,
-        head: Cell::new(start),
-        cached_tail: Cell::new(start),
+        shared,
+        read_segment: Cell::new(initial),
+        read_index: Cell::new(0),
+        cached_write_len: Cell::new(0),
+        received: Cell::new(0),
     };
     (producer, consumer)
 }
 
-/// 发送端，归发送核独占。
-pub(super) struct Producer<M> {
-    ring: Arc<Ring<M>>,
-    /// 与 `ring.tail` 相同，只有本端写它。
-    tail: Cell<usize>,
-    /// 最近一次读到的接收进度，只在环看上去已满时重读。
-    cached_head: Cell<usize>,
-}
-
-/// 接收端，归接收核独占。
-pub(super) struct Consumer<M> {
-    ring: Arc<Ring<M>>,
-    /// 与 `ring.head` 相同，只有本端写它。
-    head: Cell<usize>,
-    /// 最近一次读到的发送进度，只在环看上去为空时重读。
-    cached_tail: Cell<usize>,
-}
-
-/// 单生产者单消费者的环。`[head, tail)` 里的槽位装着消息、归接收端，其余槽位归发送端；归属经
-/// `tail` 与 `head` 的 Release/Acquire 交接。序号只增不减，按容量取模定位槽位，回绕时以回绕
-/// 减法计算占用。
-pub(super) struct Ring<M> {
-    /// 接收端取走的消息数。
-    head: CachePadded<AtomicUsize>,
-    /// 发送端放入的消息数。
-    tail: CachePadded<AtomicUsize>,
-    /// 发送方的溢出队列非空：接收方取走消息之后要让它继续刷出。只由发送方写。
-    congested: CachePadded<AtomicBool>,
+struct Segment<M> {
+    write_len: CachePadded<AtomicUsize>,
+    next: AtomicPtr<Self>,
     slots: Box<[UnsafeCell<MaybeUninit<M>>]>,
-    mask: usize,
 }
 
-// SAFETY: 每个槽位同一时刻只归一端，归属经 `head` 与 `tail` 的 Release/Acquire 交接；消息随之在
-// 线程之间移动，所以要求 `M: Send`。
-unsafe impl<M: Send> Send for Ring<M> {}
-// SAFETY: 同上。
-unsafe impl<M: Send> Sync for Ring<M> {}
-
-impl<M> Ring<M> {
-    fn new(capacity: usize, start: usize) -> Arc<Self> {
-        assert!(capacity.is_power_of_two(), "通道容量取 2 的幂");
-        Arc::new(Self {
-            head: CachePadded(AtomicUsize::new(start)),
-            tail: CachePadded(AtomicUsize::new(start)),
-            congested: CachePadded(AtomicBool::new(false)),
+impl<M> Segment<M> {
+    fn allocate(capacity: usize) -> NonNull<Self> {
+        let segment = Box::new(Self {
+            write_len: CachePadded(AtomicUsize::new(0)),
+            next: AtomicPtr::new(ptr::null_mut()),
             slots: (0..capacity)
                 .map(|_| UnsafeCell::new(MaybeUninit::uninit()))
                 .collect(),
-            mask: capacity - 1,
-        })
-    }
-
-    fn capacity(&self) -> usize {
-        self.slots.len()
+        });
+        NonNull::from(Box::leak(segment))
     }
 
     fn slot(&self, index: usize) -> *mut MaybeUninit<M> {
-        self.slots[index & self.mask].get()
+        self.slots[index].get()
     }
 }
 
+struct SharedState<M> {
+    read_segment: CachePadded<AtomicPtr<Segment<M>>>,
+    sent: CachePadded<AtomicU64>,
+    reclaim_head: UnsafeCell<NonNull<Segment<M>>>,
+    read_index: UnsafeCell<usize>,
+    segment_capacity: usize,
+}
+
+unsafe impl<M: Send> Send for SharedState<M> {}
+unsafe impl<M: Send> Sync for SharedState<M> {}
+
+pub(super) struct Producer<M> {
+    shared: Arc<SharedState<M>>,
+    tail_segment: Cell<NonNull<Segment<M>>>,
+    write_index: Cell<usize>,
+    spare_segment: Cell<Option<NonNull<Segment<M>>>>,
+    allocated_segments: Cell<usize>,
+    sent: Cell<u64>,
+}
+
+unsafe impl<M: Send> Send for Producer<M> {}
+
+pub(super) struct Consumer<M> {
+    shared: Arc<SharedState<M>>,
+    read_segment: Cell<NonNull<Segment<M>>>,
+    read_index: Cell<usize>,
+    cached_write_len: Cell<usize>,
+    received: Cell<u64>,
+}
+
+unsafe impl<M: Send> Send for Consumer<M> {}
+
 impl<M> Producer<M> {
-    pub(super) fn new(ring: Arc<Ring<M>>) -> Self {
-        Self {
-            ring,
-            tail: Cell::new(0),
-            cached_head: Cell::new(0),
+    pub(super) fn push(&self, message: M) {
+        let index = self.write_index.get();
+        if index < self.shared.segment_capacity {
+            let tail = unsafe { self.tail_segment.get().as_ref() };
+            unsafe { (*tail.slot(index)).write(message) };
+            let next_index = index + 1;
+            self.write_index.set(next_index);
+            tail.write_len.0.store(next_index, Ordering::Release);
+        } else {
+            let next_segment = self.acquire_next_segment();
+            let fresh = unsafe { next_segment.as_ref() };
+            unsafe { (*fresh.slot(0)).write(message) };
+            fresh.write_len.0.store(1, Ordering::Release);
+
+            let previous = unsafe { self.tail_segment.get().as_ref() };
+            previous
+                .next
+                .store(next_segment.as_ptr(), Ordering::Release);
+            self.tail_segment.set(next_segment);
+            self.write_index.set(1);
         }
+        let sent = self.sent.get().wrapping_add(1);
+        self.sent.set(sent);
+        self.shared.sent.0.store(sent, Ordering::Relaxed);
     }
 
-    /// 环满时交还消息。
-    pub(super) fn try_push(&self, message: M) -> Result<(), M> {
-        let tail = self.tail.get();
-        if tail.wrapping_sub(self.cached_head.get()) == self.ring.capacity() && !self.has_room() {
-            return Err(message);
+    pub(super) fn allocated_segments(&self) -> usize {
+        self.reclaim_consumed_segments();
+        self.allocated_segments.get()
+    }
+
+    fn acquire_next_segment(&self) -> NonNull<Segment<M>> {
+        self.reclaim_consumed_segments();
+        if let Some(spare) = self.spare_segment.take() {
+            let segment = unsafe { spare.as_ref() };
+            segment.write_len.0.store(0, Ordering::Relaxed);
+            segment.next.store(ptr::null_mut(), Ordering::Relaxed);
+            return spare;
         }
-        // SAFETY: 槽位在 `[head, tail)` 之外，归发送端：接收端读完它之后才以 Release 推进 `head`，
-        // 发现环未满的那次 Acquire 读到了这次推进。
-        unsafe { (*self.ring.slot(tail)).write(message) };
-        let tail = tail.wrapping_add(1);
-        self.tail.set(tail);
-        self.ring.tail.0.store(tail, Ordering::Release);
-        Ok(())
+        self.allocated_segments
+            .set(self.allocated_segments.get() + 1);
+        Segment::allocate(self.shared.segment_capacity)
     }
 
-    /// 重读接收进度：环里还有空位。
-    pub(super) fn has_room(&self) -> bool {
-        let head = self.ring.head.0.load(Ordering::Acquire);
-        self.cached_head.set(head);
-        self.tail.get().wrapping_sub(head) < self.ring.capacity()
+    fn reclaim_consumed_segments(&self) {
+        let reader_at = self.shared.read_segment.0.load(Ordering::Acquire);
+        let mut head = unsafe { *self.shared.reclaim_head.get() };
+        while head.as_ptr() != reader_at {
+            let next_ptr = unsafe { head.as_ref() }.next.load(Ordering::Relaxed);
+            let next = NonNull::new(next_ptr).expect("接收端已越过的段必有后继段");
+            if self.spare_segment.get().is_none() {
+                self.spare_segment.set(Some(head));
+            } else {
+                unsafe { drop(Box::from_raw(head.as_ptr())) };
+                self.allocated_segments
+                    .set(self.allocated_segments.get() - 1);
+            }
+            head = next;
+        }
+        unsafe { *self.shared.reclaim_head.get() = head };
     }
+}
 
-    pub(super) fn set_congested(&self, congested: bool) {
-        self.ring.congested.0.store(congested, Ordering::Relaxed);
+impl<M> Drop for Producer<M> {
+    fn drop(&mut self) {
+        if let Some(spare) = self.spare_segment.take() {
+            unsafe { drop(Box::from_raw(spare.as_ptr())) };
+        }
     }
 }
 
 impl<M> Consumer<M> {
     pub(super) fn pop(&self) -> Option<M> {
-        let head = self.head.get();
         if !self.has_message() {
             return None;
         }
-        // SAFETY: 槽位在 `[head, tail)` 之内，归接收端：发送端写完它之后才以 Release 推进 `tail`，
-        // 发现环非空的那次 Acquire 读到了这次推进。每个槽位只读一次，随即推进 `head` 交还发送端。
-        let message = unsafe { (*self.ring.slot(head)).assume_init_read() };
-        let head = head.wrapping_add(1);
-        self.head.set(head);
-        self.ring.head.0.store(head, Ordering::Release);
+        let segment = unsafe { self.read_segment.get().as_ref() };
+        let index = self.read_index.get();
+        let message = unsafe { (*segment.slot(index)).assume_init_read() };
+        self.read_index.set(index + 1);
+        self.received.set(self.received.get().wrapping_add(1));
         Some(message)
     }
 
-    /// 环里有消息待取；上次读到的发送进度说明有消息时不再重读。
     pub(super) fn has_message(&self) -> bool {
-        let head = self.head.get();
-        if head != self.cached_tail.get() {
+        let index = self.read_index.get();
+        if index < self.cached_write_len.get() {
             return true;
         }
-        let tail = self.ring.tail.0.load(Ordering::Acquire);
-        self.cached_tail.set(tail);
-        head != tail
+        let segment = unsafe { self.read_segment.get().as_ref() };
+        if index < self.shared.segment_capacity {
+            let write_len = segment.write_len.0.load(Ordering::Acquire);
+            self.cached_write_len.set(write_len);
+            return index < write_len;
+        }
+        let Some(next) = NonNull::new(segment.next.load(Ordering::Acquire)) else {
+            return false;
+        };
+        let next_ref = unsafe { next.as_ref() };
+        let write_len = next_ref.write_len.0.load(Ordering::Acquire);
+        self.read_segment.set(next);
+        self.read_index.set(0);
+        self.cached_write_len.set(write_len);
+        self.shared
+            .read_segment
+            .0
+            .store(next.as_ptr(), Ordering::Release);
+        write_len > 0
     }
 
-    pub(super) fn sender_congested(&self) -> bool {
-        self.ring.congested.0.load(Ordering::Relaxed)
+    pub(super) fn pending(&self) -> usize {
+        let sent = self.shared.sent.0.load(Ordering::Relaxed);
+        usize::try_from(sent.wrapping_sub(self.received.get())).unwrap_or(usize::MAX)
     }
 }
 
-impl<M> Drop for Ring<M> {
+impl<M> Drop for Consumer<M> {
     fn drop(&mut self) {
-        let tail = *self.tail.0.get_mut();
-        let mut index = *self.head.0.get_mut();
-        while index != tail {
-            // SAFETY: 两端都已析构；`[head, tail)` 里的消息没有被取走，每条恰好析构一次。
-            unsafe { self.slots[index & self.mask].get_mut().assume_init_drop() };
-            index = index.wrapping_add(1);
+        unsafe { *self.shared.read_index.get() = self.read_index.get() };
+        self.shared
+            .read_segment
+            .0
+            .store(self.read_segment.get().as_ptr(), Ordering::Release);
+    }
+}
+
+impl<M> Drop for SharedState<M> {
+    fn drop(&mut self) {
+        let reader_at = *self.read_segment.0.get_mut();
+        let mut read_index = *self.read_index.get_mut();
+        let mut current = Some(*self.reclaim_head.get_mut());
+        let mut reached_reader = false;
+
+        while let Some(mut segment_ptr) = current {
+            let segment = unsafe { segment_ptr.as_mut() };
+            let next = NonNull::new(*segment.next.get_mut());
+            if segment_ptr.as_ptr() == reader_at {
+                reached_reader = true;
+            }
+            if reached_reader {
+                let write_len = *segment.write_len.0.get_mut();
+                for slot in &mut segment.slots[read_index..write_len] {
+                    unsafe { slot.get_mut().assume_init_drop() };
+                }
+                read_index = 0;
+            }
+            unsafe { drop(Box::from_raw(segment_ptr.as_ptr())) };
+            current = next;
         }
     }
 }
 
-/// 独占缓存行（连同相邻行预取）的值：两端各自频繁写的原子量不在同一行上，互不失效。
 #[repr(align(128))]
 struct CachePadded<T>(T);
 
@@ -185,45 +248,45 @@ mod tests {
     use std::cell::Cell;
     use std::rc::Rc;
 
-    use super::{channel, channel_from};
+    use super::channel;
 
     #[test]
-    fn a_full_channel_rejects_until_the_receiver_takes_a_message() {
+    fn grows_across_segments_and_delivers_all_messages_in_fifo_order() {
         let (producer, consumer) = channel(4);
-        for message in 0..4 {
-            assert_eq!(producer.try_push(message), Ok(()));
+        for message in 0..25 {
+            producer.push(message);
         }
-        assert_eq!(producer.try_push(4), Err(4), "满了的通道交还消息");
-        assert!(!producer.has_room());
-
-        assert_eq!(consumer.pop(), Some(0));
-        assert!(producer.has_room(), "取走一条腾出一个空位");
-        assert_eq!(producer.try_push(4), Ok(()));
-        assert_eq!(producer.try_push(5), Err(5));
+        assert_eq!(consumer.pending(), 25);
+        assert_eq!(producer.allocated_segments(), 7);
 
         let drained: Vec<_> = std::iter::from_fn(|| consumer.pop()).collect();
-        assert_eq!(drained, [1, 2, 3, 4]);
+        assert_eq!(drained, (0..25).collect::<Vec<_>>());
         assert!(!consumer.has_message());
+        assert_eq!(consumer.pending(), 0);
+        assert_eq!(producer.allocated_segments(), 2);
     }
 
     #[test]
-    fn indices_wrap_around_in_order() {
-        let (producer, consumer) = channel_from(2, usize::MAX - 2);
-        let mut received = Vec::new();
-        for message in 0..10 {
-            producer.try_push(message).unwrap();
-            if message % 2 == 1 {
-                received.extend(std::iter::from_fn(|| consumer.pop()));
+    fn steady_ping_pong_reuses_two_segments_and_shrinks_burst_excess() {
+        let (producer, consumer) = channel(4);
+        for message in 0..40 {
+            producer.push(message);
+        }
+        assert_eq!(producer.allocated_segments(), 10);
+
+        while consumer.pop().is_some() {}
+        for round in 0..32 {
+            for offset in 0..4 {
+                producer.push(round * 4 + offset);
+            }
+            for _ in 0..4 {
+                assert!(consumer.pop().is_some());
             }
         }
-        assert_eq!(
-            received,
-            (0..10).collect::<Vec<_>>(),
-            "序号回绕前后次序不变"
-        );
+        assert_eq!(producer.allocated_segments(), 2);
+        assert_eq!(consumer.pending(), 0);
     }
 
-    /// 析构时计数的消息。
     struct Counted(Rc<Cell<usize>>);
 
     impl Drop for Counted {
@@ -233,18 +296,37 @@ mod tests {
     }
 
     #[test]
-    fn untaken_messages_are_dropped_with_the_channel() {
+    fn untaken_messages_across_segments_drop_exactly_once_with_channel() {
         let dropped = Rc::new(Cell::new(0));
-        let (producer, consumer) = channel(4);
-        for _ in 0..3 {
-            assert!(producer.try_push(Counted(Rc::clone(&dropped))).is_ok());
+        let (producer, consumer) = channel(2);
+        for _ in 0..7 {
+            producer.push(Counted(Rc::clone(&dropped)));
         }
+        drop(consumer.pop());
+        drop(consumer.pop());
+        drop(consumer.pop());
+        assert_eq!(dropped.get(), 3);
+
+        drop(producer);
+        assert_eq!(dropped.get(), 3);
+        drop(consumer);
+        assert_eq!(dropped.get(), 7);
+    }
+
+    #[test]
+    fn consumer_dropped_first_still_cleans_up_later_pushed_messages() {
+        let dropped = Rc::new(Cell::new(0));
+        let (producer, consumer) = channel(2);
+        producer.push(Counted(Rc::clone(&dropped)));
         drop(consumer.pop());
         assert_eq!(dropped.get(), 1);
 
-        drop(producer);
-        assert_eq!(dropped.get(), 1, "接收端还在，消息留在环里");
         drop(consumer);
-        assert_eq!(dropped.get(), 3, "没取走的消息随通道析构，各一次");
+        for _ in 0..5 {
+            producer.push(Counted(Rc::clone(&dropped)));
+        }
+        assert_eq!(dropped.get(), 1);
+        drop(producer);
+        assert_eq!(dropped.get(), 6);
     }
 }

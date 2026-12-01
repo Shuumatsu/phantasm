@@ -1,12 +1,11 @@
-use std::cell::{Cell, OnceCell, RefCell};
-use std::collections::VecDeque;
+use std::cell::{Cell, OnceCell};
 use std::future::{Future, poll_fn};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering, fence};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{Ordering, fence};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Poll, Waker};
 
-use super::channel::{Consumer, Producer, Ring, new_inbound};
+use super::channel::{Consumer, Producer, channel};
 use crate::runtime::cores::{CoreId, Mailbox};
 use crate::runtime::{EventLoop, Poller};
 
@@ -19,7 +18,6 @@ struct AttachedMailbox<M> {
     core: CoreId,
     outbound: Box<[Option<Outbound<M>>]>,
     inbound: Box<[Option<Inbound<M>>]>,
-    overflowing: Cell<bool>,
     signalled: Cell<bool>,
     inbox_waker: Cell<Option<Waker>>,
 }
@@ -31,29 +29,30 @@ pub struct Inbox<M> {
 
 struct SharedNetwork<M> {
     cores: usize,
-    capacity: usize,
+    segment_capacity: usize,
     links: Box<[Link<M>]>,
 }
 
 struct Link<M> {
-    ring: OnceLock<Arc<Ring<M>>>,
-    sender_waiting: AtomicBool,
+    consumer: OnceLock<Mutex<Option<Consumer<M>>>>,
 }
 
 struct Outbound<M> {
+    producer: Producer<M>,
+    pushed: Cell<bool>,
+}
+
+struct Inbound<M> {
     network: Arc<SharedNetwork<M>>,
     from: usize,
     to: usize,
-    producer: OnceCell<Producer<M>>,
-    overflow: RefCell<VecDeque<M>>,
-    overflow_messages: Cell<u64>,
-    pushed: Cell<bool>,
+    consumer: OnceCell<Consumer<M>>,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct MailboxSnapshot {
-    pub(crate) overflow_depth: usize,
-    pub(crate) overflow_messages_total: u64,
+    pub(crate) inbound_depth: usize,
+    pub(crate) outbound_segments: usize,
 }
 
 trait MailboxProbe {
@@ -71,12 +70,6 @@ impl MailboxMonitor {
     }
 }
 
-struct Inbound<M> {
-    consumer: Consumer<M>,
-    drained: Cell<bool>,
-    wake_waiting_sender: Cell<bool>,
-}
-
 impl<M> SharedNetwork<M> {
     fn link(&self, from: usize, to: usize) -> &Link<M> {
         &self.links[to * self.cores + from]
@@ -84,17 +77,16 @@ impl<M> SharedNetwork<M> {
 }
 
 impl<M> CoreMailbox<M> {
-    pub fn network(cores: usize, capacity: usize) -> Vec<Self> {
-        assert!(capacity.is_power_of_two(), "通道容量取 2 的幂");
+    pub fn network(cores: usize, segment_capacity: usize) -> Vec<Self> {
+        assert!(segment_capacity.is_power_of_two(), "通道每段容量取 2 的幂");
         let links = (0..cores * cores)
             .map(|_| Link {
-                ring: OnceLock::new(),
-                sender_waiting: AtomicBool::new(false),
+                consumer: OnceLock::new(),
             })
             .collect();
         let network = Arc::new(SharedNetwork {
             cores,
-            capacity,
+            segment_capacity,
             links,
         });
         (0..cores)
@@ -107,50 +99,38 @@ impl<M> CoreMailbox<M> {
 
     fn split(self) -> (Rc<AttachedMailbox<M>>, Inbox<M>) {
         let cores = self.network.cores;
-        let to = self.core.index();
-        let consumers: Vec<Option<Consumer<M>>> = (0..cores)
-            .map(|from| {
-                if from == to {
+        let here = self.core.index();
+
+        let outbound: Box<[Option<Outbound<M>>]> = (0..cores)
+            .map(|peer| {
+                if peer == here {
                     return None;
                 }
-                let (ring, consumer) = new_inbound(self.network.capacity);
-                let published = self.network.link(from, to).ring.set(ring);
-                assert!(published.is_ok(), "核 {} 的入站通道只建立一次", self.core);
-                Some(consumer)
-            })
-            .collect();
-        fence(Ordering::SeqCst);
-
-        let mut wake_any_sender = false;
-        let inbound: Box<[Option<Inbound<M>>]> = consumers
-            .into_iter()
-            .enumerate()
-            .map(|(from, consumer)| {
-                let consumer = consumer?;
-                let sender_waited = self
+                let (producer, consumer) = channel(self.network.segment_capacity);
+                let published = self
                     .network
-                    .link(from, to)
-                    .sender_waiting
-                    .swap(false, Ordering::Acquire);
-                wake_any_sender |= sender_waited;
-                Some(Inbound {
-                    consumer,
-                    drained: Cell::new(false),
-                    wake_waiting_sender: Cell::new(sender_waited),
+                    .link(here, peer)
+                    .consumer
+                    .set(Mutex::new(Some(consumer)));
+                assert!(
+                    published.is_ok(),
+                    "核 {} 发往核 {peer} 的通道只建立一次",
+                    self.core
+                );
+                Some(Outbound {
+                    producer,
+                    pushed: Cell::new(false),
                 })
             })
             .collect();
 
-        let outbound: Box<[Option<Outbound<M>>]> = (0..cores)
-            .map(|peer| {
-                (peer != to).then(|| Outbound {
+        let inbound: Box<[Option<Inbound<M>>]> = (0..cores)
+            .map(|source| {
+                (source != here).then(|| Inbound {
                     network: Arc::clone(&self.network),
-                    from: to,
-                    to: peer,
-                    producer: OnceCell::new(),
-                    overflow: RefCell::default(),
-                    overflow_messages: Cell::new(0),
-                    pushed: Cell::new(false),
+                    from: source,
+                    to: here,
+                    consumer: OnceCell::new(),
                 })
             })
             .collect();
@@ -159,8 +139,7 @@ impl<M> CoreMailbox<M> {
             core: self.core,
             outbound,
             inbound,
-            overflowing: Cell::new(false),
-            signalled: Cell::new(wake_any_sender),
+            signalled: Cell::new(false),
             inbox_waker: Cell::new(None),
         });
         let inbox = Inbox {
@@ -184,12 +163,34 @@ impl<M: 'static> CoreMailbox<M> {
     }
 }
 
+impl<M> Inbound<M> {
+    fn connect_consumer(&self) -> Option<&Consumer<M>> {
+        if let Some(consumer) = self.consumer.get() {
+            return Some(consumer);
+        }
+        let slot = self.network.link(self.from, self.to).consumer.get()?;
+        if let Some(consumer) = slot.lock().expect("通道交接锁未中毒").take() {
+            let _ = self.consumer.set(consumer);
+        }
+        self.consumer.get()
+    }
+
+    fn has_message(&self) -> bool {
+        self.connect_consumer().is_some_and(Consumer::has_message)
+    }
+
+    fn pop(&self) -> Option<M> {
+        self.connect_consumer()?.pop()
+    }
+
+    fn pending(&self) -> usize {
+        self.connect_consumer().map_or(0, Consumer::pending)
+    }
+}
+
 impl<M> AttachedMailbox<M> {
     fn has_mail(&self) -> bool {
-        self.inbound
-            .iter()
-            .flatten()
-            .any(|inbound| inbound.consumer.has_message())
+        self.inbound.iter().flatten().any(Inbound::has_message)
     }
 }
 
@@ -203,15 +204,16 @@ impl<M: 'static> Inbox<M> {
 
 impl<M> MailboxProbe for AttachedMailbox<M> {
     fn snapshot(&self) -> MailboxSnapshot {
-        let mut overflow_depth = 0;
-        let mut overflow_messages_total = 0;
-        for outbound in self.outbound.iter().flatten() {
-            overflow_depth += outbound.overflow.borrow().len();
-            overflow_messages_total += outbound.overflow_messages.get();
-        }
+        let inbound_depth = self.inbound.iter().flatten().map(Inbound::pending).sum();
+        let outbound_segments = self
+            .outbound
+            .iter()
+            .flatten()
+            .map(|outbound| outbound.producer.allocated_segments())
+            .sum();
         MailboxSnapshot {
-            overflow_depth,
-            overflow_messages_total,
+            inbound_depth,
+            outbound_segments,
         }
     }
 }
@@ -224,11 +226,9 @@ impl<M> Inbox<M> {
             .map(|offset| (self.next_source + offset) % cores)
             .find_map(|source| {
                 let channel = inbound[source].as_ref()?;
-                let message = channel.consumer.pop()?;
-                channel.drained.set(true);
+                let message = channel.pop()?;
                 Some((source, message))
             })?;
-        self.mailbox.signalled.set(true);
         self.next_source = (source + 1) % cores;
         Some((CoreId::new(source), message))
     }
@@ -245,73 +245,9 @@ impl<M> Inbox<M> {
 }
 
 impl<M> Outbound<M> {
-    fn connect_producer(&self) -> Option<&Producer<M>> {
-        if let Some(producer) = self.producer.get() {
-            return Some(producer);
-        }
-        let ring = self.network.link(self.from, self.to).ring.get()?;
-        let _ = self.producer.set(Producer::new(Arc::clone(ring)));
-        self.producer.get()
-    }
-
-    fn send(&self, message: M) -> bool {
-        let mut overflow = self.overflow.borrow_mut();
-        if !overflow.is_empty() {
-            overflow.push_back(message);
-            self.overflow_messages.set(self.overflow_messages.get() + 1);
-            return false;
-        }
-        if let Some(producer) = self.connect_producer() {
-            return match producer.try_push(message) {
-                Ok(()) => {
-                    self.pushed.set(true);
-                    true
-                }
-                Err(message) => {
-                    overflow.push_back(message);
-                    self.overflow_messages.set(self.overflow_messages.get() + 1);
-                    producer.set_congested(true);
-                    false
-                }
-            };
-        }
-
-        overflow.push_back(message);
-        self.overflow_messages.set(self.overflow_messages.get() + 1);
-        let link = self.network.link(self.from, self.to);
-        link.sender_waiting.store(true, Ordering::Release);
-        fence(Ordering::SeqCst);
-        drop(overflow);
-        if self.connect_producer().is_some() {
-            link.sender_waiting.store(false, Ordering::Relaxed);
-            return self.flush();
-        }
-        false
-    }
-
-    fn flush(&self) -> bool {
-        let mut overflow = self.overflow.borrow_mut();
-        if overflow.is_empty() {
-            return true;
-        }
-        let Some(producer) = self.connect_producer() else {
-            return false;
-        };
-        while let Some(message) = overflow.pop_front() {
-            if let Err(message) = producer.try_push(message) {
-                overflow.push_front(message);
-                producer.set_congested(true);
-                return false;
-            }
-            self.pushed.set(true);
-        }
-        producer.set_congested(false);
-        true
-    }
-
-    fn can_flush(&self) -> bool {
-        !self.overflow.borrow().is_empty()
-            && self.connect_producer().is_some_and(Producer::has_room)
+    fn send(&self, message: M) {
+        self.producer.push(message);
+        self.pushed.set(true);
     }
 }
 
@@ -328,29 +264,13 @@ impl<M> Mailbox<M> for AttachedMailbox<M> {
         let outbound = self.outbound[to.index()]
             .as_ref()
             .expect("本核之内不经邮箱");
-        if !outbound.send(message) {
-            self.overflowing.set(true);
-        }
-        if outbound.pushed.get() {
-            self.signalled.set(true);
-        }
+        outbound.send(message);
+        self.signalled.set(true);
     }
 }
 
 impl<M> Poller for AttachedMailbox<M> {
     fn poll(&self) {
-        if self.overflowing.get() {
-            let mut emptied = true;
-            let mut pushed = false;
-            for outbound in self.outbound.iter().flatten() {
-                emptied &= outbound.flush();
-                pushed |= outbound.pushed.get();
-            }
-            self.overflowing.set(!emptied);
-            if pushed {
-                self.signalled.set(true);
-            }
-        }
         if let Some(waker) = self.inbox_waker.take() {
             if self.has_mail() {
                 waker.wake();
@@ -373,20 +293,10 @@ impl<M> Poller for AttachedMailbox<M> {
                 wake(CoreId::new(peer));
             }
         }
-        for (source, inbound) in self.inbound.iter().enumerate() {
-            if let Some(inbound) = inbound {
-                let waiting = inbound.wake_waiting_sender.take();
-                let drained = inbound.drained.take() && inbound.consumer.sender_congested();
-                if waiting || drained {
-                    wake(CoreId::new(source));
-                }
-            }
-        }
     }
 
     fn has_work(&self) -> bool {
         self.has_mail()
-            || (self.overflowing.get() && self.outbound.iter().flatten().any(Outbound::can_flush))
     }
 }
 
@@ -403,7 +313,7 @@ mod tests {
     use crate::runtime::group::{StandIn, group};
     use crate::runtime::uring::IoUringConfig;
     use crate::runtime::uring::testing::not_a_ring;
-    use crate::runtime::{EventLoop, EventLoopError, Poller};
+    use crate::runtime::{EventLoop, EventLoopError};
 
     const PEER: CoreId = CoreId::new(1);
 
@@ -477,41 +387,34 @@ mod tests {
     }
 
     #[test]
-    fn messages_sent_before_the_receiver_attaches_wait_locally_and_wake_the_sender_once_attached() {
-        let (mut sender_ring, sender_duplicate) = stand_in_ring();
+    fn messages_sent_before_the_receiver_attaches_are_published_immediately_across_segments() {
         let (mut members, _shutdown) = group(2);
         let peer_member = members.pop().unwrap();
-        let sender_stand_in = members.pop().unwrap().stand_in(sender_duplicate);
+        let (_sender_ring, sender_duplicate) = stand_in_ring();
+        let _sender_stand_in = members.pop().unwrap().stand_in(sender_duplicate);
 
         let mut mailboxes = CoreMailbox::network(2, 2);
         let peer_mailbox = mailboxes.pop().unwrap();
         let (sender_mailbox, sender_inbox) = mailboxes.pop().unwrap().split();
         let sender_monitor = sender_inbox.monitor();
 
-        for message in [10, 20, 30] {
+        for message in [10, 20, 30, 40, 50] {
             sender_mailbox.send(PEER, message);
         }
-        assert_eq!(sender_monitor.snapshot().overflow_depth, 3);
-        assert_eq!(sender_monitor.snapshot().overflow_messages_total, 3);
-        sender_stand_in.park();
+        assert_eq!(sender_monitor.snapshot().outbound_segments, 3);
 
         let mut peer_loop = EventLoop::join(&IoUringConfig::default(), peer_member).unwrap();
         let (_peer_outbound, mut peer_inbox) = peer_mailbox.attach(&mut peer_loop);
-        peer_loop.block_on(async {}).unwrap();
-        assert_eq!(wakes(&mut sender_ring), 1);
+        let peer_monitor = peer_inbox.monitor();
+        assert_eq!(peer_monitor.snapshot().inbound_depth, 5);
 
-        sender_mailbox.poll();
-        assert_eq!(sender_monitor.snapshot().overflow_depth, 1);
-        assert_eq!(peer_inbox.try_receive(), Some((CoreId::new(0), 10)));
-        assert_eq!(peer_inbox.try_receive(), Some((CoreId::new(0), 20)));
-        assert_eq!(peer_inbox.try_receive(), None);
-        sender_stand_in.park();
-        peer_loop.block_on(async {}).unwrap();
-        assert_eq!(wakes(&mut sender_ring), 1);
-        sender_mailbox.poll();
-        assert_eq!(sender_monitor.snapshot().overflow_depth, 0);
-        assert_eq!(sender_monitor.snapshot().overflow_messages_total, 3);
-        assert_eq!(peer_inbox.try_receive(), Some((CoreId::new(0), 30)));
+        let received: Vec<_> = std::iter::from_fn(|| peer_inbox.try_receive()).collect();
+        assert_eq!(
+            received,
+            [10, 20, 30, 40, 50].map(|message| (CoreId::new(0), message))
+        );
+        assert_eq!(peer_monitor.snapshot().inbound_depth, 0);
+        assert_eq!(sender_monitor.snapshot().outbound_segments, 2);
     }
 
     #[test]

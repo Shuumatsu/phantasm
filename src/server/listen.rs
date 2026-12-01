@@ -18,9 +18,7 @@ use crate::runtime::group::{Shutdown, group};
 use crate::runtime::mailbox::CoreMailbox;
 
 const LISTEN_BACKLOG: i32 = 1024;
-
-/// 每条核间通道的容量；通道满时，消息进发送核的溢出队列。
-const MAILBOX_CAPACITY: usize = 256;
+const MAILBOX_SEGMENT_CAPACITY: usize = 256;
 
 #[derive(Debug, thiserror::Error)]
 pub enum BindError {
@@ -94,7 +92,7 @@ impl Server {
         let mailboxes: Vec<Option<CoreMailbox<Message>>> = if cores == 1 {
             vec![None]
         } else {
-            CoreMailbox::network(cores, MAILBOX_CAPACITY)
+            CoreMailbox::network(cores, MAILBOX_SEGMENT_CAPACITY)
                 .into_iter()
                 .map(Some)
                 .collect()
