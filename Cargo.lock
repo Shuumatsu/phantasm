@@ -399,6 +399,7 @@ dependencies = [
  "cc",
  "clap",
  "foldhash",
+ "hashbrown",
  "io-uring",
  "itoa",
  "libc",

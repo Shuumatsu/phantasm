@@ -9,7 +9,7 @@ use smallvec::smallvec;
 use super::{Coordinator, Effects};
 use crate::engine::Unit;
 use crate::engine::observe::Observer;
-use crate::engine::shard::{BlockingPopKey, PopOutcome, Shard, WaiterId};
+use crate::engine::shard::{PopOutcome, Shard, WaiterId};
 use crate::engine::site::clock::{Clock, ManualClock};
 use crate::engine::site::message::{Grant, OwnedOperations, Report, Request, Verdict};
 use crate::engine::vocabulary::operation::{Outcome, OwnedOutcomes};
@@ -25,9 +25,7 @@ const SHARD: CoreId = CoreId::new(1);
 
 fn waiter_id() -> WaiterId {
     let mut shard = Shard::new();
-    let PopOutcome::Enqueued(id, ()) =
-        shard.pop_front_or_wait(BlockingPopKey::Borrowed(b"list"), || ())
-    else {
+    let PopOutcome::Enqueued(id, ()) = shard.pop_front_or_wait(b"list", || ()) else {
         panic!("空列表入队等待者")
     };
     id

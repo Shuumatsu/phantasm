@@ -23,7 +23,7 @@ use smallvec::SmallVec;
 use super::clock::Clock;
 use super::message::{Grant, OwnedOperations, Report, Request, Verdict};
 use crate::engine::observe::Observer;
-use crate::engine::shard::{BlockingPopKey, Handoff, PopOutcome, Shard, WaiterId};
+use crate::engine::shard::{Handoff, PopOutcome, Shard, WaiterId};
 use crate::engine::vocabulary::operation::{AccessMode, BorrowedOperation, Outcome, OwnedOutcomes};
 use crate::engine::vocabulary::unit::Operations;
 use crate::engine::vocabulary::unit_address::UnitAddress;
@@ -162,9 +162,7 @@ impl Participant {
         observer: &Observer,
     ) -> (PopOutcome<UnitAddress>, Reports) {
         debug_assert!(self.admits_pop(key), "本核的阻塞弹出先当场准入");
-        let outcome = self
-            .shard
-            .pop_front_or_wait(BlockingPopKey::Borrowed(key), insert);
+        let outcome = self.shard.pop_front_or_wait(key, insert);
         let mut reports = Reports::new();
         match outcome {
             PopOutcome::Popped(_) => observer.popped(None),
@@ -504,9 +502,7 @@ impl Participant {
 
     /// 阻塞弹出：判空与入队在同一步。弹出不会新建列表，所以没有交接。
     fn pop(&mut self, unit: UnitAddress, key: Bytes, observer: &Observer, reports: &mut Reports) {
-        let outcome = self
-            .shard
-            .pop_front_or_wait(BlockingPopKey::Owned(key), || unit);
+        let outcome = self.shard.pop_front_or_wait(&key, || unit);
         match outcome {
             PopOutcome::Popped(_) => observer.popped(Some(unit)),
             PopOutcome::Enqueued(..) => observer.enqueued(unit),

@@ -1,15 +1,13 @@
-use std::collections::HashMap;
-
 use bytes::Bytes;
 
+use super::compact_bytes::CompactKey;
+use super::table::{Entry, ExtendibleMap};
 use crate::slots::{Linked, List, Slots, Ticket};
 
-/// 等待者编号，只对发出它的 shard 有意义。
 #[derive(Debug, Clone, Copy)]
 #[cfg_attr(test, derive(PartialEq, Eq))]
 pub(in crate::engine) struct WaiterId(Ticket);
 
-/// 交接把元素从列表直接交给等待者。
 #[derive(Debug)]
 #[cfg_attr(test, derive(PartialEq, Eq))]
 pub(in crate::engine) struct Handoff<T> {
@@ -17,18 +15,13 @@ pub(in crate::engine) struct Handoff<T> {
     pub(in crate::engine) element: Bytes,
 }
 
-/// 每个键的等待队列按入队先后排列，与 Redis 一致：最早入队的等待者最先拿到元素。等待者都在
-/// 一张槽位表里，每个有等待者的键一条穿过它的链表：取消因此在常数时间内摘除任意位置的等待者，
-/// 其余等待者的顺序不变。
 pub(super) struct ListWaiters<T> {
     nodes: Slots<Linked<Waiting<T>>>,
-    /// 键上最后一个等待者离开时移除它的队列。
-    queues: HashMap<Bytes, List>,
+    queues: ExtendibleMap<List>,
 }
 
-/// 等待者与它等的键：取消时据此找到它的队列。
 struct Waiting<T> {
-    key: Bytes,
+    key: CompactKey,
     waiter: T,
 }
 
@@ -36,50 +29,59 @@ impl<T> ListWaiters<T> {
     pub(super) fn new() -> Self {
         Self {
             nodes: Slots::new(),
-            queues: HashMap::new(),
+            queues: ExtendibleMap::new(),
         }
     }
 
-    /// 调用方必须刚确认列表为空且其间没有别的操作：否则中间新建的列表交接时它尚未入队。
-    pub(super) fn enqueue(&mut self, key: Bytes, waiter: T) -> WaiterId {
-        let queue = self.queues.entry(key.clone()).or_default();
-        WaiterId(queue.push_back(&mut self.nodes, Waiting { key, waiter }))
+    pub(super) fn enqueue(&mut self, key: &[u8], waiter: T) -> WaiterId {
+        let queue = match self.queues.entry(key) {
+            Entry::Occupied(occupied) => occupied.into_mut(),
+            Entry::Vacant(vacant) => vacant.insert(List::default()),
+        };
+        let waiting = Waiting {
+            key: CompactKey::from_slice(key),
+            waiter,
+        };
+        WaiterId(queue.push_back(&mut self.nodes, waiting))
     }
 
-    /// 等待者已不在队列里时返回 `None`：已由交接结束，或者编号过时。
     pub(super) fn cancel(&mut self, id: WaiterId) -> Option<T> {
-        let key = &self.nodes.get(id.0)?.value.key;
-        let queue = self
+        let key = self.nodes.get(id.0)?.value.key.as_slice();
+        let mut queue = self
             .queues
-            .get_mut(key)
-            .expect("键上还有等待者，它的队列必然存在");
-        let Waiting { key, waiter } = queue.remove(&mut self.nodes, id.0).expect("编号刚核对过");
-        if queue.is_empty() {
-            self.queues.remove(&key);
+            .occupied(key)
+            .expect("active waiter must have a queue");
+        let Waiting { waiter, .. } = queue
+            .get_mut()
+            .remove(&mut self.nodes, id.0)
+            .expect("verified waiter ticket");
+        if queue.get().is_empty() {
+            queue.remove();
         }
         Some(waiter)
     }
 
-    /// 从队首起，`pop` 每给出一个元素就摘除一个等待者；`pop` 给不出时其余等待者继续等待。
     pub(super) fn hand_off(
         &mut self,
         key: &[u8],
         mut pop: impl FnMut() -> Option<Bytes>,
         handoffs: &mut Vec<Handoff<T>>,
     ) {
-        let Some(queue) = self.queues.get_mut(key) else {
+        let Some(mut entry) = self.queues.occupied(key) else {
             return;
         };
+        let queue = entry.get_mut();
         while !queue.is_empty() {
             let Some(element) = pop() else {
                 break;
             };
-            let Waiting { waiter, .. } =
-                queue.pop_front(&mut self.nodes).expect("非空的队列有队首");
+            let Waiting { waiter, .. } = queue
+                .pop_front(&mut self.nodes)
+                .expect("non-empty queue has front");
             handoffs.push(Handoff { waiter, element });
         }
         if queue.is_empty() {
-            self.queues.remove(key);
+            entry.remove();
         }
     }
 
@@ -92,22 +94,20 @@ impl<T> ListWaiters<T> {
         self.queues.len()
     }
 
-    /// 每个队列非空、只有等它的键的等待者、两个方向的链接一致，队列串起全部等待者。
     #[cfg(test)]
     pub(super) fn check(&self) {
         let mut queued = 0;
-        for (key, queue) in &self.queues {
+        for (key, queue) in self.queues.iter() {
             let length = queue.check(&self.nodes);
-            assert!(length > 0, "没有等待者的键不留队列");
+            assert!(length > 0);
             assert!(
                 queue
                     .iter(&self.nodes)
-                    .all(|(_, waiting)| waiting.key == *key),
-                "等待者在它等的键的队列里"
+                    .all(|(_, waiting)| waiting.key == *key)
             );
             queued += length;
         }
-        assert_eq!(queued, self.nodes.len(), "队列串起全部等待者");
+        assert_eq!(queued, self.nodes.len());
     }
 }
 
@@ -121,7 +121,7 @@ mod tests {
     fn a_handoff_stops_when_the_supplier_runs_out() {
         let mut waiters = ListWaiters::new();
         let ids: Vec<_> = (0..3)
-            .map(|index| waiters.enqueue(Bytes::from_static(b"list"), index))
+            .map(|index| waiters.enqueue(b"list", index))
             .collect();
 
         let mut supplied = [Bytes::from_static(b"a")].into_iter();
@@ -143,8 +143,8 @@ mod tests {
                 element: Bytes::from_static(b"a"),
             }]
         );
-        assert_eq!(calls, 2, "给不出元素时停下");
-        assert_eq!(waiters.cancel(ids[0]), None, "交接已经结束了它");
+        assert_eq!(calls, 2);
+        assert_eq!(waiters.cancel(ids[0]), None);
 
         let mut handoffs = Vec::new();
         waiters.hand_off(b"list", || Some(Bytes::from_static(b"b")), &mut handoffs);
@@ -155,7 +155,6 @@ mod tests {
                 .map(|handoff| handoff.waiter)
                 .collect::<Vec<_>>(),
             [1, 2],
-            "其余等待者按入队先后继续等到下一次交接"
         );
         assert_eq!(waiters.queue_count(), 0);
     }
@@ -163,17 +162,13 @@ mod tests {
     #[test]
     fn a_cancelled_waiter_id_does_not_match_the_waiter_reusing_its_slot() {
         let mut waiters = ListWaiters::new();
-        let cancelled = waiters.enqueue(Bytes::from_static(b"list"), 2);
+        let cancelled = waiters.enqueue(b"list", 2);
         assert_eq!(waiters.cancel(cancelled), Some(2));
         assert_eq!(waiters.cancel(cancelled), None);
 
-        let reusing_the_slot = waiters.enqueue(Bytes::from_static(b"list"), 3);
+        let reusing_the_slot = waiters.enqueue(b"list", 3);
         assert!(reusing_the_slot.0.same_slot(cancelled.0));
-        assert_eq!(
-            waiters.cancel(cancelled),
-            None,
-            "过时的编号匹配不到复用槽位的等待者"
-        );
+        assert_eq!(waiters.cancel(cancelled), None);
         waiters.check();
         assert_eq!(waiters.cancel(reusing_the_slot), Some(3));
     }
@@ -182,8 +177,8 @@ mod tests {
     fn cancelled_waiters_leave_no_queues_behind() {
         let mut waiters = ListWaiters::new();
         for index in 0..64 {
-            let key = Bytes::from(format!("key-{index}"));
-            let id = waiters.enqueue(key, index);
+            let key = format!("key-{index}");
+            let id = waiters.enqueue(key.as_bytes(), index);
             assert_eq!(waiters.cancel(id), Some(index));
         }
         assert_eq!(waiters.queue_count(), 0);

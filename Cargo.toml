@@ -23,6 +23,7 @@ smallvec = { version = "1.16", features = ["union"] }
 memchr = "2.8"
 itoa = "1.0"
 foldhash = "0.2"
+hashbrown = { version = "0.17", default-features = false }
 thiserror = "2.0"
 async-task = "4.7"
 tracing = "0.1"
