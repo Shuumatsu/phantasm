@@ -34,8 +34,9 @@ fn main() {
 
     let mut vll = Vll::new(BUCKET_BITS);
     for (key, access) in (0..).zip(&accesses[..OUTSTANDING]) {
-        vll.admit(SortKey::new(key), access.clone(), key)
-            .expect("追加到队尾从不遭到拒绝");
+        vll.admit(SortKey::new(key), access.clone(), key, || {
+            SortKey::new(key + 1)
+        });
     }
     report(
         "grants_at_tail, 64 outstanding",
@@ -62,9 +63,7 @@ fn admit_then_depart(accesses: &[AccessIndices]) -> (f64, f64) {
         let admit_start = Instant::now();
         for access in batch {
             key += 1;
-            let admitted = vll
-                .admit(SortKey::new(key), access, key)
-                .expect("追加到队尾从不遭到拒绝");
+            let admitted = vll.admit(SortKey::new(key), access, key, || SortKey::new(key + 1));
             ids.push(admitted.id);
         }
         let depart_start = Instant::now();

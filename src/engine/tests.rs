@@ -1094,11 +1094,10 @@ mod rounds {
     };
 
     #[test]
-    fn a_rejected_unit_readmits_its_queued_part_and_drops_the_superseded_grant() {
+    fn an_anchored_unit_advances_its_queued_part_once_and_drops_the_superseded_grant() {
         let cores = Cores::new(3);
         let (x, y) = (key_on(cores.count(), 1, "x"), key_on(cores.count(), 2, "y"));
         let (w, u) = (key_on(cores.count(), 0, "w"), key_on(cores.count(), 0, "u"));
-        // 1 号核的时钟领先：B 的排序键大于 A，却先在 1 号 shard 上获得授予。
         cores.clock(1).set(1_000);
         let mut c = pending(
             cores
@@ -1128,13 +1127,13 @@ mod rounds {
         );
         assert_eq!(
             cores.deliver_kinds(1, 0),
-            [MessageKind::Admit, MessageKind::VerdictRejected],
-            "1 号 shard 上已授予、冲突的 B 排序键更大，A 遭到拒绝"
+            [MessageKind::Admit, MessageKind::VerdictQueued],
+            "1 号 shard 上已授予冲突的 B 排序键更大，A 当场顺延锚定在队尾排队"
         );
         assert_eq!(
             cores.deliver_kinds(0, 2),
-            [MessageKind::Proceed, MessageKind::Readmit],
-            "C 越过锁点；A 开新一轮，排队的部分 Readmit"
+            [MessageKind::Proceed, MessageKind::Advance],
+            "C 越过锁点；A 收齐锚定裁决后向落后部分发送单次 Advance"
         );
         assert_eq!(
             cores.deliver_kinds(2, 0),
@@ -1143,12 +1142,12 @@ mod rounds {
                 MessageKind::Granted,
                 MessageKind::VerdictGranted,
             ],
-            "C 离开授予 A 排队的登记，那条 Granted 先于 Readmit 的裁决到达，A 丢弃它"
+            "C 离开授予 A 在旧键排队的登记，那条 Granted 先于 Advance 的裁决到达，A 丢弃它"
         );
         assert_eq!(
             cores.deliver_kinds(0, 1),
-            [MessageKind::VerdictGranted, MessageKind::Admit],
-            "遭到拒绝的部分以新一轮的排序键重新准入"
+            [MessageKind::VerdictGranted],
+            "1 号 shard 已锚定在最大键 K*，无需重复发送操作载荷"
         );
         cores.settle();
         for handle in [&mut c, &mut a, &mut b] {
@@ -1167,11 +1166,10 @@ mod rounds {
     }
 
     #[test]
-    fn an_outdated_rejection_from_a_later_key_starts_another_round() {
+    fn multiple_out_of_order_shards_converge_to_the_maximum_anchor_in_one_advance() {
         let cores = Cores::new(3);
         let (x, y) = (key_on(cores.count(), 1, "x"), key_on(cores.count(), 2, "y"));
         let (b0, d0) = (key_on(cores.count(), 0, "b"), key_on(cores.count(), 0, "d"));
-        // B 与 D 先在自己的核上获得授予，排序键都大于随后提交的 A，D 的更大。
         cores.clock(1).set(1_000);
         cores.clock(2).set(2_000);
         let mut b = pending(cores.engine(1).submit(unit_of(&[
@@ -1191,32 +1189,24 @@ mod rounds {
         assert_eq!(cores.deliver_kinds(0, 1), [MessageKind::Admit]);
         assert_eq!(
             cores.deliver_kinds(1, 0),
-            [MessageKind::Admit, MessageKind::VerdictRejected],
-            "A 在 1 号 shard 上遭到拒绝，以大于 B 的排序键开第二轮"
+            [MessageKind::Admit, MessageKind::VerdictQueued],
+            "A 在 1 号 shard 上顺延锚定于 >1000 的键，等待 2 号 shard 裁决后统一收敛"
         );
         assert_eq!(cores.deliver_kinds(0, 2), [MessageKind::Admit]);
         assert_eq!(
             cores.deliver_kinds(2, 0),
-            [MessageKind::Admit, MessageKind::VerdictRejected],
-            "首轮的拒绝到达时已经过时，冲突的 D 排序键却大于第二轮的排序键"
+            [MessageKind::Admit, MessageKind::VerdictQueued],
+            "A 在 2 号 shard 上顺延锚定于 >2000 的最大键 K*"
+        );
+        assert_eq!(
+            cores.deliver_kinds(0, 1),
+            [MessageKind::VerdictGranted, MessageKind::Advance],
+            "收齐全部锚定裁决后仅向 1 号 shard 发一次 Advance(K*)"
         );
         assert_eq!(
             cores.deliver_kinds(0, 2),
-            [MessageKind::VerdictGranted, MessageKind::Admit],
-            "过时的拒绝开第三轮：遭到拒绝的部分以大于 D 的排序键重新准入"
-        );
-        assert_eq!(
-            cores.deliver_kinds(0, 1),
-            [MessageKind::VerdictGranted, MessageKind::Admit]
-        );
-        assert_eq!(
-            cores.deliver_kinds(1, 0),
-            [MessageKind::Proceed, MessageKind::VerdictGranted]
-        );
-        assert_eq!(
-            cores.deliver_kinds(0, 1),
-            [MessageKind::Executed, MessageKind::Readmit],
-            "1 号 shard 上以第二轮排序键获得的授予已经过时，以第三轮的排序键 Readmit"
+            [MessageKind::VerdictGranted],
+            "2 号 shard 已在 K*，不发送多余请求"
         );
         cores.settle();
         for handle in [&mut b, &mut d, &mut a] {
@@ -1234,7 +1224,7 @@ mod rounds {
     }
 
     #[test]
-    fn a_readmit_lets_single_shard_units_queued_behind_the_part_leave_first() {
+    fn an_advance_unblocks_single_shard_units_queued_behind_the_old_key_first() {
         let cores = Cores::new(3);
         let (x, y, z) = (
             key_on(cores.count(), 1, "x"),
@@ -1262,18 +1252,14 @@ mod rounds {
         assert_eq!(cores.deliver_kinds(0, 2), [MessageKind::Admit]);
         assert_eq!(
             cores.deliver_kinds(2, 0),
-            [MessageKind::Admit, MessageKind::VerdictRejected]
+            [MessageKind::Admit, MessageKind::VerdictQueued]
         );
+        assert_eq!(cores.deliver_kinds(1, 0), [MessageKind::VerdictGranted],);
+        assert_eq!(cores.deliver_kinds(0, 1), [MessageKind::Advance]);
         assert_eq!(
             cores.deliver_kinds(1, 0),
             [MessageKind::VerdictGranted],
-            "首轮的授予到达时已经过时"
-        );
-        assert_eq!(cores.deliver_kinds(0, 1), [MessageKind::Readmit]);
-        assert_eq!(
-            cores.deliver_kinds(1, 0),
-            [MessageKind::VerdictGranted],
-            "部分离开时先级联执行排在它后面的单 shard 单元，重新准入的登记随即获得授予"
+            "A 前移到 K* 时让出队首，排在旧键后的单 shard 单元当场执行离开，A 随即在 K* 获得授予"
         );
         completed(&mut queued).stored();
         cores.settle();
@@ -1285,8 +1271,82 @@ mod rounds {
         assert_eq!(
             get(cores.engine(1), x.as_bytes()).as_deref(),
             Some(&b"a"[..]),
-            "排队的单元先于重新准入的 A 写入"
+            "排队的单元先于前移后的 A 写入"
         );
+        assert!(cores.are_quiescent());
+    }
+
+    #[test]
+    fn an_older_cross_shard_unit_completes_under_sustained_local_contention_without_starving() {
+        let cores = Cores::new(3);
+        let (x, y, z) = (
+            key_on(cores.count(), 0, "x"),
+            key_on(cores.count(), 1, "y"),
+            key_on(cores.count(), 2, "z"),
+        );
+        cores.clock(1).set(1_000);
+
+        let mut blocker = pending(cores.engine(1).submit(unit_of(&[
+            set_operation(&y, b"b0"),
+            set_operation(&z, b"b0"),
+        ])));
+        let mut early = pending(cores.engine(0).submit(unit_of(&[
+            set_operation(&x, b"early"),
+            set_operation(&y, b"early"),
+        ])));
+
+        assert_eq!(cores.deliver_kinds(0, 1), [MessageKind::Admit]);
+        assert_eq!(
+            cores.deliver_kinds(1, 0),
+            [MessageKind::VerdictQueued],
+            "early 在分片 1 遇到 blocker 顺延锚定并排队，在分片 0 本地发起单次 Advance"
+        );
+
+        let mut later_units = Vec::new();
+        for wave in 1..=32u32 {
+            cores.clock(1).advance(100);
+            let value = format!("wave:{wave}");
+            later_units.push(pending(cores.engine(1).submit(unit_of(&[
+                set_operation(&x, value.as_bytes()),
+                set_operation(&y, value.as_bytes()),
+            ]))));
+            assert_eq!(cores.deliver_kinds(1, 0), [MessageKind::Admit]);
+            assert_eq!(cores.deliver_kinds(0, 1), [MessageKind::VerdictQueued]);
+        }
+
+        assert_eq!(cores.deliver_kinds(1, 2), [MessageKind::Admit]);
+        assert_eq!(cores.deliver_kinds(2, 1), [MessageKind::VerdictGranted]);
+        assert_eq!(
+            cores.deliver_kinds(1, 0),
+            [MessageKind::Granted],
+            "blocker 到达锁点在分片 1 释放后，锚定在位的 early 越过全部 32 波竞争直接获得授予"
+        );
+        assert_eq!(
+            cores.deliver_kinds(0, 1),
+            [MessageKind::Proceed, MessageKind::Granted],
+            "early 在分片 0 立即完成并释放，唤醒身后第 1 波竞争单元，并向分片 1 发送 Proceed"
+        );
+        assert_eq!(
+            cores.deliver_kinds(1, 0),
+            [MessageKind::Executed, MessageKind::Proceed]
+        );
+
+        let mut early_outcomes = completed(&mut early);
+        early_outcomes.stored();
+        early_outcomes.stored();
+        drop(early_outcomes);
+        assert_eq!(cores.engine(0).snapshot().vll_realignments, 1);
+
+        cores.settle();
+        let mut blocker_outcomes = completed(&mut blocker);
+        blocker_outcomes.stored();
+        blocker_outcomes.stored();
+        drop(blocker_outcomes);
+        for mut handle in later_units {
+            let mut outcomes = completed(&mut handle);
+            outcomes.stored();
+            outcomes.stored();
+        }
         assert!(cores.are_quiescent());
     }
 }
@@ -2036,9 +2096,9 @@ mod observe {
         assert_eq!(core0.blocked_waiters, 0);
         assert_eq!(core0.pending_units, 0);
         assert!(
-            core0.vll_restarts + core1.vll_restarts >= 1,
-            "乱序的多 shard 竞争应当触发至少一次新一轮重启"
+            core0.vll_realignments + core1.vll_realignments >= 1,
+            "乱序的多 shard 竞争应当触发至少一次单次对齐前移"
         );
-        assert!(core0.vll.rejected + core1.vll.rejected >= 1);
+        assert!(core0.vll.anchored + core1.vll.anchored >= 1);
     }
 }

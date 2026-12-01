@@ -118,7 +118,7 @@ pub(crate) struct EngineSnapshot {
     pub(crate) units_local_contended: u64,
     pub(crate) units_remote_single_shard: u64,
     pub(crate) units_multi_shard: u64,
-    pub(crate) vll_restarts: u64,
+    pub(crate) vll_realignments: u64,
     pub(crate) vll: VllSnapshot,
 }
 

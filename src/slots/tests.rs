@@ -26,7 +26,11 @@ enum Step {
     PopFront {
         list: usize,
     },
-    /// 经 `get_mut` 改写链表里某一项的值。
+    RelocateBefore {
+        list: usize,
+        which: Index,
+        successor: Option<Index>,
+    },
     Update {
         list: usize,
         which: Index,
@@ -54,6 +58,13 @@ fn step() -> impl Strategy<Value = Step> {
             .prop_map(|(list, successor)| Step::InsertBefore { list, successor }),
         2 => (list(), any::<Index>()).prop_map(|(list, which)| Step::Remove { list, which }),
         1 => list().prop_map(|list| Step::PopFront { list }),
+        2 => (list(), any::<Index>(), proptest::option::of(any::<Index>())).prop_map(
+            |(list, which, successor)| Step::RelocateBefore {
+                list,
+                which,
+                successor,
+            },
+        ),
         1 => (list(), any::<Index>()).prop_map(|(list, which)| Step::Update { list, which }),
         1 => (any::<Index>(), list()).prop_map(|(which, list)| Step::Retired { which, list }),
         1 => (forged, list()).prop_map(|(ticket, list)| Step::Forged { ticket, list }),
@@ -116,6 +127,34 @@ impl Harness {
                     expected.map(|(_, value)| value)
                 );
                 self.retired.extend(expected.map(|(ticket, _)| ticket));
+            }
+            Step::RelocateBefore {
+                list,
+                which,
+                successor,
+            } => {
+                if !self.model[list].is_empty() {
+                    let from = which.index(self.model[list].len());
+                    let (ticket, value) = self.model[list][from];
+                    let successor_ticket = successor
+                        .map(|choice| {
+                            let target = choice.index(self.model[list].len());
+                            self.model[list][target].0
+                        })
+                        .filter(|&target| target != ticket);
+                    let moved =
+                        self.lists[list].relocate_before(&mut self.slots, ticket, successor_ticket);
+                    prop_assert_eq!(moved.copied(), Some(value));
+                    self.model[list].remove(from);
+                    let destination = match successor_ticket {
+                        Some(target) => self.model[list]
+                            .iter()
+                            .position(|&(candidate, _)| candidate == target)
+                            .expect("后继仍在队列里"),
+                        None => self.model[list].len(),
+                    };
+                    self.model[list].insert(destination, (ticket, value));
+                }
             }
             Step::Update { list, which } => {
                 if !self.model[list].is_empty() {
@@ -185,6 +224,11 @@ impl Harness {
         prop_assert!(self.slots.get_mut(ticket).is_none());
         prop_assert!(self.slots.remove(ticket).is_none());
         prop_assert!(self.lists[list].remove(&mut self.slots, ticket).is_none());
+        prop_assert!(
+            self.lists[list]
+                .relocate_before(&mut self.slots, ticket, None)
+                .is_none()
+        );
         Ok(())
     }
 

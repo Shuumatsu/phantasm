@@ -126,8 +126,7 @@ impl<T> Slots<T> {
         }
     }
 
-    /// 有项的 `slot` 上的票据与值。链表的链接只指向有项的槽位，所以不核对代数。
-    fn occupied(&self, slot: u32) -> (Ticket, &T) {
+    pub(in crate::slots) fn occupied(&self, slot: u32) -> (Ticket, &T) {
         let entry = &self.entries[slot as usize];
         let ticket = Ticket {
             slot,
@@ -136,7 +135,7 @@ impl<T> Slots<T> {
         (ticket, &entry.value)
     }
 
-    fn occupied_mut(&mut self, slot: u32) -> &mut T {
+    pub(in crate::slots) fn occupied_mut(&mut self, slot: u32) -> &mut T {
         &mut self.entries[slot as usize].value
     }
 }

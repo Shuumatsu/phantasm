@@ -32,7 +32,7 @@ use crate::runtime::mailbox::MailboxSnapshot;
 use crate::runtime::uring::UringSnapshot;
 
 const MAGIC: u64 = u64::from_le_bytes(*b"PHNTSM01");
-const LAYOUT_VERSION: u32 = 1;
+const LAYOUT_VERSION: u32 = 2;
 const MAX_CORES_LIMIT: usize = 4096;
 const MAX_SEQLOCK_RETRIES: usize = 1024;
 
@@ -77,8 +77,9 @@ struct RawCoreSlot {
     vll_queued: AtomicU64,
     vll_admitted_granted_total: AtomicU64,
     vll_admitted_queued_total: AtomicU64,
-    vll_rejected_total: AtomicU64,
-    vll_restarts_total: AtomicU64,
+    vll_anchored_total: AtomicU64,
+    vll_advanced_total: AtomicU64,
+    vll_realignments_total: AtomicU64,
     vll_sweeps_total: AtomicU64,
     vll_sweep_scanned_total: AtomicU64,
     vll_sweep_granted_total: AtomicU64,
@@ -94,7 +95,7 @@ struct RawCoreSlot {
     commands_rejected_total: AtomicU64,
     wrongtype_errors_total: AtomicU64,
     commands_total: [AtomicU64; COMMAND_COUNT],
-    _reserved: [u8; 24],
+    _reserved: [u8; 16],
 }
 
 const _: () = {
@@ -139,8 +140,9 @@ pub struct CoreSnapshot {
     pub vll_queued: u64,
     pub vll_admitted_granted_total: u64,
     pub vll_admitted_queued_total: u64,
-    pub vll_rejected_total: u64,
-    pub vll_restarts_total: u64,
+    pub vll_anchored_total: u64,
+    pub vll_advanced_total: u64,
+    pub vll_realignments_total: u64,
     pub vll_sweeps_total: u64,
     pub vll_sweep_scanned_total: u64,
     pub vll_sweep_granted_total: u64,
@@ -182,8 +184,9 @@ pub struct ClusterTotals {
     pub vll_queued: u64,
     pub vll_admitted_granted_total: u64,
     pub vll_admitted_queued_total: u64,
-    pub vll_rejected_total: u64,
-    pub vll_restarts_total: u64,
+    pub vll_anchored_total: u64,
+    pub vll_advanced_total: u64,
+    pub vll_realignments_total: u64,
     pub vll_sweeps_total: u64,
     pub vll_sweep_scanned_total: u64,
     pub vll_sweep_granted_total: u64,
@@ -234,8 +237,9 @@ impl ClusterSnapshot {
             totals.vll_queued += core.vll_queued;
             totals.vll_admitted_granted_total += core.vll_admitted_granted_total;
             totals.vll_admitted_queued_total += core.vll_admitted_queued_total;
-            totals.vll_rejected_total += core.vll_rejected_total;
-            totals.vll_restarts_total += core.vll_restarts_total;
+            totals.vll_anchored_total += core.vll_anchored_total;
+            totals.vll_advanced_total += core.vll_advanced_total;
+            totals.vll_realignments_total += core.vll_realignments_total;
             totals.vll_sweeps_total += core.vll_sweeps_total;
             totals.vll_sweep_scanned_total += core.vll_sweep_scanned_total;
             totals.vll_sweep_granted_total += core.vll_sweep_granted_total;
@@ -423,10 +427,12 @@ impl ClusterMetrics {
             .store(vll.admitted_granted, Ordering::Relaxed);
         slot.vll_admitted_queued_total
             .store(vll.admitted_queued, Ordering::Relaxed);
-        slot.vll_rejected_total
-            .store(vll.rejected, Ordering::Relaxed);
-        slot.vll_restarts_total
-            .store(input.engine.vll_restarts, Ordering::Relaxed);
+        slot.vll_anchored_total
+            .store(vll.anchored, Ordering::Relaxed);
+        slot.vll_advanced_total
+            .store(vll.advanced, Ordering::Relaxed);
+        slot.vll_realignments_total
+            .store(input.engine.vll_realignments, Ordering::Relaxed);
         slot.vll_sweeps_total.store(vll.sweeps, Ordering::Relaxed);
         slot.vll_sweep_scanned_total
             .store(vll.sweep_scanned, Ordering::Relaxed);
@@ -611,8 +617,9 @@ fn load_slot_fields(slot: &RawCoreSlot, sequence: u64, interrupted: bool) -> Cor
         vll_queued: slot.vll_queued.load(Ordering::Relaxed),
         vll_admitted_granted_total: slot.vll_admitted_granted_total.load(Ordering::Relaxed),
         vll_admitted_queued_total: slot.vll_admitted_queued_total.load(Ordering::Relaxed),
-        vll_rejected_total: slot.vll_rejected_total.load(Ordering::Relaxed),
-        vll_restarts_total: slot.vll_restarts_total.load(Ordering::Relaxed),
+        vll_anchored_total: slot.vll_anchored_total.load(Ordering::Relaxed),
+        vll_advanced_total: slot.vll_advanced_total.load(Ordering::Relaxed),
+        vll_realignments_total: slot.vll_realignments_total.load(Ordering::Relaxed),
         vll_sweeps_total: slot.vll_sweeps_total.load(Ordering::Relaxed),
         vll_sweep_scanned_total: slot.vll_sweep_scanned_total.load(Ordering::Relaxed),
         vll_sweep_granted_total: slot.vll_sweep_granted_total.load(Ordering::Relaxed),
@@ -830,13 +837,14 @@ mod tests {
                 units_local_contended: seed * 4,
                 units_remote_single_shard: seed * 6,
                 units_multi_shard: seed * 2,
-                vll_restarts: seed,
+                vll_realignments: seed,
                 vll: VllSnapshot {
                     in_flight: 2,
                     queued: 1,
                     admitted_granted: seed * 7,
                     admitted_queued: seed * 3,
-                    rejected: seed,
+                    anchored: seed,
+                    advanced: seed,
                     sweeps: seed * 2,
                     sweep_scanned: seed * 9,
                     sweep_granted: seed,
@@ -884,7 +892,7 @@ mod tests {
         assert_eq!(external.header.listen_port, 6380);
         let totals = external.totals();
         assert_eq!(totals.shard_keys, 9);
-        assert_eq!(totals.vll_restarts_total, 3);
+        assert_eq!(totals.vll_realignments_total, 3);
         assert_eq!(totals.commands_total[CommandName::Get.index()], 30);
 
         // 新实例覆盖同一路径时原子替换，两个映射互不干扰。

@@ -1,5 +1,3 @@
-//! 排序键的时钟：每核一个混合逻辑时钟（HLC），物理时间由部署注入。
-
 #[cfg(test)]
 use std::cell::Cell;
 use std::rc::Rc;
@@ -7,46 +5,49 @@ use std::rc::Rc;
 use crate::runtime::cores::CoreId;
 use crate::vll::SortKey;
 
-/// 排序键的物理时间：各核共用一个起点的微秒数。
 pub(crate) trait PhysicalClock {
     fn micros(&self) -> u64;
 }
 
-/// 本核的 HLC。排序键 = 逻辑时间左移核号的位数，低位是核号：各核的排序键互不相同。逻辑时间不小于
-/// 物理时间，并吸收本核见过的排序键，所以本核随后取的排序键大于它见过的一切排序键。
 pub(super) struct Clock {
     core: u64,
+    cores: u64,
     core_bits: u32,
-    /// 最近取出或吸收的逻辑时间。
     last: u64,
     physical: Rc<dyn PhysicalClock>,
 }
 
 impl Clock {
-    /// `cores` 个核中的 `here` 号核：核号占 `cores - 1` 所需的位数，单核时不占位。
     pub(super) fn new(here: CoreId, cores: usize, physical: Rc<dyn PhysicalClock>) -> Self {
         debug_assert!(here.index() < cores, "核号小于核数");
         Self {
             core: here.index() as u64,
+            cores: cores as u64,
             core_bits: usize::BITS - (cores - 1).leading_zeros(),
             last: 0,
             physical,
         }
     }
 
-    /// 新的排序键：大于本核此前取出与吸收的一切排序键。
     pub(super) fn next(&mut self) -> SortKey {
         self.last = self.physical.micros().max(self.last + 1);
-        SortKey::new(self.last << self.core_bits | self.core)
+        let tie = if self.core_bits == 0 {
+            0
+        } else {
+            (self.core + self.last) % self.cores
+        };
+        SortKey::new(self.last << self.core_bits | tie)
     }
 
-    /// 吸收收到的排序键。
     pub(super) fn observe(&mut self, key: SortKey) {
         self.last = self.last.max(key.get() >> self.core_bits);
     }
+
+    pub(super) fn watermark(&self) -> SortKey {
+        SortKey::new(self.last << self.core_bits)
+    }
 }
 
-/// 测试拨动的物理时钟：读数只随 `set` 与 `advance` 改变。
 #[cfg(test)]
 #[derive(Default)]
 pub(crate) struct ManualClock(Cell<u64>);
@@ -114,21 +115,37 @@ mod tests {
     }
 
     #[test]
-    fn keys_from_different_cores_never_collide() {
+    fn keys_from_different_cores_never_collide_and_rotate_tie_breaking_fairly() {
         let physical = Rc::new(ManualClock::default());
         let mut clocks: Vec<Clock> = (0..3).map(|core| clock(core, 3, &physical)).collect();
         let mut keys = Vec::new();
-        for round in 0..20 {
+        let mut winners = [0usize; 3];
+        for round in 0..30 {
+            physical.advance(1);
+            let round_keys: Vec<_> = clocks.iter_mut().map(Clock::next).collect();
+            let smallest = round_keys
+                .iter()
+                .enumerate()
+                .min_by_key(|&(_, key)| key)
+                .unwrap()
+                .0;
+            winners[smallest] += 1;
+            keys.extend(round_keys);
             if round % 7 == 0 {
-                physical.advance(1);
-            }
-            for clock in &mut clocks {
-                keys.push(clock.next());
+                for clock in &mut clocks {
+                    keys.push(clock.next());
+                }
             }
         }
+        let total = keys.len();
         keys.sort_unstable();
         keys.dedup();
-        assert_eq!(keys.len(), 60, "各核的排序键低位是核号，互不相同");
+        assert_eq!(keys.len(), total, "各核的排序键互不相同");
+        assert_eq!(
+            winners,
+            [10, 10, 10],
+            "同微秒低位按逻辑时间轮转，消除静态核号偏置"
+        );
     }
 
     #[test]
@@ -153,14 +170,14 @@ mod tests {
         clock.next();
         physical.set(500);
         assert_eq!(
-            clock.next().get(),
-            500 << 2 | 1,
+            clock.next().get() >> 2,
+            500,
             "物理时间领先时逻辑时间取物理时间"
         );
         physical.set(400);
         assert_eq!(
-            clock.next().get(),
-            501 << 2 | 1,
+            clock.next().get() >> 2,
+            501,
             "物理时间回退时逻辑时间照常递增"
         );
     }

@@ -115,7 +115,7 @@ impl Site {
             units_local_contended: coordinator.units_local_contended,
             units_remote_single_shard: coordinator.units_remote_single_shard,
             units_multi_shard: coordinator.units_multi_shard,
-            vll_restarts: coordinator.restarts,
+            vll_realignments: coordinator.realignments,
             vll: self.participant.vll_snapshot(),
         }
     }

@@ -67,28 +67,76 @@ impl List {
         ticket
     }
 
-    /// 票据过时时给出 `None`，什么也不改。
     pub(crate) fn remove<T>(&mut self, slots: &mut Slots<Linked<T>>, ticket: Ticket) -> Option<T> {
         let Linked {
             previous,
             next,
             value,
         } = slots.remove(ticket)?;
+        self.unlink(slots, ticket.slot, previous, next);
+        Some(value)
+    }
+
+    pub(crate) fn relocate_before<'a, T>(
+        &mut self,
+        slots: &'a mut Slots<Linked<T>>,
+        ticket: Ticket,
+        successor: Option<Ticket>,
+    ) -> Option<&'a mut T> {
+        let next = successor.map(|successor| {
+            debug_assert!(slots.get(successor).is_some(), "后继在表里");
+            successor.slot
+        });
+        debug_assert_ne!(Some(ticket.slot), next, "重定位的后继异于自身");
+        let entry = slots.get_mut(ticket)?;
+        let (old_previous, old_next) = (entry.previous, entry.next);
+        if old_next != next {
+            self.unlink(slots, ticket.slot, old_previous, old_next);
+            let new_previous = match next {
+                Some(next) => slots.occupied(next).1.previous,
+                None => self.tail,
+            };
+            {
+                let moved = slots.occupied_mut(ticket.slot);
+                moved.previous = new_previous;
+                moved.next = next;
+            }
+            match new_previous {
+                Some(previous) => slots.occupied_mut(previous).next = Some(ticket.slot),
+                None => {
+                    debug_assert_eq!(self.head, next, "没有前驱的后继是这条链表的队首");
+                    self.head = Some(ticket.slot);
+                }
+            }
+            match next {
+                Some(next) => slots.occupied_mut(next).previous = Some(ticket.slot),
+                None => self.tail = Some(ticket.slot),
+            }
+        }
+        Some(&mut slots.occupied_mut(ticket.slot).value)
+    }
+
+    fn unlink<T>(
+        &mut self,
+        slots: &mut Slots<Linked<T>>,
+        slot: u32,
+        previous: Option<u32>,
+        next: Option<u32>,
+    ) {
         match previous {
             Some(previous) => slots.occupied_mut(previous).next = next,
             None => {
-                debug_assert_eq!(self.head, Some(ticket.slot), "没有前驱的项是这条链表的队首");
+                debug_assert_eq!(self.head, Some(slot), "没有前驱的项是这条链表的队首");
                 self.head = next;
             }
         }
         match next {
             Some(next) => slots.occupied_mut(next).previous = previous,
             None => {
-                debug_assert_eq!(self.tail, Some(ticket.slot), "没有后继的项是这条链表的队尾");
+                debug_assert_eq!(self.tail, Some(slot), "没有后继的项是这条链表的队尾");
                 self.tail = previous;
             }
         }
-        Some(value)
     }
 
     pub(crate) fn pop_front<T>(&mut self, slots: &mut Slots<Linked<T>>) -> Option<T> {

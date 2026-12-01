@@ -1,22 +1,19 @@
 use std::collections::BTreeMap;
-use std::fmt::Debug;
 
 use proptest::prelude::*;
 use proptest::sample::Index;
 
 use super::access::Buckets;
 use super::{
-    AccessIndices, Admitted, Departed, Mode, NotOutstanding, Phase, RegistrationId, Rejected,
+    AccessIndices, Admitted, Advanced, Departed, Mode, NotOutstanding, Phase, RegistrationId,
     SortKey, Vll, VllSnapshot,
 };
 
 const READ: Mode = Mode::Shared;
 const WRITE: Mode = Mode::Exclusive;
 
-/// 桶多到场景里的键哈希各落一个桶：2^16 个桶。
 pub(super) const BUCKET_BITS: u32 = 16;
 
-/// `BUCKET_BITS` 下的 VLL。
 fn vll_for<P>(hashes: &[u64]) -> Vll<P> {
     let vll = Vll::new(BUCKET_BITS);
     let mut buckets: Vec<u32> = hashes
@@ -29,30 +26,37 @@ fn vll_for<P>(hashes: &[u64]) -> Vll<P> {
     vll
 }
 
-fn admit<P>(
-    vll: &mut Vll<P>,
-    key: u64,
-    accesses: &[(u64, Mode)],
-    payload: P,
-) -> Result<Admitted, Rejected<P>> {
+fn next_tail_key<P>(vll: &Vll<P>, proposal: u64) -> SortKey {
+    let max_in_flight = vll
+        .order
+        .iter_rev(&vll.registrations)
+        .next()
+        .map_or(0, |(_, tail)| tail.key.get());
+    SortKey::new(proposal.max(max_in_flight) + 1)
+}
+
+fn admit<P>(vll: &mut Vll<P>, key: u64, accesses: &[(u64, Mode)], payload: P) -> Admitted {
     let access = vll.access(accesses.iter().copied());
-    let admitted = vll.admit(SortKey::new(key), access, payload);
+    let tail_key = next_tail_key(vll, key);
+    let admitted = vll.admit(SortKey::new(key), access, payload, || tail_key);
     vll.check_invariant();
     admitted
 }
 
-fn granted<P: Debug>(admitted: Result<Admitted, Rejected<P>>) -> RegistrationId {
-    match admitted {
-        Ok(Admitted { id, granted: true }) => id,
-        other => panic!("应当随准入获得授予，实际为 {other:?}"),
-    }
+fn granted(admitted: Admitted) -> RegistrationId {
+    assert!(admitted.granted, "应当随准入获得授予，实际为 {admitted:?}");
+    admitted.id
 }
 
-fn queued<P: Debug>(admitted: Result<Admitted, Rejected<P>>) -> RegistrationId {
-    match admitted {
-        Ok(Admitted { id, granted: false }) => id,
-        other => panic!("应当排队，实际为 {other:?}"),
-    }
+fn queued(admitted: Admitted) -> RegistrationId {
+    assert!(!admitted.granted, "应当排队，实际为 {admitted:?}");
+    admitted.id
+}
+
+fn advance<P>(vll: &mut Vll<P>, id: RegistrationId, key: u64) -> Advanced {
+    let advanced = vll.advance(id, SortKey::new(key)).expect("登记在途");
+    vll.check_invariant();
+    advanced
 }
 
 fn depart<P>(vll: &mut Vll<P>, id: RegistrationId) -> Departed<P> {
@@ -68,7 +72,6 @@ fn sweep<P>(vll: &mut Vll<P>, budget: usize) -> Vec<RegistrationId> {
     granted
 }
 
-/// 队列里各登记的排序键、是否已授予与载荷。
 fn queue<P: Clone>(vll: &Vll<P>) -> Vec<(u64, bool, P)> {
     vll.order
         .iter(&vll.registrations)
@@ -82,7 +85,6 @@ fn queue<P: Clone>(vll: &Vll<P>) -> Vec<(u64, bool, P)> {
         .collect()
 }
 
-/// 论文图 2 的执行序列：A 读 x、y 并写 x，B 读 y、写 x，C 读 x，D 读 y、写 z，E 写 y。
 #[test]
 fn in_the_figure_2_sequence_only_a_sweep_grants_e() {
     let (x, y, z) = (1, 2, 3);
@@ -138,31 +140,89 @@ fn a_queued_registration_departs_without_granting_anyone() {
 }
 
 #[test]
-fn a_rejection_reports_the_largest_conflicting_granted_key_and_changes_nothing() {
+fn suffix_granted_conflict_anchors_at_tail_and_guards_later_arrivals() {
     let (x, y, z) = (1, 2, 3);
     let mut vll = vll_for(&[x, y, z]);
     granted(admit(&mut vll, 10, &[(x, WRITE)], 10));
     granted(admit(&mut vll, 20, &[(y, WRITE)], 20));
     granted(admit(&mut vll, 30, &[(z, READ)], 30));
-    let before = queue(&vll);
 
-    let rejected = admit(&mut vll, 5, &[(x, READ), (y, READ), (z, READ)], 5)
-        .expect_err("后缀里有冲突的已授予登记");
-    assert_eq!(rejected.payload, 5, "载荷交还");
-    assert_eq!(rejected.conflict, SortKey::new(20), "冲突者里最大的排序键");
-    assert_eq!(queue(&vll), before, "拒绝不改变队列");
+    let anchored = admit(&mut vll, 5, &[(x, READ), (y, READ), (z, READ)], 5);
+    assert_eq!(anchored.key, SortKey::new(31), "顺延锚定到队尾之后");
+    assert!(!anchored.granted, "与前序写者冲突而排队");
+    assert!(
+        !vll.grants_at_tail(&vll.access([(z, WRITE)])),
+        "锚定登记占住桶计数，阻挡后续对 z 的写穿透"
+    );
 
-    queued(admit(&mut vll, 25, &[(x, READ), (z, READ)], 25));
+    let middle = admit(&mut vll, 25, &[(x, READ), (z, READ)], 25);
+    assert_eq!(
+        middle.key,
+        SortKey::new(25),
+        "后缀只有共享读与排队的锚定登记，原位落入"
+    );
+    assert!(!middle.granted);
     assert_eq!(
         queue(&vll),
         [
             (10, true, 10),
             (20, true, 20),
             (25, false, 25),
-            (30, true, 30)
-        ],
-        "后缀里的读者不冲突，前缀里的写者让它排队"
+            (30, true, 30),
+            (31, false, 5),
+        ]
     );
+}
+
+#[test]
+fn advancing_a_registration_relocates_atomically_and_unblocks_new_head() {
+    let (x, y) = (1, 2);
+    let mut vll = vll_for(&[x, y]);
+    let head = granted(admit(&mut vll, 10, &[(x, WRITE)], "head"));
+    let waiter = queued(admit(&mut vll, 20, &[(x, WRITE)], "waiter"));
+    let unrelated = granted(admit(&mut vll, 30, &[(y, WRITE)], "unrelated"));
+
+    let advanced = advance(&mut vll, head, 40);
+    assert_eq!(
+        advanced,
+        Advanced {
+            granted: false,
+            unblocked: Some(waiter),
+        },
+        "原队首前移到 waiter 身后转为排队，并当场授予升为新队首的 waiter"
+    );
+    assert_eq!(
+        queue(&vll),
+        [
+            (20, true, "waiter"),
+            (30, true, "unrelated"),
+            (40, false, "head"),
+        ]
+    );
+
+    assert_eq!(depart(&mut vll, waiter).granted, None);
+    assert!(vll.needs_sweep());
+    assert_eq!(sweep(&mut vll, usize::MAX), [head]);
+    assert_eq!(depart(&mut vll, unrelated).granted, None);
+    assert_eq!(depart(&mut vll, head).granted, None);
+    assert!(vll.is_empty());
+}
+
+#[test]
+fn advancing_an_exclusive_head_without_contenders_stays_granted() {
+    let x = 1;
+    let mut vll = vll_for(&[x]);
+    let only = granted(admit(&mut vll, 10, &[(x, WRITE)], "only"));
+    let advanced = advance(&mut vll, only, 50);
+    assert_eq!(
+        advanced,
+        Advanced {
+            granted: true,
+            unblocked: None,
+        },
+        "扣除自身旧位置占用后前缀无冲突，保持已授予"
+    );
+    assert_eq!(queue(&vll), [(50, true, "only")]);
 }
 
 #[test]
@@ -268,16 +328,18 @@ fn only_the_current_id_of_a_slot_reaches_its_registration() {
         "过时的编号匹配不到复用槽位的登记"
     );
     assert!(matches!(vll.depart(departed), Err(NotOutstanding)));
+    assert!(matches!(
+        vll.advance(departed, SortKey::new(10)),
+        Err(NotOutstanding)
+    ));
     vll.check_invariant();
 
     assert_eq!(vll.registration(reusing), Some((SortKey::new(2), &2)));
     assert_eq!(depart(&mut vll, reusing).payload, 2);
 }
 
-/// 生成的访问只用这几个键哈希，同一个键常常重复出现；桶少时不同的键也互相碰撞。
 const HASHES: [u64; 6] = [0, 1, 2, 0x0123_4567_89AB_CDEF, 1 << 63, u64::MAX];
 
-/// 至多 6 个访问：访问集超过 4 个桶时 `SmallVec` 转存到堆上。
 fn accesses() -> impl Strategy<Value = Vec<(u64, Mode)>> {
     let access = (
         prop::sample::select(HASHES.to_vec()),
@@ -288,19 +350,20 @@ fn accesses() -> impl Strategy<Value = Vec<(u64, Mode)>> {
 
 #[derive(Debug, Clone)]
 enum Step {
-    /// 排序键从此前最大的排序键附近往回取：到达次序常常与排序键次序不同，偶尔落在队尾之后。
     Admit {
         back: u64,
         accesses: Vec<(u64, Mode)>,
     },
-    /// 排序键大于此前所有的排序键，即单 shard 单元的登记方式。
     AdmitAtTail {
         accesses: Vec<(u64, Mode)>,
+    },
+    Advance {
+        which: Index,
+        delta: u64,
     },
     Depart {
         which: Index,
     },
-    /// 已经离开的登记的编号。
     DepartDeparted {
         which: Index,
     },
@@ -317,6 +380,7 @@ fn step() -> impl Strategy<Value = Step> {
     prop_oneof![
         6 => (0..40u64, accesses()).prop_map(|(back, accesses)| Step::Admit { back, accesses }),
         3 => accesses().prop_map(|accesses| Step::AdmitAtTail { accesses }),
+        3 => (any::<Index>(), 1..30u64).prop_map(|(which, delta)| Step::Advance { which, delta }),
         5 => any::<Index>().prop_map(|which| Step::Depart { which }),
         1 => any::<Index>().prop_map(|which| Step::DepartDeparted { which }),
         2 => budget.prop_map(|budget| Step::Sweep { budget }),
@@ -324,7 +388,6 @@ fn step() -> impl Strategy<Value = Step> {
     ]
 }
 
-/// 朴素模型：在途的登记按排序键升序排列，冲突两两判定。
 struct Model {
     buckets: Buckets,
     entries: Vec<Entry>,
@@ -341,7 +404,6 @@ struct Entry {
 }
 
 impl Model {
-    /// 有一对访问落在同一个桶上，并且至少一个写。
     fn conflict(&self, left: &[(u64, Mode)], right: &[(u64, Mode)]) -> bool {
         left.iter().any(|&(left_hash, left_mode)| {
             right.iter().any(|&(right_hash, right_mode)| {
@@ -362,12 +424,10 @@ impl Model {
     }
 }
 
-/// 对同一串步骤，VLL 与模型并排执行，每一步之后比对。
 struct Harness {
     vll: Vll<u32>,
     model: Model,
     departed: Vec<RegistrationId>,
-    /// 大于此前出现过的所有排序键。
     ceiling: u64,
     next_payload: u32,
 }
@@ -404,12 +464,27 @@ impl Harness {
                 let grantable = self
                     .vll
                     .grants_at_tail(&self.vll.access(accesses.iter().copied()));
-                let granted = self.admit(self.ceiling, accesses)?;
+                let admitted = self.admit(self.ceiling, accesses)?;
                 prop_assert_eq!(
-                    granted,
-                    Some(grantable),
-                    "追加到队尾从不遭到拒绝，随即授予当且仅当事先判定队尾可授予"
+                    (admitted.key, admitted.granted),
+                    (SortKey::new(self.ceiling - 1), grantable),
+                    "追加到队尾原位准入，随即授予当且仅当事先判定队尾可授予"
                 );
+            }
+            Step::Advance { which, delta } => {
+                if !self.model.entries.is_empty() {
+                    let position = which.index(self.model.entries.len());
+                    let current_key = self.model.entries[position].key.get();
+                    let target = current_key + delta;
+                    if self
+                        .model
+                        .entries
+                        .iter()
+                        .all(|entry| entry.key.get() != target)
+                    {
+                        self.advance(position, SortKey::new(target))?;
+                    }
+                }
             }
             Step::Depart { which } => {
                 if !self.model.entries.is_empty() {
@@ -437,60 +512,105 @@ impl Harness {
         self.check()
     }
 
-    /// 返回登记是否随准入获得授予，遭到拒绝时为 `None`。
     fn admit(
         &mut self,
-        key: u64,
+        proposal: u64,
         accesses: Vec<(u64, Mode)>,
-    ) -> Result<Option<bool>, TestCaseError> {
-        let key = SortKey::new(key);
-        self.ceiling = self.ceiling.max(key.get() + 1);
+    ) -> Result<Admitted, TestCaseError> {
+        let proposal = SortKey::new(proposal);
+        self.ceiling = self.ceiling.max(proposal.get() + 1);
         let payload = self.next_payload;
         self.next_payload += 1;
 
         let model = &self.model;
-        let rejecting = model
+        let has_suffix_conflict = model.entries.iter().any(|later| {
+            later.key > proposal && later.granted && model.conflict(&later.accesses, &accesses)
+        });
+        let anchor_key = SortKey::new(self.ceiling);
+        let (expected_key, expected_granted) = if has_suffix_conflict {
+            self.ceiling = anchor_key.get() + 1;
+            (anchor_key, false)
+        } else {
+            let granted = !model.conflicts_with_any(
+                model
+                    .entries
+                    .iter()
+                    .filter(|earlier| earlier.key < proposal),
+                &accesses,
+            );
+            (proposal, granted)
+        };
+
+        let access = self.vll.access(accesses.iter().copied());
+        let admitted = self
+            .vll
+            .admit(proposal, access.clone(), payload, || anchor_key);
+        prop_assert_eq!(admitted.key, expected_key, "落位键与模型一致");
+        prop_assert_eq!(admitted.granted, expected_granted, "授予相态与模型一致");
+
+        let position = self
+            .model
+            .entries
+            .partition_point(|earlier| earlier.key < expected_key);
+        self.model.entries.insert(
+            position,
+            Entry {
+                id: admitted.id,
+                key: expected_key,
+                accesses,
+                access,
+                granted: expected_granted,
+                payload,
+            },
+        );
+        Ok(admitted)
+    }
+
+    fn advance(&mut self, position: usize, target: SortKey) -> Result<(), TestCaseError> {
+        self.ceiling = self.ceiling.max(target.get() + 1);
+        let mut entry = self.model.entries.remove(position);
+        let destination = self
+            .model
+            .entries
+            .partition_point(|earlier| earlier.key < target);
+        entry.key = target;
+        entry.granted = !self
+            .model
+            .conflicts_with_any(&self.model.entries[..destination], &entry.accesses);
+        let moved_id = entry.id;
+        self.model.entries.insert(destination, entry);
+
+        let expected_unblocked = match self.model.entries.first_mut() {
+            Some(head) if !head.granted => {
+                head.granted = true;
+                (head.id != moved_id).then_some(head.id)
+            }
+            _ => None,
+        };
+        let expected_granted = self
+            .model
             .entries
             .iter()
-            .filter(|later| {
-                later.key > key && later.granted && model.conflict(&later.accesses, &accesses)
-            })
-            .map(|later| later.key)
-            .max();
-        let granted = !model.conflicts_with_any(
-            model.entries.iter().filter(|earlier| earlier.key < key),
-            &accesses,
+            .find(|candidate| candidate.id == moved_id)
+            .expect("前移登记仍在模型里")
+            .granted;
+        self.model.departed_since_sweep = self
+            .model
+            .entries
+            .iter()
+            .any(|candidate| !candidate.granted);
+
+        let advanced = self
+            .vll
+            .advance(moved_id, target)
+            .map_err(|error| TestCaseError::fail(error.to_string()))?;
+        prop_assert_eq!(advanced.granted, expected_granted, "前移后相态与模型一致");
+        prop_assert_eq!(
+            advanced.unblocked,
+            expected_unblocked,
+            "前移让出队首时授予排队的新队首"
         );
-        let access = self.vll.access(accesses.iter().copied());
-        match (self.vll.admit(key, access.clone(), payload), rejecting) {
-            (Err(rejected), Some(conflict)) => {
-                prop_assert_eq!(rejected.payload, payload, "载荷交还");
-                prop_assert_eq!(rejected.conflict, conflict, "冲突者里最大的排序键");
-                Ok(None)
-            }
-            (Ok(admitted), None) => {
-                prop_assert_eq!(admitted.granted, granted, "授予当且仅当前缀里没有冲突");
-                let position = self
-                    .model
-                    .entries
-                    .partition_point(|earlier| earlier.key < key);
-                self.model.entries.insert(
-                    position,
-                    Entry {
-                        id: admitted.id,
-                        key,
-                        accesses,
-                        access,
-                        granted,
-                        payload,
-                    },
-                );
-                Ok(Some(granted))
-            }
-            (admitted, rejecting) => Err(TestCaseError::fail(format!(
-                "准入给出 {admitted:?}，期望的拒绝为 {rejecting:?}"
-            ))),
-        }
+        Ok(())
     }
 
     fn depart(&mut self, position: usize) -> Result<(), TestCaseError> {
@@ -500,7 +620,7 @@ impl Harness {
             .depart(entry.id)
             .map_err(|error| TestCaseError::fail(error.to_string()))?;
         prop_assert_eq!(departed.payload, entry.payload);
-        prop_assert_eq!(&departed.access, &entry.access, "离开交还准入时的访问集");
+        prop_assert_eq!(departed.key, entry.key);
 
         let expected = match self.model.entries.first_mut() {
             Some(head) if !head.granted => {
@@ -517,6 +637,10 @@ impl Harness {
 
     fn depart_stale(&mut self, id: RegistrationId) -> Result<(), TestCaseError> {
         prop_assert!(matches!(self.vll.depart(id), Err(NotOutstanding)));
+        prop_assert!(matches!(
+            self.vll.advance(id, SortKey::new(self.ceiling + 10)),
+            Err(NotOutstanding)
+        ));
         prop_assert_eq!(self.vll.registration(id), None);
         Ok(())
     }
@@ -595,7 +719,7 @@ impl Harness {
         prop_assert_eq!(
             self.vll.needs_sweep(),
             self.model.departed_since_sweep,
-            "离开之后仍有排队的登记、此后又没有扫描时才需要扫描"
+            "离开或前移之后仍有排队的登记、此后又没有扫描时才需要扫描"
         );
         for entry in &self.model.entries {
             prop_assert_eq!(
@@ -606,7 +730,6 @@ impl Harness {
         Ok(())
     }
 
-    /// 按 `order` 依次离开，直到全部离开。
     fn depart_all(&mut self, order: &[Index]) -> Result<(), TestCaseError> {
         for which in order.iter().cycle() {
             if self.model.entries.is_empty() {
@@ -634,26 +757,27 @@ fn follows_the_model(
 }
 
 #[test]
-fn snapshot_tracks_admissions_rejections_and_sweep_truncation() {
+fn snapshot_tracks_admissions_anchoring_advances_and_sweep_truncation() {
     let mut vll = vll_for(&[10, 20, 30]);
     assert_eq!(vll.snapshot(), VllSnapshot::default());
 
     let head = granted(admit(&mut vll, 10, &[(10, WRITE)], "head"));
     let blocker = granted(admit(&mut vll, 20, &[(20, WRITE)], "blocker"));
-    // 后缀里已有排序键 20 的独占授予，排序键 15 冲突遭拒。
-    assert!(admit(&mut vll, 15, &[(20, READ)], "rejected").is_err());
-    // 排序键 30 等 blocker，排序键 40 等 head。
+    let anchored = admit(&mut vll, 15, &[(20, READ)], "anchored");
+    assert_eq!(anchored.key, SortKey::new(21));
+    assert!(!anchored.granted);
     let behind_blocker = queued(admit(&mut vll, 30, &[(20, WRITE)], "behind_blocker"));
     let behind_head = queued(admit(&mut vll, 40, &[(10, WRITE)], "behind_head"));
 
     assert_eq!(
         vll.snapshot(),
         VllSnapshot {
-            in_flight: 4,
-            queued: 2,
+            in_flight: 5,
+            queued: 3,
             admitted_granted: 2,
-            admitted_queued: 2,
-            rejected: 1,
+            admitted_queued: 3,
+            anchored: 1,
+            advanced: 0,
             sweeps: 0,
             sweep_scanned: 0,
             sweep_granted: 0,
@@ -662,7 +786,11 @@ fn snapshot_tracks_admissions_rejections_and_sweep_truncation() {
         }
     );
 
-    // blocker 离开之后队列剩 [10(G), 30(Q), 40(Q)]：预算 1 只扫过 10，身后还有排队登记。
+    let advanced = advance(&mut vll, anchored.id, 25);
+    assert!(!advanced.granted);
+    assert_eq!(vll.snapshot().advanced, 1);
+    assert!(vll.needs_sweep());
+
     assert_eq!(depart(&mut vll, blocker).granted, None);
     assert!(sweep(&mut vll, 1).is_empty());
     assert_eq!(vll.snapshot().sweeps, 1);
@@ -670,7 +798,8 @@ fn snapshot_tracks_admissions_rejections_and_sweep_truncation() {
     assert_eq!(vll.snapshot().sweep_budget_exhausted, 1);
     assert_eq!(vll.snapshot().sweep_max_scanned, 1);
 
-    // 足够预算扫完 3 个登记，授予 30，40 仍等 10。
+    assert_eq!(sweep(&mut vll, 8), [anchored.id]);
+    assert_eq!(depart(&mut vll, anchored.id).granted, None);
     assert_eq!(sweep(&mut vll, 8), [behind_blocker]);
     assert_eq!(depart(&mut vll, head).granted, None);
     assert_eq!(depart(&mut vll, behind_blocker).granted, Some(behind_head));
@@ -682,13 +811,14 @@ fn snapshot_tracks_admissions_rejections_and_sweep_truncation() {
             in_flight: 0,
             queued: 0,
             admitted_granted: 2,
-            admitted_queued: 2,
-            rejected: 1,
-            sweeps: 2,
-            sweep_scanned: 4,
-            sweep_granted: 1,
+            admitted_queued: 3,
+            anchored: 1,
+            advanced: 1,
+            sweeps: 3,
+            sweep_scanned: 8,
+            sweep_granted: 2,
             sweep_budget_exhausted: 1,
-            sweep_max_scanned: 3,
+            sweep_max_scanned: 4,
         }
     );
 }

@@ -11,7 +11,7 @@ use crate::engine::Unit;
 use crate::engine::observe::Observer;
 use crate::engine::shard::{PopOutcome, Shard, WaiterId};
 use crate::engine::site::clock::{Clock, ManualClock};
-use crate::engine::site::message::{Grant, OwnedOperations, Report, Request, Verdict};
+use crate::engine::site::message::{Decision, Grant, Report, Request, Verdict};
 use crate::engine::vocabulary::operation::{Outcome, OwnedOutcomes};
 use crate::engine::vocabulary::routing::key_on;
 use crate::engine::vocabulary::unit_address::UnitAddress;
@@ -31,12 +31,10 @@ fn waiter_id() -> WaiterId {
     id
 }
 
-/// 本核的时钟：这些测试里的报告不会开启新一轮，从不取排序键。
 fn clock() -> Clock {
     Clock::new(HERE, 2, Rc::new(ManualClock::default()))
 }
 
-/// 这些测试里一步交回的请求至多一条，只会是取消：给出它发往的 shard 与等待者编号。
 fn cancel_of(requests: &[(CoreId, Request)]) -> Option<(CoreId, WaiterId)> {
     match requests {
         [] => None,
@@ -45,7 +43,6 @@ fn cancel_of(requests: &[(CoreId, Request)]) -> Option<(CoreId, WaiterId)> {
     }
 }
 
-/// 以标志 waker 轮询一次还没定下结果的单元。
 fn flagged(coordinator: &mut Coordinator, unit: UnitAddress) -> Arc<Flag> {
     let flag = Arc::new(Flag::default());
     let (polled, wakers) = coordinator.poll(unit, &Waker::from(Arc::clone(&flag)));
@@ -162,11 +159,10 @@ fn a_ready_unit_is_reclaimed_as_soon_as_it_is_detached() {
     assert!(coordinator.is_empty(), "结果随脱离句柄的待定单元丢弃");
 }
 
-/// 准入中的单元发出的请求，便于比较。
 #[derive(Debug, PartialEq)]
 enum Sent {
     Admit(SortKey),
-    Readmit(RegistrationId, SortKey),
+    Advance(RegistrationId, SortKey),
     Proceed(RegistrationId),
     Depart(RegistrationId),
 }
@@ -177,18 +173,16 @@ fn sent(requests: &[(CoreId, Request)]) -> Vec<(usize, Sent)> {
         .map(|(shard, request)| {
             let sent = match request {
                 Request::Admit { key, .. } => Sent::Admit(*key),
-                Request::Readmit { registration, key } => Sent::Readmit(*registration, *key),
+                Request::Advance { registration, key } => Sent::Advance(*registration, *key),
                 Request::Proceed(registration) => Sent::Proceed(*registration),
                 Request::Depart(registration) => Sent::Depart(*registration),
-                _ => panic!("多 shard 单元只发准入、锁点与离开的请求"),
+                _ => panic!("多 shard 单元只发准入、前移、放行与离开的请求"),
             };
             (shard.index(), sent)
         })
         .collect()
 }
 
-/// 本核协调、各部分依次落在 `shards` 上的多 shard 单元，各部分都是一个 `Set`；本核的时钟
-/// 从物理时间 0 起。
 struct Scenario {
     coordinator: Coordinator,
     clock: Clock,
@@ -196,7 +190,6 @@ struct Scenario {
 }
 
 impl Scenario {
-    /// 插入单元，返回各部分的首轮 `Admit` 与它们的排序键。
     fn new(cores: usize, shards: &[usize]) -> (Self, Vec<(usize, Sent)>, SortKey) {
         let keys: Vec<String> = shards
             .iter()
@@ -225,7 +218,6 @@ impl Scenario {
         (scenario, admits, key)
     }
 
-    /// `shard` 交来报告，返回这一步发出的请求；结果定下时没有 waker 可唤醒。
     #[track_caller]
     fn report(&mut self, shard: usize, report: Report) -> Vec<(usize, Sent)> {
         let Effects { wakers, requests } =
@@ -242,27 +234,37 @@ impl Scenario {
     }
 }
 
-/// 互不相同的登记编号。
 fn registrations<const N: usize>() -> [RegistrationId; N] {
     let mut vll = Vll::new(0);
     std::array::from_fn(|index| {
-        vll.admit(SortKey::new(index as u64), vll.access([]), ())
-            .expect("没有访问的登记互不冲突")
-            .id
+        vll.admit(SortKey::new(index as u64), vll.access([]), (), || {
+            SortKey::new((index + 1) as u64)
+        })
+        .id
     })
 }
 
-fn admitted(registration: RegistrationId) -> Report {
-    Report::Verdict(Verdict::Granted(Grant {
-        registration,
-        reads: None,
-    }))
+fn verdict_granted(
+    registration: RegistrationId,
+    key: SortKey,
+    reads: Option<OwnedOutcomes>,
+) -> Report {
+    Report::Verdict(Verdict {
+        key,
+        watermark: key,
+        decision: Decision::Granted(Grant {
+            registration,
+            key,
+            reads,
+        }),
+    })
 }
 
-fn rejected(conflict: SortKey) -> Report {
-    Report::Verdict(Verdict::Rejected {
-        conflict,
-        operations: OwnedOperations::new(),
+fn verdict_queued(registration: RegistrationId, key: SortKey) -> Report {
+    Report::Verdict(Verdict {
+        key,
+        watermark: key,
+        decision: Decision::Queued(registration),
     })
 }
 
@@ -271,134 +273,177 @@ fn stored() -> Report {
 }
 
 #[test]
-fn a_follow_up_grant_superseded_by_a_readmit_is_dropped() {
-    let (mut scenario, admits, first) = Scenario::new(3, &[1, 2]);
-    assert_eq!(admits, [(1, Sent::Admit(first)), (2, Sent::Admit(first))]);
-    let [queued, readmitted, granted] = registrations();
-
-    assert!(
-        scenario
-            .report(1, Report::Verdict(Verdict::Queued(queued)))
-            .is_empty()
+fn anchoring_collects_all_verdicts_and_advances_lagging_parts_once_to_max_key() {
+    let (mut scenario, admits, proposal) = Scenario::new(4, &[1, 2, 3]);
+    assert_eq!(
+        admits,
+        [
+            (1, Sent::Admit(proposal)),
+            (2, Sent::Admit(proposal)),
+            (3, Sent::Admit(proposal)),
+        ]
     );
-    let conflict = SortKey::new(first.get() + 100);
-    let restarted = scenario.report(2, rejected(conflict));
-    let [
-        (2, Sent::Admit(second)),
-        (1, Sent::Readmit(registration, readmit_key)),
-    ] = restarted.as_slice()
-    else {
-        panic!("新一轮：遭到拒绝的部分重新准入，排队的登记重新准入：{restarted:?}")
-    };
-    assert!(*second > conflict, "新一轮的排序键大于冲突的排序键");
-    assert_eq!((*registration, readmit_key), (queued, second));
+    let [one, two, three] = registrations();
+    let mid = SortKey::new(proposal.get() + 50);
+    let max = SortKey::new(proposal.get() + 100);
+
+    assert!(scenario.report(1, verdict_queued(one, proposal)).is_empty());
+    assert!(scenario.report(2, verdict_queued(two, mid)).is_empty());
+    let realigned = scenario.report(3, verdict_queued(three, max));
+    assert_eq!(
+        realigned,
+        [(1, Sent::Advance(one, max)), (2, Sent::Advance(two, max))],
+        "全员锚定后一次性向落后部分发送 Advance(K*)"
+    );
+    assert_eq!(scenario.coordinator.snapshot().realignments, 1);
 
     assert!(
         scenario
             .report(
                 1,
                 Report::Granted(Grant {
-                    registration: queued,
+                    registration: one,
+                    key: proposal,
                     reads: None,
                 }),
             )
             .is_empty(),
-        "被 Readmit 取代的登记的授予丢弃"
+        "被 Advance 跨越的旧键授予丢弃"
     );
-    assert!(scenario.report(1, admitted(readmitted)).is_empty());
-    assert!(!scenario.is_ready(), "另一个部分还没获得授予");
-    assert_eq!(
-        scenario.report(2, admitted(granted)),
-        [(1, Sent::Proceed(readmitted)), (2, Sent::Proceed(granted))],
-        "锁点用重新准入得到的登记"
-    );
-    assert!(scenario.report(1, stored()).is_empty());
-    assert!(scenario.report(2, stored()).is_empty());
-    assert!(scenario.is_ready());
-    assert!(scenario.coordinator.is_empty());
-}
 
-#[test]
-fn outdated_verdicts_are_requested_again_at_the_current_key() {
-    let (mut scenario, _, first) = Scenario::new(4, &[1, 2, 3]);
-    let [queued, granted, readmitted, admitted_again] = registrations();
-
-    let restarted = scenario.report(1, rejected(SortKey::new(first.get() + 100)));
-    let [(1, Sent::Admit(second))] = restarted.as_slice() else {
-        panic!("其余部分的裁决未到，只有遭到拒绝的部分重新准入：{restarted:?}")
-    };
-    let second = *second;
-    assert_eq!(
-        scenario.report(2, Report::Verdict(Verdict::Queued(queued))),
-        [(2, Sent::Readmit(queued, second))],
-        "过时的排队登记以本轮的排序键重新准入"
+    assert!(
+        scenario
+            .report(1, verdict_granted(one, max, None))
+            .is_empty()
     );
-    let behind = SortKey::new(first.get() + 1);
-    assert!(first < behind && behind < second);
-    assert_eq!(
-        scenario.report(3, rejected(behind)),
-        [(3, Sent::Admit(second))],
-        "过时的拒绝来自本轮之前的登记：以本轮的排序键重新准入，不开新一轮"
+    assert!(scenario.report(2, verdict_queued(two, max)).is_empty());
+    assert!(
+        scenario
+            .report(
+                3,
+                Report::Granted(Grant {
+                    registration: three,
+                    key: max,
+                    reads: None,
+                }),
+            )
+            .is_empty()
     );
-    assert!(scenario.report(1, admitted(granted)).is_empty());
-    assert!(scenario.report(2, admitted(readmitted)).is_empty());
     assert_eq!(
-        scenario.report(3, admitted(admitted_again)),
+        scenario.report(
+            2,
+            Report::Granted(Grant {
+                registration: two,
+                key: max,
+                reads: None,
+            }),
+        ),
         [
-            (1, Sent::Proceed(granted)),
-            (2, Sent::Proceed(readmitted)),
-            (3, Sent::Proceed(admitted_again)),
-        ]
+            (1, Sent::Proceed(one)),
+            (2, Sent::Proceed(two)),
+            (3, Sent::Proceed(three)),
+        ],
+        "全员在收敛键 K* 下获得授予后到达锁点"
     );
 }
 
 #[test]
-fn an_outdated_rejection_from_a_later_key_starts_a_new_round() {
-    let (mut scenario, _, first) = Scenario::new(4, &[1, 2, 3]);
-    let [granted, registration] = registrations();
+fn stale_reads_taken_before_advance_are_discarded_and_replaced_at_converged_key() {
+    let (mut scenario, _, proposal) = Scenario::new(3, &[1, 2]);
+    let [one, two] = registrations();
+    let stale_reads = Some(smallvec![Outcome::Get(Ok(Some(Bytes::from_static(
+        b"stale"
+    ))))]);
+    let fresh_reads = Some(smallvec![Outcome::Get(Ok(Some(Bytes::from_static(
+        b"fresh"
+    ))))]);
+    let converged = SortKey::new(proposal.get() + 80);
 
-    let restarted = scenario.report(1, rejected(SortKey::new(first.get() + 100)));
-    let [(1, Sent::Admit(second))] = restarted.as_slice() else {
-        panic!("只有遭到拒绝的部分重新准入：{restarted:?}")
-    };
-    let second = *second;
-    assert!(scenario.report(1, admitted(granted)).is_empty());
-    let later = SortKey::new(second.get() + 100);
-    let restarted = scenario.report(2, rejected(later));
-    let [
-        (2, Sent::Admit(third)),
-        (1, Sent::Readmit(readmitted, readmit_key)),
-    ] = restarted.as_slice()
-    else {
-        panic!("过时的拒绝来自本轮之后的登记：开新一轮，已授予的部分重新准入：{restarted:?}")
-    };
-    assert!(*third > later);
-    assert_eq!((*readmitted, readmit_key), (granted, third));
+    assert!(
+        scenario
+            .report(1, verdict_granted(one, proposal, stale_reads))
+            .is_empty()
+    );
     assert_eq!(
-        scenario.report(3, admitted(registration)),
-        [(3, Sent::Readmit(registration, *third))],
-        "第三个部分的裁决此时也已过时"
+        scenario.report(2, verdict_queued(two, converged)),
+        [(1, Sent::Advance(one, converged))],
+        "已授予只读部分落后于 K*，预读作废并发起 Advance"
+    );
+    assert!(
+        scenario
+            .report(
+                2,
+                Report::Granted(Grant {
+                    registration: two,
+                    key: converged,
+                    reads: None,
+                }),
+            )
+            .is_empty()
+    );
+    assert_eq!(
+        scenario.report(1, verdict_granted(one, converged, fresh_reads)),
+        [(1, Sent::Depart(one)), (2, Sent::Proceed(two))],
+    );
+    assert!(scenario.report(2, stored()).is_empty());
+    let outcomes = taken(&mut scenario.coordinator, scenario.unit);
+    assert!(matches!(
+        outcomes.as_slice(),
+        [Outcome::Get(Ok(Some(val))), Outcome::Set] if val == "fresh"
+    ));
+}
+
+#[test]
+fn a_grant_arriving_for_an_anchored_part_before_all_verdicts_arrive_is_retained_if_it_is_max() {
+    let (mut scenario, _, proposal) = Scenario::new(3, &[1, 2]);
+    let [one, two] = registrations();
+    let anchored = SortKey::new(proposal.get() + 40);
+
+    assert!(scenario.report(1, verdict_queued(one, anchored)).is_empty());
+    assert!(
+        scenario
+            .report(
+                1,
+                Report::Granted(Grant {
+                    registration: one,
+                    key: anchored,
+                    reads: None,
+                }),
+            )
+            .is_empty(),
+        "锚定在 K* 的部分在收敛前就已排到队首获得授予"
+    );
+    assert_eq!(
+        scenario.report(2, verdict_granted(two, proposal, None)),
+        [(2, Sent::Advance(two, anchored))],
+    );
+    assert_eq!(
+        scenario.report(2, verdict_granted(two, anchored, None)),
+        [(1, Sent::Proceed(one)), (2, Sent::Proceed(two))],
+        "分片 1 已在 K* 授予，分片 2 前移授予后直接到达锁点"
     );
 }
 
 #[test]
 fn the_lock_point_departs_read_only_parts_and_proceeds_the_rest() {
-    let (mut scenario, _, _) = Scenario::new(4, &[1, 2, 3]);
+    let (mut scenario, _, key) = Scenario::new(4, &[1, 2, 3]);
     let [one, two, three] = registrations();
     let reads = |value: &'static [u8]| -> Option<OwnedOutcomes> {
         Some(smallvec![Outcome::Get(Ok(Some(Bytes::from_static(value))))])
     };
 
-    let read_only = |registration, value| {
-        Report::Verdict(Verdict::Granted(Grant {
-            registration,
-            reads: reads(value),
-        }))
-    };
-    assert!(scenario.report(1, read_only(one, b"1")).is_empty());
-    assert!(scenario.report(2, admitted(two)).is_empty());
+    assert!(
+        scenario
+            .report(1, verdict_granted(one, key, reads(b"1")))
+            .is_empty()
+    );
+    assert!(
+        scenario
+            .report(2, verdict_granted(two, key, None))
+            .is_empty()
+    );
     assert_eq!(
-        scenario.report(3, read_only(three, b"3")),
+        scenario.report(3, verdict_granted(three, key, reads(b"3"))),
         [
             (1, Sent::Depart(one)),
             (2, Sent::Proceed(two)),
@@ -407,11 +452,7 @@ fn the_lock_point_departs_read_only_parts_and_proceeds_the_rest() {
     );
     assert!(!scenario.is_ready(), "等含写部分的 Executed");
     assert!(scenario.report(2, stored()).is_empty());
-    let (Poll::Ready(outcomes), wakers) = scenario.coordinator.poll(scenario.unit, Waker::noop())
-    else {
-        panic!("含写部分的 Executed 到了，结果已定")
-    };
-    apply(wakers);
+    let outcomes = taken(&mut scenario.coordinator, scenario.unit);
     assert!(matches!(
         outcomes.as_slice(),
         [
@@ -425,15 +466,11 @@ fn the_lock_point_departs_read_only_parts_and_proceeds_the_rest() {
 
 #[test]
 fn a_read_only_unit_settles_at_the_lock_point_and_wakes_its_handle() {
-    let (mut scenario, _, _) = Scenario::new(3, &[1, 2]);
+    let (mut scenario, _, key) = Scenario::new(3, &[1, 2]);
     let flag = flagged(&mut scenario.coordinator, scenario.unit);
     let [one, two] = registrations();
-    let read = |registration| {
-        Report::Verdict(Verdict::Granted(Grant {
-            registration,
-            reads: Some(smallvec![Outcome::Get(Ok(None))]),
-        }))
-    };
+    let read =
+        |registration| verdict_granted(registration, key, Some(smallvec![Outcome::Get(Ok(None))]));
     assert!(scenario.report(1, read(one)).is_empty());
     assert!(!flag.is_set());
     assert_eq!(
@@ -446,25 +483,28 @@ fn a_read_only_unit_settles_at_the_lock_point_and_wakes_its_handle() {
 }
 
 #[test]
-fn a_detached_unit_runs_through_a_new_round_to_completion() {
-    let (mut scenario, _, first) = Scenario::new(3, &[1, 2]);
-    let [granted, readmitted, other] = registrations();
+fn a_detached_unit_runs_through_advance_to_completion() {
+    let (mut scenario, _, proposal) = Scenario::new(3, &[1, 2]);
+    let [one, two] = registrations();
     let Effects { wakers, requests } = scenario.coordinator.abandon(scenario.unit);
     assert!(
         wakers.is_empty() && requests.is_empty(),
         "句柄析构不放弃准入"
     );
 
-    assert!(scenario.report(1, admitted(granted)).is_empty());
-    let restarted = scenario.report(2, rejected(SortKey::new(first.get() + 100)));
-    let [(2, Sent::Admit(second)), (1, Sent::Readmit(_, _))] = restarted.as_slice() else {
-        panic!("脱离句柄的单元照样开新一轮：{restarted:?}")
-    };
-    assert!(*second > first);
-    assert!(scenario.report(1, admitted(readmitted)).is_empty());
+    let converged = SortKey::new(proposal.get() + 100);
+    assert!(
+        scenario
+            .report(1, verdict_granted(one, proposal, None))
+            .is_empty()
+    );
     assert_eq!(
-        scenario.report(2, admitted(other)),
-        [(1, Sent::Proceed(readmitted)), (2, Sent::Proceed(other))]
+        scenario.report(2, verdict_granted(two, converged, None)),
+        [(1, Sent::Advance(one, converged))],
+    );
+    assert_eq!(
+        scenario.report(1, verdict_granted(one, converged, None)),
+        [(1, Sent::Proceed(one)), (2, Sent::Proceed(two))]
     );
     assert!(scenario.report(1, stored()).is_empty());
     assert!(!scenario.coordinator.is_empty(), "还差一个部分的 Executed");
