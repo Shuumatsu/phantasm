@@ -19,7 +19,10 @@ use super::operation_table::{
     Completer, CompletionTarget, Operation, OperationId, OperationState, OperationTable, UNTRACKED,
     completer,
 };
-use super::provided_buffers::{PROVIDED_BUFFER_GROUP, ProvidedBufferLease, ProvidedBufferPool};
+use super::provided_buffers::{
+    PROVIDED_BUFFER_GROUP, ProvidedBufferConfigError, ProvidedBufferLease, ProvidedBufferPool,
+    validate_pool_dimensions,
+};
 use super::single_shot::{SingleShot, SingleShotShared, StableResources};
 use super::wake::{self, Rings, WakeError, WakeFailure};
 
@@ -27,15 +30,38 @@ thread_local! {
     static REACTOR: RefCell<Option<Reactor>> = const { RefCell::new(None) };
 }
 
-/// 一个 reactor 的环与 provided buffer 池的尺寸。
 #[derive(Debug, Clone)]
 pub struct IoUringConfig {
     pub submission_queue_entries: u32,
-    /// 多发操作的 CQE 远多于 SQE，必须显著大于提交队列。
     pub completion_queue_entries: u32,
-    /// 内核要求是 2 的幂，且不超过 32768。
     pub provided_buffer_count: u16,
     pub provided_buffer_size: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum IoUringConfigError {
+    #[error("{name} 必须至少为 1")]
+    ZeroQueueEntries { name: &'static str },
+    #[error(transparent)]
+    ProvidedBuffers(#[from] ProvidedBufferConfigError),
+}
+
+impl IoUringConfig {
+    pub fn validate(&self) -> Result<(), IoUringConfigError> {
+        if self.submission_queue_entries == 0 {
+            return Err(IoUringConfigError::ZeroQueueEntries {
+                name: "submission_queue_entries",
+            });
+        }
+        if self.completion_queue_entries == 0 {
+            return Err(IoUringConfigError::ZeroQueueEntries {
+                name: "completion_queue_entries",
+            });
+        }
+        validate_pool_dimensions(self.provided_buffer_count, self.provided_buffer_size)
+            .map(drop)?;
+        Ok(())
+    }
 }
 
 impl Default for IoUringConfig {
@@ -276,6 +302,9 @@ impl CompletionEffects {
 
 impl Reactor {
     fn new(config: &IoUringConfig) -> io::Result<Self> {
+        config
+            .validate()
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         let ring = IoUring::builder()
             .setup_single_issuer()
             .setup_defer_taskrun()

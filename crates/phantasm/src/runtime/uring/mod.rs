@@ -21,9 +21,10 @@ pub(super) mod testing;
 mod wake;
 
 pub(crate) use multi_shot::{MultiShot, ResultKind};
+pub use provided_buffers::{MAX_PROVIDED_BUFFER_COUNT, ProvidedBufferConfigError};
 pub(crate) use provided_buffers::{PROVIDED_BUFFER_GROUP, ProvidedBufferLease};
-pub use reactor::IoUringConfig;
 pub(super) use reactor::{DriveError, ReactorGuard, Wait, drive, install, join, submit_wake};
+pub use reactor::{IoUringConfig, IoUringConfigError};
 pub(crate) use reactor::{
     UringSnapshot, snapshot, start_multi_shot, start_single_shot,
     wait_for_provided_buffer_admission,

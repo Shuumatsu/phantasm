@@ -77,8 +77,8 @@ fn main() -> Result<()> {
         .init();
 
     let config = CommandLine::parse().into_server_config();
-    let server = phantasm::server::Server::bind(config)?;
+    let server = phantasm::server::Server::bind(config)?.start()?;
     tracing::info!(address = %server.local_address(), "phantasm 启动");
-    let Err(error) = server.run();
+    let Err(error) = server.wait();
     Err(error.into())
 }

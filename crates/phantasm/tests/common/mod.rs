@@ -12,16 +12,17 @@ use phantasm::config::ServerConfig;
 use phantasm::server::Server;
 use phantasm_core::redis::wire::encode_request;
 
-/// 以 `config` 在后台线程上启动服务，监听本机的任意空闲端口，返回监听地址。
 pub fn start_server(config: ServerConfig) -> SocketAddr {
     let server = Server::bind(ServerConfig {
         listen_address: "127.0.0.1:0".parse().expect("字面量地址"),
         ..config
     })
-    .expect("绑定监听端口");
+    .expect("绑定监听端口")
+    .start()
+    .expect("启动服务");
     let address = server.local_address();
     thread::spawn(move || {
-        let Err(error) = server.run();
+        let Err(error) = server.wait();
         eprintln!("服务退出: {error}");
     });
     address

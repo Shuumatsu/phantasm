@@ -21,5 +21,5 @@ mod per_core;
 mod permits;
 mod placement;
 
-pub use listen::{BindError, RunError, Server};
+pub use listen::{BindError, RunError, RunningServer, Server, StartError};
 pub use per_core::CoreError;

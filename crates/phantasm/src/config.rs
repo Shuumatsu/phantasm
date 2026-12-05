@@ -2,14 +2,16 @@
 //! 层读取，下层不依赖这里。
 
 use std::num::NonZeroUsize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use phantasm_core::redis::TransactionQueueLimits;
 use phantasm_core::redis::wire::MAX_BULK_LENGTH;
 use phantasm_core::vll::MAX_BUCKET_BITS;
 
-use crate::runtime::uring::IoUringConfig;
+use crate::runtime::uring::{IoUringConfig, IoUringConfigError};
 use crate::runtime::watermark_gate::{InvertedWatermarks, Watermarks};
+
+pub const MAX_CORES: usize = 4096;
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -52,6 +54,8 @@ pub struct ConnectionLimits {
 pub enum ConfigError {
     #[error("{name} 必须至少为 1")]
     Zero { name: &'static str },
+    #[error("核数（{cores}）不能超过上限 {MAX_CORES}")]
+    CoresTooMany { cores: usize },
     #[error(
         "max_connections（{max_connections}）不能少于核数（{cores}）：每个核至少要有一个连接名额"
     )]
@@ -69,14 +73,19 @@ pub enum ConfigError {
         max = MAX_BUCKET_BITS
     )]
     VllBucketBitsTooLarge { vll_bucket_bits: u32 },
+    #[error(transparent)]
+    IoUring(#[from] IoUringConfigError),
+    #[error("指标文件路径缺少文件名")]
+    MetricsPathEmptyFileName,
 }
 
 impl ServerConfig {
-    /// 按核划分的额度只对校验通过的配置有意义：核数至少为 1，每个核至少一个连接名额，均分的输出水位
-    /// 不颠倒。io_uring 尺寸在建环时校验。
-    pub(crate) fn validate(&self) -> Result<(), ConfigError> {
+    pub fn validate(&self) -> Result<(), ConfigError> {
         at_least_one("max_connections", self.max_connections)?;
         at_least_one("cores", self.cores)?;
+        if self.cores > MAX_CORES {
+            return Err(ConfigError::CoresTooMany { cores: self.cores });
+        }
         if self.max_connections < self.cores {
             return Err(ConfigError::FewerConnectionsThanCores {
                 max_connections: self.max_connections,
@@ -89,7 +98,14 @@ impl ServerConfig {
             });
         }
         self.limits.validate()?;
-        self.split_global_output().map(drop)
+        self.split_global_output().map(drop)?;
+        self.io_uring.validate()?;
+        if let Some(path) = &self.metrics_path
+            && !has_non_empty_file_name(path)
+        {
+            return Err(ConfigError::MetricsPathEmptyFileName);
+        }
+        Ok(())
     }
 
     /// 第 `core` 号核的连接名额。
@@ -130,6 +146,10 @@ fn at_least_one(name: &'static str, value: usize) -> Result<(), ConfigError> {
     } else {
         Ok(())
     }
+}
+
+pub(crate) fn has_non_empty_file_name(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| !name.is_empty())
 }
 
 /// 最大 bulk 之外还要容纳帧的其余部分：数组头、各参数的长度头与 CRLF。
@@ -174,9 +194,14 @@ impl Default for ServerConfig {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use phantasm_core::vll::MAX_BUCKET_BITS;
 
-    use super::{ConfigError, ServerConfig};
+    use super::{ConfigError, MAX_CORES, ServerConfig};
+    use crate::runtime::uring::{
+        IoUringConfig, IoUringConfigError, MAX_PROVIDED_BUFFER_COUNT, ProvidedBufferConfigError,
+    };
     use crate::runtime::watermark_gate::{InvertedWatermarks, Watermarks};
 
     fn config(cores: usize, max_connections: usize) -> ServerConfig {
@@ -267,5 +292,90 @@ mod tests {
             ..config(3, 64)
         };
         assert_eq!(config.core_output(), Watermarks::new(333, 200).unwrap());
+    }
+
+    #[test]
+    fn cores_beyond_the_maximum_are_rejected() {
+        assert_eq!(config(MAX_CORES, MAX_CORES).validate(), Ok(()));
+        assert_eq!(
+            config(MAX_CORES + 1, MAX_CORES + 1).validate(),
+            Err(ConfigError::CoresTooMany {
+                cores: MAX_CORES + 1
+            })
+        );
+    }
+
+    #[test]
+    fn invalid_io_uring_dimensions_are_rejected_by_config_validation() {
+        for bad_count in [0, 3, 255, MAX_PROVIDED_BUFFER_COUNT + 1, u16::MAX] {
+            let cfg = ServerConfig {
+                io_uring: IoUringConfig {
+                    provided_buffer_count: bad_count,
+                    ..IoUringConfig::default()
+                },
+                ..config(1, 1)
+            };
+            assert_eq!(
+                cfg.validate(),
+                Err(ConfigError::IoUring(IoUringConfigError::ProvidedBuffers(
+                    ProvidedBufferConfigError::InvalidCount { count: bad_count }
+                )))
+            );
+        }
+
+        for bad_size in [0, u32::MAX as usize + 1] {
+            let cfg = ServerConfig {
+                io_uring: IoUringConfig {
+                    provided_buffer_size: bad_size,
+                    ..IoUringConfig::default()
+                },
+                ..config(1, 1)
+            };
+            assert_eq!(
+                cfg.validate(),
+                Err(ConfigError::IoUring(IoUringConfigError::ProvidedBuffers(
+                    ProvidedBufferConfigError::InvalidSize { size: bad_size }
+                )))
+            );
+        }
+
+        let zero_sq = ServerConfig {
+            io_uring: IoUringConfig {
+                submission_queue_entries: 0,
+                ..IoUringConfig::default()
+            },
+            ..config(1, 1)
+        };
+        assert_eq!(
+            zero_sq.validate(),
+            Err(ConfigError::IoUring(IoUringConfigError::ZeroQueueEntries {
+                name: "submission_queue_entries"
+            }))
+        );
+
+        let zero_cq = ServerConfig {
+            io_uring: IoUringConfig {
+                completion_queue_entries: 0,
+                ..IoUringConfig::default()
+            },
+            ..config(1, 1)
+        };
+        assert_eq!(
+            zero_cq.validate(),
+            Err(ConfigError::IoUring(IoUringConfigError::ZeroQueueEntries {
+                name: "completion_queue_entries"
+            }))
+        );
+    }
+
+    #[test]
+    fn metrics_path_without_file_name_is_rejected() {
+        for empty in ["", "/", ".."] {
+            let cfg = ServerConfig {
+                metrics_path: Some(PathBuf::from(empty)),
+                ..config(1, 1)
+            };
+            assert_eq!(cfg.validate(), Err(ConfigError::MetricsPathEmptyFileName));
+        }
     }
 }

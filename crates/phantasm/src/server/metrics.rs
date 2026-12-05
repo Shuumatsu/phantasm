@@ -13,13 +13,14 @@
 //!   预缺页并写好头部，再原子 `rename` 到目标路径：重启覆盖时不截断旧 inode，外部读取进程不会触发
 //!   `SIGBUS`；进程异常中止后文件保留最后一轮快照供事后排障。
 
-use std::fs::{File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::hint;
-use std::io;
+use std::io::{self, Read as _};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr::{self, NonNull};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -27,15 +28,16 @@ use phantasm_core::cores::CoreId;
 use phantasm_core::engine::EngineSnapshot;
 use phantasm_core::redis::{CommandName, ProtocolSnapshot};
 
-use crate::config::ServerConfig;
+use crate::config::{MAX_CORES, ServerConfig, has_non_empty_file_name};
 use crate::runtime::EventLoopSnapshot;
 use crate::runtime::mailbox::MailboxSnapshot;
 use crate::runtime::uring::UringSnapshot;
 
 const MAGIC: u64 = u64::from_le_bytes(*b"PHNTSM01");
 const LAYOUT_VERSION: u32 = 2;
-const MAX_CORES_LIMIT: usize = 4096;
 const MAX_SEQLOCK_RETRIES: usize = 1024;
+const PID_HEADER_OFFSET: usize = 12;
+const HEADER_INSPECT_BYTES: usize = PID_HEADER_OFFSET + size_of::<u32>();
 
 /// 协议层支持的命令种类数。
 pub const COMMAND_COUNT: usize = CommandName::COUNT;
@@ -102,6 +104,8 @@ struct RawCoreSlot {
 const _: () = {
     assert!(size_of::<RawHeader>() == 128);
     assert!(size_of::<RawCoreSlot>() == 384);
+    assert!(std::mem::offset_of!(RawHeader, magic) == 0);
+    assert!(std::mem::offset_of!(RawHeader, pid) == PID_HEADER_OFFSET);
 };
 
 /// 指标段的静态头部信息。
@@ -313,24 +317,116 @@ pub(super) struct CoreMetricsInput {
     pub(super) event_loop: EventLoopSnapshot,
 }
 
-/// 服务端持有的指标表，底层为共享内存文件或匿名页。
-pub(super) struct ClusterMetrics {
-    region: MappedRegion,
-    cores: usize,
+#[derive(Debug, thiserror::Error)]
+pub enum MetricsDestinationError {
+    #[error("指标文件路径缺少文件名")]
+    EmptyFileName,
+    #[error("无法检查指标目标路径：{0}")]
+    Io(#[from] io::Error),
+    #[error("指标目标路径是符号链接，拒绝覆盖")]
+    Symlink,
+    #[error("指标目标路径不是常规文件，拒绝覆盖")]
+    NotRegularFile,
+    #[error("指标目标路径已存在非 phantasm 指标文件，拒绝覆盖")]
+    ForeignFile,
+    #[error("指标目标路径正由运行中的 phantasm 实例（pid {pid}）使用，拒绝覆盖")]
+    ActiveInstance { pid: u32 },
 }
 
-// SAFETY: `MappedRegion` 指向经初始化且大小固定的原子整数布局；各核只写自己的槽位，在全部核线程
-// 退出之后才随 `Arc<ClusterMetrics>` 解除映射。
-unsafe impl Send for ClusterMetrics {}
-unsafe impl Sync for ClusterMetrics {}
+pub(super) fn check_replaceable_destination(path: &Path) -> Result<(), MetricsDestinationError> {
+    if !has_non_empty_file_name(path) {
+        return Err(MetricsDestinationError::EmptyFileName);
+    }
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(MetricsDestinationError::Io(error)),
+    };
+    let file_type = metadata.file_type();
+    if file_type.is_symlink() {
+        return Err(MetricsDestinationError::Symlink);
+    }
+    if !file_type.is_file() {
+        return Err(MetricsDestinationError::NotRegularFile);
+    }
 
-impl ClusterMetrics {
-    pub(super) fn create(config: &ServerConfig, listen_port: u16) -> io::Result<Self> {
+    let mut file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(MetricsDestinationError::Symlink);
+        }
+        Err(error) => return Err(MetricsDestinationError::Io(error)),
+    };
+
+    if !file.metadata()?.file_type().is_file() {
+        return Err(MetricsDestinationError::NotRegularFile);
+    }
+
+    let mut prefix = [0_u8; HEADER_INSPECT_BYTES];
+    match file.read_exact(&mut prefix) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
+            return Err(MetricsDestinationError::ForeignFile);
+        }
+        Err(error) => return Err(MetricsDestinationError::Io(error)),
+    }
+
+    let magic = u64::from_le_bytes(
+        prefix[..size_of::<u64>()]
+            .try_into()
+            .expect("魔数切片长度固定为 8"),
+    );
+    if magic != MAGIC {
+        return Err(MetricsDestinationError::ForeignFile);
+    }
+
+    let pid = u32::from_le_bytes(
+        prefix[PID_HEADER_OFFSET..HEADER_INSPECT_BYTES]
+            .try_into()
+            .expect("进程号切片长度固定为 4"),
+    );
+
+    let locked = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if locked != 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::WouldBlock
+            || error.raw_os_error() == Some(libc::EWOULDBLOCK)
+        {
+            return Err(MetricsDestinationError::ActiveInstance { pid });
+        }
+        return Err(MetricsDestinationError::Io(error));
+    }
+    let _ = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+
+    if is_process_alive(pid) {
+        return Err(MetricsDestinationError::ActiveInstance { pid });
+    }
+    Ok(())
+}
+
+pub(super) struct StagedMetrics {
+    metrics: Arc<ClusterMetrics>,
+    publication: Option<StagedPublication>,
+}
+
+struct StagedPublication {
+    temp: TempFileGuard,
+    destination: PathBuf,
+}
+
+impl StagedMetrics {
+    pub(super) fn stage(
+        config: &ServerConfig,
+        listen_port: u16,
+    ) -> Result<Self, MetricsDestinationError> {
         let cores = config.cores;
         let len = region_len(cores);
         let initialize = |start: NonNull<u8>| {
-            // SAFETY: 新建的匿名页与 `ftruncate` 扩展的文件均为零字节，且长度恰好为 `len`、页对齐满足
-            // 128 字节对齐；此时尚未对外暴露，单线程初始化头部各原子字段。
             let header = unsafe { &*(start.as_ptr().cast::<RawHeader>()) };
             header.magic.store(MAGIC, Ordering::Relaxed);
             header
@@ -370,15 +466,71 @@ impl ClusterMetrics {
             fence(Ordering::Release);
         };
 
-        let region = match &config.metrics_path {
-            None => MappedRegion::map_anonymous(len, initialize)?,
-            Some(path) => MappedRegion::create_shared_file(path, len, initialize)?,
+        let (region, lock_file, publication) = match &config.metrics_path {
+            None => {
+                let region = MappedRegion::map_anonymous(len, initialize)?;
+                (region, None, None)
+            }
+            Some(path) => {
+                check_replaceable_destination(path)?;
+                let (region, lock_file, temp) =
+                    MappedRegion::stage_shared_file(path, len, initialize)?;
+                let publication = StagedPublication {
+                    temp,
+                    destination: path.clone(),
+                };
+                (region, Some(lock_file), Some(publication))
+            }
         };
-        Ok(Self { region, cores })
+        let metrics = Arc::new(ClusterMetrics {
+            region,
+            _lock_file: lock_file,
+            cores,
+        });
+        Ok(Self {
+            metrics,
+            publication,
+        })
     }
 
-    /// 刷新启动时刻与进程号，供 `Server::run` 正式启动时对齐。
-    pub(super) fn mark_started(&self) {
+    pub(super) fn handle(&self) -> Arc<ClusterMetrics> {
+        Arc::clone(&self.metrics)
+    }
+
+    pub(super) fn publish(self) -> Result<Arc<ClusterMetrics>, MetricsDestinationError> {
+        let Self {
+            metrics,
+            publication,
+        } = self;
+        metrics.mark_started();
+        if let Some(mut publication) = publication {
+            check_replaceable_destination(&publication.destination)?;
+            fs::rename(publication.temp.path(), &publication.destination)?;
+            publication.temp.disarm();
+        }
+        Ok(metrics)
+    }
+}
+
+pub(super) struct ClusterMetrics {
+    region: MappedRegion,
+    _lock_file: Option<File>,
+    cores: usize,
+}
+
+unsafe impl Send for ClusterMetrics {}
+unsafe impl Sync for ClusterMetrics {}
+
+impl ClusterMetrics {
+    #[cfg(test)]
+    pub(super) fn create(
+        config: &ServerConfig,
+        listen_port: u16,
+    ) -> Result<Arc<Self>, MetricsDestinationError> {
+        StagedMetrics::stage(config, listen_port)?.publish()
+    }
+
+    fn mark_started(&self) {
         let header = self.header();
         header.pid.store(std::process::id(), Ordering::Relaxed);
         header
@@ -519,10 +671,7 @@ fn read_from_region(start: NonNull<u8>, len: usize) -> Result<ClusterSnapshot, R
     }
     let cores_raw = raw_header.cores.load(Ordering::Relaxed);
     let command_count = raw_header.command_count.load(Ordering::Relaxed);
-    if cores_raw == 0
-        || cores_raw as usize > MAX_CORES_LIMIT
-        || command_count as usize != COMMAND_COUNT
-    {
+    if cores_raw == 0 || cores_raw as usize > MAX_CORES || command_count as usize != COMMAND_COUNT {
         return Err(ReadMetricsError::InvalidHeader {
             cores: cores_raw,
             command_count,
@@ -686,24 +835,26 @@ impl MappedRegion {
         Ok(region)
     }
 
-    fn create_shared_file(
+    fn stage_shared_file(
         path: &Path,
         len: usize,
         init: impl FnOnce(NonNull<u8>),
-    ) -> io::Result<Self> {
+    ) -> Result<(Self, File, TempFileGuard), MetricsDestinationError> {
         static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
         let stem = path
             .file_name()
-            .and_then(|name| name.to_str())
             .filter(|name| !name.is_empty())
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "指标文件路径缺少文件名"))?;
+            .ok_or(MetricsDestinationError::EmptyFileName)?;
         let parent = path
             .parent()
             .filter(|dir| !dir.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         let nonce = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let temp_path = parent.join(format!(".{stem}.tmp.{}.{nonce}", std::process::id()));
+        let mut temp_name = std::ffi::OsString::from(".");
+        temp_name.push(stem);
+        temp_name.push(format!(".tmp.{}.{nonce}", std::process::id()));
+        let temp_path = parent.join(temp_name);
 
         let file = OpenOptions::new()
             .read(true)
@@ -711,11 +862,16 @@ impl MappedRegion {
             .create_new(true)
             .mode(0o644)
             .open(&temp_path)?;
-        let mut cleanup = TempFileGuard::armed(temp_path);
+        let cleanup = TempFileGuard::armed(temp_path);
+
+        let locked = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if locked != 0 {
+            return Err(MetricsDestinationError::Io(io::Error::last_os_error()));
+        }
 
         let truncated = unsafe { libc::ftruncate(file.as_raw_fd(), len as libc::off_t) };
         if truncated != 0 {
-            return Err(io::Error::last_os_error());
+            return Err(MetricsDestinationError::Io(io::Error::last_os_error()));
         }
 
         let address = unsafe {
@@ -728,12 +884,9 @@ impl MappedRegion {
                 0,
             )
         };
-        drop(file);
         let region = Self::from_raw(address, len)?;
         init(region.start);
-        std::fs::rename(cleanup.path(), path)?;
-        cleanup.disarm();
-        Ok(region)
+        Ok((region, file, cleanup))
     }
 
     fn map_readonly(file: &File, len: usize) -> io::Result<Self> {
@@ -796,7 +949,9 @@ impl Drop for TempFileGuard {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::os::unix::fs::symlink;
     use std::path::PathBuf;
+    use std::process::Command;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use phantasm_core::cores::CoreId;
@@ -805,8 +960,8 @@ mod tests {
     use phantasm_core::vll::VllSnapshot;
 
     use super::{
-        COMMAND_COUNT, ClusterMetrics, CoreMetricsInput, LAYOUT_VERSION, ReadMetricsError,
-        read_metrics,
+        COMMAND_COUNT, ClusterMetrics, CoreMetricsInput, LAYOUT_VERSION, MetricsDestinationError,
+        ReadMetricsError, StagedMetrics, check_replaceable_destination, read_metrics,
     };
     use crate::config::ServerConfig;
     use crate::runtime::EventLoopSnapshot;
@@ -875,6 +1030,13 @@ mod tests {
         }
     }
 
+    fn exited_pid() -> u32 {
+        let mut child = Command::new("true").spawn().expect("启动短命子进程");
+        let pid = child.id();
+        let _ = child.wait();
+        pid
+    }
+
     #[test]
     fn shared_file_round_trips_and_atomic_replace_preserves_existing_mapping() {
         let path = temp_metrics_path("roundtrip");
@@ -897,10 +1059,19 @@ mod tests {
         assert_eq!(totals.vll_realignments_total, 3);
         assert_eq!(totals.commands_total[CommandName::Get.index()], 30);
 
-        // 新实例覆盖同一路径时原子替换，两个映射互不干扰。
+        let existing_reader_file = fs::File::open(&path).unwrap();
+        let existing_len = usize::try_from(existing_reader_file.metadata().unwrap().len()).unwrap();
+        let old_reader_mapping =
+            super::MappedRegion::map_readonly(&existing_reader_file, existing_len).unwrap();
+        let dead_pid = exited_pid();
+        first.header().pid.store(dead_pid, Ordering::Release);
+        drop(first);
+
         let second = ClusterMetrics::create(&config, 6381).unwrap();
         second.publish_core(CoreId::new(0), &sample_input(5));
-        assert_eq!(first.snapshot().header.listen_port, 6380);
+        let old_snapshot =
+            super::read_from_region(old_reader_mapping.start, old_reader_mapping.len).unwrap();
+        assert_eq!(old_snapshot.header.listen_port, 6380);
         assert_eq!(read_metrics(&path).unwrap().header.listen_port, 6381);
 
         let _ = fs::remove_file(&path);
@@ -920,6 +1091,7 @@ mod tests {
             read_metrics(&path),
             Err(ReadMetricsError::BadMagic)
         ));
+        fs::remove_file(&path).unwrap();
 
         let config = ServerConfig {
             cores: 1,
@@ -927,7 +1099,6 @@ mod tests {
             ..ServerConfig::default()
         };
         let metrics = ClusterMetrics::create(&config, 6380).unwrap();
-        // 模拟写入者在奇数序号处异常中止。
         metrics.slot(0).seq.store(3, Ordering::Release);
         let snapshot = read_metrics(&path).unwrap();
         assert!(snapshot.cores[0].interrupted);
@@ -943,5 +1114,98 @@ mod tests {
         ));
 
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn destination_policy_protects_foreign_files_symlinks_and_active_instances() {
+        let foreign = temp_metrics_path("foreign");
+        let original_bytes = b"important user content that must remain intact";
+        fs::write(&foreign, original_bytes).unwrap();
+        let foreign_config = ServerConfig {
+            cores: 1,
+            metrics_path: Some(foreign.clone()),
+            ..ServerConfig::default()
+        };
+        assert!(matches!(
+            StagedMetrics::stage(&foreign_config, 6380),
+            Err(MetricsDestinationError::ForeignFile)
+        ));
+        assert_eq!(fs::read(&foreign).unwrap(), original_bytes);
+        let _ = fs::remove_file(&foreign);
+
+        let target = temp_metrics_path("symlink-target");
+        let link = temp_metrics_path("symlink");
+        fs::write(&target, b"target").unwrap();
+        symlink(&target, &link).unwrap();
+        assert!(matches!(
+            check_replaceable_destination(&link),
+            Err(MetricsDestinationError::Symlink)
+        ));
+        assert_eq!(fs::read(&target).unwrap(), b"target");
+        let _ = fs::remove_file(&link);
+        let _ = fs::remove_file(&target);
+
+        let active_path = temp_metrics_path("active");
+        let active_config = ServerConfig {
+            cores: 1,
+            metrics_path: Some(active_path.clone()),
+            ..ServerConfig::default()
+        };
+        let active = ClusterMetrics::create(&active_config, 6380).unwrap();
+        let this_pid = std::process::id();
+        assert!(matches!(
+            StagedMetrics::stage(&active_config, 6381),
+            Err(MetricsDestinationError::ActiveInstance { pid }) if pid == this_pid
+        ));
+        assert_eq!(read_metrics(&active_path).unwrap().header.listen_port, 6380);
+
+        let fake_dead_pid = exited_pid();
+        active.header().pid.store(fake_dead_pid, Ordering::Release);
+        assert!(
+            matches!(
+                StagedMetrics::stage(&active_config, 6382),
+                Err(MetricsDestinationError::ActiveInstance { pid }) if pid == fake_dead_pid
+            ),
+            "持有排他文件锁时即便头部 PID 已失效仍拒绝覆盖"
+        );
+        drop(active);
+
+        let replaced = ClusterMetrics::create(&active_config, 6383).unwrap();
+        assert_eq!(read_metrics(&active_path).unwrap().header.listen_port, 6383);
+        drop(replaced);
+        let _ = fs::remove_file(&active_path);
+    }
+
+    #[test]
+    fn dropping_staged_metrics_leaves_destination_untouched_and_cleans_temp_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "phantasm-staged-cleanup-{}-{}",
+            std::process::id(),
+            exited_pid()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("metrics.shm");
+        let config = ServerConfig {
+            cores: 1,
+            metrics_path: Some(path.clone()),
+            ..ServerConfig::default()
+        };
+
+        let staged = StagedMetrics::stage(&config, 6380).unwrap();
+        assert!(!path.exists(), "暂存阶段不创建目标路径文件");
+        assert_eq!(
+            fs::read_dir(&dir).unwrap().count(),
+            1,
+            "暂存阶段只存在一个隐藏临时文件"
+        );
+
+        drop(staged);
+        assert!(!path.exists());
+        assert_eq!(
+            fs::read_dir(&dir).unwrap().count(),
+            0,
+            "放弃暂存后临时文件已清理"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

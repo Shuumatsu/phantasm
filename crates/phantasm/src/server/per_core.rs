@@ -31,8 +31,6 @@ const DELIVERY_CONTENDED_QUOTA: Duration = Duration::from_micros(50);
 /// 一个核停止服务的缘由。
 #[derive(Debug, thiserror::Error)]
 pub enum CoreError {
-    #[error("无法建立事件循环：{0}")]
-    Setup(#[source] io::Error),
     #[error("事件循环中止：{0}")]
     EventLoop(#[source] EventLoopError),
     #[error("accept 失败：{0}")]
@@ -49,18 +47,25 @@ pub(super) struct CoreSetup {
     pub(super) metrics: Arc<ClusterMetrics>,
 }
 
-/// 本核的状态，只在本核的线程上：engine 由收件、扫描任务与本核的连接共用，限额与输出闸门交给
-/// 本核的每个连接。
+pub(super) struct PreparedCore {
+    _heap_guard: Option<crate::alloc::ThreadHeapGuard>,
+    core: CoreId,
+    event_loop: EventLoop,
+    listener: TcpListener,
+    state: CoreState,
+    permits: ConnectionPermits,
+    client_ids: Rc<ClientIds>,
+    inbox: Option<Inbox<Message>>,
+}
+
 struct CoreState {
     engine: Rc<Engine>,
     protocol_stats: Rc<ProtocolStats>,
-    /// 本核的每个连接原样使用。
     limits: ConnectionLimits,
-    /// 本核全部连接合计的输出占用，按均分到本核的份额放行。
     output: Rc<WatermarkGate>,
 }
 
-pub(super) fn run(setup: CoreSetup) -> Result<Infallible, CoreError> {
+pub(super) fn prepare(setup: CoreSetup) -> io::Result<PreparedCore> {
     let CoreSetup {
         placement,
         member,
@@ -71,9 +76,9 @@ pub(super) fn run(setup: CoreSetup) -> Result<Infallible, CoreError> {
         metrics,
     } = setup;
     let core = member.core();
-    let _heap_guard = placement.and_then(|target| target.apply(core));
+    let heap_guard = placement.and_then(|target| target.apply(core));
 
-    let mut event_loop = EventLoop::join(&config.io_uring, member).map_err(CoreError::Setup)?;
+    let mut event_loop = EventLoop::join(&config.io_uring, member)?;
     let (engine, inbox, mailbox_monitor) = match mailbox {
         None => (Engine::new(), None, None),
         Some(mailbox) => {
@@ -125,14 +130,35 @@ pub(super) fn run(setup: CoreSetup) -> Result<Infallible, CoreError> {
         }
     });
 
-    let served = event_loop.block_on(serve(listener, state, permits, client_ids, inbox));
-    let Err(error) = served.map_err(CoreError::EventLoop)?;
-    Err(CoreError::Accept(error))
+    Ok(PreparedCore {
+        _heap_guard: heap_guard,
+        core,
+        event_loop,
+        listener,
+        state,
+        permits,
+        client_ids,
+        inbox,
+    })
 }
 
-/// 收件任务把别的核的消息交给本核的 engine，扫描任务扫描本 shard 的 VLL，接受循环为本核接受
-/// 连接。单核部署没有收件与扫描任务。
+impl PreparedCore {
+    pub(super) fn serve(mut self) -> Result<Infallible, CoreError> {
+        let served = self.event_loop.block_on(serve(
+            self.core,
+            self.listener,
+            self.state,
+            self.permits,
+            self.client_ids,
+            self.inbox,
+        ));
+        let Err(error) = served.map_err(CoreError::EventLoop)?;
+        Err(CoreError::Accept(error))
+    }
+}
+
 async fn serve(
+    core: CoreId,
     listener: TcpListener,
     state: CoreState,
     permits: ConnectionPermits,
@@ -143,7 +169,7 @@ async fn serve(
         spawn(deliver_messages(Rc::clone(&state.engine), inbox)).detach();
         spawn(sweep_registrations(Rc::clone(&state.engine))).detach();
     }
-    accept_loop(listener, state, permits, client_ids).await
+    accept_loop(core, listener, state, permits, client_ids).await
 }
 
 async fn deliver_messages(engine: Rc<Engine>, mut inbox: Inbox<Message>) {
@@ -180,12 +206,13 @@ async fn sweep_registrations(engine: Rc<Engine>) {
 }
 
 async fn accept_loop(
+    core: CoreId,
     listener: TcpListener,
     state: CoreState,
     mut connection_permits: ConnectionPermits,
     client_ids: Rc<ClientIds>,
 ) -> io::Result<Infallible> {
-    tracing::info!(address = %listener.local_address(), "开始监听");
+    tracing::debug!(%core, address = %listener.local_address(), "核开始接受连接");
     let mut acceptor = listener.acceptor(UNCLAIMED_CONNECTION_THRESHOLD);
 
     loop {

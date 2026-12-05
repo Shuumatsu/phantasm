@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use common::{Client, Reply, ok, start_server};
 use phantasm::config::{ConfigError, ConnectionLimits, ServerConfig};
 use phantasm::runtime::uring::IoUringConfig;
-use phantasm::server::{BindError, Server};
+use phantasm::server::{BindError, Server, StartError};
 use phantasm_core::redis::wire::encode_request;
 
 /// 各测试共享这一个服务实例且并行执行，用例之间必须使用互不相同的键名。
@@ -467,4 +467,89 @@ fn shared_memory_metrics_and_stat_binary_observe_requests_and_errors() {
     );
 
     let _ = std::fs::remove_file(&metrics_path);
+}
+
+#[test]
+fn failed_startup_leaves_no_success_log_and_preserves_existing_metrics_file() {
+    let dir = std::env::temp_dir().join(format!("phantasm-cli-fail-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let existing = dir.join("metrics.shm");
+    let sentinel = b"pre-existing content that must remain untouched";
+    std::fs::write(&existing, sentinel).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_phantasm");
+    let output = Command::new(bin)
+        .arg("--listen")
+        .arg("127.0.0.1:0")
+        .arg("--cores")
+        .arg("1")
+        .arg("--buffer-count")
+        .arg("3")
+        .arg("--metrics-path")
+        .arg(&existing)
+        .output()
+        .expect("执行 phantasm");
+
+    assert!(!output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stdout.contains("phantasm 启动"), "{stdout}");
+    assert!(!stderr.contains("phantasm 启动"), "{stderr}");
+    assert_eq!(std::fs::read(&existing).unwrap(), sentinel);
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+
+    let fresh = dir.join("fresh.shm");
+    let output_fresh = Command::new(bin)
+        .arg("--listen")
+        .arg("127.0.0.1:0")
+        .arg("--cores")
+        .arg("1")
+        .arg("--buffer-count")
+        .arg("3")
+        .arg("--metrics-path")
+        .arg(&fresh)
+        .output()
+        .expect("执行 phantasm");
+    assert!(!output_fresh.status.success());
+    assert!(!fresh.exists());
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn worker_ring_setup_failure_rolls_back_without_publishing_metrics() {
+    let dir = std::env::temp_dir().join(format!("phantasm-worker-fail-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let metrics_path = dir.join("metrics.shm");
+
+    let bound = Server::bind(ServerConfig {
+        listen_address: "127.0.0.1:0".parse().expect("字面量地址"),
+        cores: 2,
+        io_uring: IoUringConfig {
+            submission_queue_entries: u32::MAX,
+            completion_queue_entries: u32::MAX,
+            ..IoUringConfig::default()
+        },
+        metrics_path: Some(metrics_path.clone()),
+        ..ServerConfig::default()
+    })
+    .expect("静态校验通过并完成监听绑定");
+    assert!(!metrics_path.exists(), "bind 阶段不发布指标文件");
+
+    let started = bound.start();
+    assert!(matches!(started, Err(StartError::CoreSetup { .. })));
+    assert!(
+        !metrics_path.exists(),
+        "核初始化失败时不发布共享内存指标文件"
+    );
+    assert_eq!(
+        std::fs::read_dir(&dir).unwrap().count(),
+        0,
+        "核初始化失败后清理暂存文件"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

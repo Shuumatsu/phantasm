@@ -13,8 +13,52 @@ use crate::runtime::watermark_gate::{WatermarkGate, Watermarks};
 
 pub(crate) const PROVIDED_BUFFER_GROUP: u16 = 0;
 
-/// 内核允许的最大环长。
-const MAX_BUFFER_COUNT: u16 = 1 << 15;
+pub const MAX_PROVIDED_BUFFER_COUNT: u16 = 1 << 15;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum ProvidedBufferConfigError {
+    #[error(
+        "provided buffer 个数必须是不超过 {MAX_PROVIDED_BUFFER_COUNT} 的 2 的幂，实际为 {count}"
+    )]
+    InvalidCount { count: u16 },
+    #[error("provided buffer 大小必须在 1..=u32::MAX 之内，实际为 {size}")]
+    InvalidSize { size: usize },
+    #[error("provided buffer 总字节数（{count} × {size}）超出地址空间上限")]
+    PoolBytesOverflow { count: u16, size: usize },
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ValidatedPoolDimensions {
+    count: u16,
+    size: u32,
+    total_bytes: usize,
+}
+
+pub(super) fn validate_pool_dimensions(
+    buffer_count: u16,
+    buffer_size: usize,
+) -> Result<ValidatedPoolDimensions, ProvidedBufferConfigError> {
+    if !buffer_count.is_power_of_two() || buffer_count > MAX_PROVIDED_BUFFER_COUNT {
+        return Err(ProvidedBufferConfigError::InvalidCount {
+            count: buffer_count,
+        });
+    }
+    let size = u32::try_from(buffer_size)
+        .ok()
+        .filter(|&size| size > 0)
+        .ok_or(ProvidedBufferConfigError::InvalidSize { size: buffer_size })?;
+    let total_bytes = usize::from(buffer_count).checked_mul(buffer_size).ok_or(
+        ProvidedBufferConfigError::PoolBytesOverflow {
+            count: buffer_count,
+            size: buffer_size,
+        },
+    )?;
+    Ok(ValidatedPoolDimensions {
+        count: buffer_count,
+        size,
+        total_bytes,
+    })
+}
 
 pub(super) struct ProvidedBufferPool {
     ring: MappedMemory,
@@ -27,27 +71,18 @@ pub(super) struct ProvidedBufferPool {
 
 impl ProvidedBufferPool {
     pub(super) fn new(buffer_count: u16, buffer_size: usize) -> io::Result<Self> {
-        if !buffer_count.is_power_of_two() || buffer_count > MAX_BUFFER_COUNT {
-            return Err(invalid_input(format!(
-                "provided buffer 个数必须是不超过 {MAX_BUFFER_COUNT} 的 2 的幂，实际为 {buffer_count}"
-            )));
-        }
-        let buffer_size = u32::try_from(buffer_size)
-            .ok()
-            .filter(|&size| size > 0)
-            .ok_or_else(|| {
-                invalid_input(format!(
-                    "provided buffer 大小必须在 1..=u32::MAX 之内，实际为 {buffer_size}"
-                ))
-            })?;
+        let ValidatedPoolDimensions {
+            count: buffer_count,
+            size: buffer_size,
+            total_bytes,
+        } = validate_pool_dimensions(buffer_count, buffer_size)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
 
         let count = usize::from(buffer_count);
-        // 耗尽之后攒回八分之一才放行等待者：每还一块就放行一条连接，它重新提交后立刻
-        // 又吃掉这一块，池会一直在耗尽边缘抖动。
         let reserve = (count / 8).max(1);
         let pool = Self {
             ring: MappedMemory::new(count * size_of::<BufRingEntry>())?,
-            contents: MappedMemory::new(count * buffer_size as usize)?,
+            contents: MappedMemory::new(total_bytes)?,
             buffer_size,
             index_mask: buffer_count - 1,
             tail: Cell::new(0),
@@ -191,13 +226,8 @@ impl MappedMemory {
 
 impl Drop for MappedMemory {
     fn drop(&mut self) {
-        // SAFETY: 映射由 `new` 建立，只在这里解除。
         unsafe { libc::munmap(self.start.as_ptr().cast(), self.len) };
     }
-}
-
-fn invalid_input(message: String) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, message)
 }
 
 #[cfg(test)]
