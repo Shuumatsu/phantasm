@@ -78,15 +78,17 @@ impl Occupancy {
 }
 
 /// 扫描用的临时标记，即论文的 D_S 与 D_X：每个访问下标一位。标记不计数，清除一个登记的标记
-/// 会连带清除同一下标上别的登记的标记，所以一次扫描结束时整批清除。
+/// 会连带清除同一下标上别的登记的标记，所以只整批清除。
 pub(super) struct Scratch {
     words: Box<[u64]>,
+    marked_words: Vec<usize>,
 }
 
 impl Scratch {
     pub(super) fn new(index_count: usize) -> Self {
         Self {
             words: vec![0; index_count.div_ceil(u64::BITS as usize)].into_boxed_slice(),
+            marked_words: Vec::new(),
         }
     }
 
@@ -97,21 +99,35 @@ impl Scratch {
         for index in access.iter() {
             contended |= contenders(index).any(|other| self.is_marked(other));
             let (word, bit) = locate(index);
+            if self.words[word] == 0 {
+                self.marked_words.push(word);
+            }
             self.words[word] |= bit;
         }
         contended
     }
 
-    pub(super) fn clear(&mut self, access: &AccessIndices) {
-        for index in access.iter() {
-            let (word, bit) = locate(index);
-            self.words[word] &= !bit;
+    pub(super) fn reset(&mut self) {
+        for word in self.marked_words.drain(..) {
+            self.words[word] = 0;
         }
     }
 
     fn is_marked(&self, index: u32) -> bool {
         let (word, bit) = locate(index);
         self.words[word] & bit != 0
+    }
+
+    #[cfg(test)]
+    pub(super) fn marks_exactly<'a>(
+        &self,
+        accesses: impl IntoIterator<Item = &'a AccessIndices>,
+    ) -> bool {
+        let mut expected = Self::new(self.words.len() * u64::BITS as usize);
+        for access in accesses {
+            expected.mark(access);
+        }
+        self.words == expected.words
     }
 
     #[cfg(test)]

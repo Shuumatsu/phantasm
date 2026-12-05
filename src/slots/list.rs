@@ -145,6 +145,7 @@ impl List {
     }
 
     /// 从队首到队尾。
+    #[cfg(test)]
     pub(crate) fn iter<'s, T>(
         &self,
         slots: &'s Slots<Linked<T>>,

@@ -3,6 +3,8 @@ mod occupancy;
 #[cfg(test)]
 mod tests;
 
+use std::cmp::Ordering;
+
 use crate::slots::{Linked, List, Slots, Ticket};
 use access::Buckets;
 pub use access::{AccessIndices, MAX_BUCKET_BITS, Mode};
@@ -86,8 +88,24 @@ pub struct Vll<P> {
     scratch: Scratch,
     queued: usize,
     departed_since_sweep: bool,
+    suspended_sweep: Option<SuspendedSweep>,
     counters: VllCounters,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SuspendedSweep {
+    cursor: Ticket,
+    cursor_key: SortKey,
+    blocked_before: usize,
+}
+
+enum Resumption {
+    FromHead,
+    Nowhere,
+    From(SuspendedSweep),
+}
+
+const CURSOR_IS_OUTSTANDING: &str = "挂起的扫描停在在途的登记上";
 
 struct Registration<P> {
     key: SortKey,
@@ -100,6 +118,12 @@ struct Registration<P> {
 enum Phase {
     Queued,
     Granted,
+}
+
+#[derive(Clone, Copy)]
+enum Leave {
+    Departure,
+    Relocation,
 }
 
 fn grant<P>(registration: &mut Registration<P>, queued: &mut usize) {
@@ -119,6 +143,7 @@ impl<P> Vll<P> {
             scratch: Scratch::new(buckets.index_count()),
             queued: 0,
             departed_since_sweep: false,
+            suspended_sweep: None,
             counters: VllCounters::default(),
         }
     }
@@ -195,6 +220,12 @@ impl<P> Vll<P> {
             (proposal, successor, phase)
         };
 
+        if let Some(suspended) = &mut self.suspended_sweep
+            && key < suspended.cursor_key
+        {
+            self.scratch.mark(&access);
+            suspended.blocked_before += usize::from(phase == Phase::Queued);
+        }
         self.occupancy.occupy(&access);
         self.queued += usize::from(phase == Phase::Queued);
         let registration = Registration {
@@ -227,6 +258,7 @@ impl<P> Vll<P> {
             );
             (current.key, current.phase, current.access.clone())
         };
+        let resumption = self.resumption_after(old_key, Leave::Relocation);
 
         let mut successor = None;
         for (ticket, later) in self.order.iter_rev(&self.registrations) {
@@ -274,7 +306,7 @@ impl<P> Vll<P> {
         if unblocked == Some(id) {
             unblocked = None;
         }
-        self.departed_since_sweep = self.queued > 0;
+        self.settle_sweep_after_leave(resumption);
         self.counters.advanced += 1;
 
         Ok(Advanced { granted, unblocked })
@@ -303,6 +335,13 @@ impl<P> Vll<P> {
     }
 
     pub fn depart(&mut self, id: RegistrationId) -> Result<Departed<P>, NotOutstanding> {
+        let leaving = self
+            .registrations
+            .get(id.0)
+            .ok_or(NotOutstanding)?
+            .value
+            .key;
+        let resumption = self.resumption_after(leaving, Leave::Departure);
         let Registration {
             key,
             access,
@@ -311,13 +350,13 @@ impl<P> Vll<P> {
         } = self
             .order
             .remove(&mut self.registrations, id.0)
-            .ok_or(NotOutstanding)?;
+            .expect("登记仍在途");
         self.occupancy.release(&access);
         if phase == Phase::Queued {
             self.queued -= 1;
         }
         let granted = self.grant_queued_head();
-        self.departed_since_sweep = self.queued > 0;
+        self.settle_sweep_after_leave(resumption);
         Ok(Departed {
             key,
             payload,
@@ -335,14 +374,57 @@ impl<P> Vll<P> {
         Some(RegistrationId(ticket))
     }
 
+    fn resumption_after(&mut self, leaving: SortKey, leave: Leave) -> Resumption {
+        let Some(suspended) = self.suspended_sweep.take() else {
+            return Resumption::FromHead;
+        };
+        match (leaving.cmp(&suspended.cursor_key), leave) {
+            (Ordering::Greater, _) => Resumption::From(suspended),
+            (Ordering::Equal, Leave::Departure) => {
+                match self.registrations.next(suspended.cursor) {
+                    Some(cursor) => Resumption::From(SuspendedSweep {
+                        cursor,
+                        cursor_key: self.key_of(cursor),
+                        blocked_before: suspended.blocked_before,
+                    }),
+                    None => Resumption::Nowhere,
+                }
+            }
+            (Ordering::Equal, Leave::Relocation) | (Ordering::Less, _) => Resumption::FromHead,
+        }
+    }
+
+    fn settle_sweep_after_leave(&mut self, resumption: Resumption) {
+        (self.suspended_sweep, self.departed_since_sweep) = match resumption {
+            Resumption::From(suspended) if self.queued > suspended.blocked_before => {
+                (Some(suspended), true)
+            }
+            Resumption::From(_) | Resumption::Nowhere => (None, false),
+            Resumption::FromHead => (None, self.queued > 0),
+        };
+        if self.suspended_sweep.is_none() {
+            self.scratch.reset();
+        }
+    }
+
+    fn key_of(&self, cursor: Ticket) -> SortKey {
+        self.registrations
+            .get(cursor)
+            .expect(CURSOR_IS_OUTSTANDING)
+            .value
+            .key
+    }
+
     pub(crate) fn sweep(&mut self, budget: usize, granted: &mut impl Extend<RegistrationId>) {
         self.departed_since_sweep = false;
+        let (mut cursor, mut blocked_before) = match self.suspended_sweep.take() {
+            Some(suspended) => (Some(suspended.cursor), suspended.blocked_before),
+            None => (self.order.head(&self.registrations), 0),
+        };
         let mut scanned = 0;
         let mut newly_granted = 0;
-        let mut queued_ahead = self.queued;
-        let mut cursor = self.order.head(&self.registrations);
         while let Some(ticket) = cursor {
-            if scanned == budget || queued_ahead == 0 {
+            if scanned == budget || self.queued == blocked_before {
                 break;
             }
             scanned += 1;
@@ -353,8 +435,9 @@ impl<P> Vll<P> {
                 .value;
             let contended = self.scratch.mark(&registration.access);
             if registration.phase == Phase::Queued {
-                queued_ahead -= 1;
-                if !contended {
+                if contended {
+                    blocked_before += 1;
+                } else {
                     grant(registration, &mut self.queued);
                     newly_granted += 1;
                     granted.extend([RegistrationId(ticket)]);
@@ -362,14 +445,21 @@ impl<P> Vll<P> {
             }
             cursor = self.registrations.next(ticket);
         }
-        for (_, registration) in self.order.iter(&self.registrations).take(scanned) {
-            self.scratch.clear(&registration.access);
+        self.suspended_sweep = cursor
+            .filter(|_| self.queued > blocked_before)
+            .map(|cursor| SuspendedSweep {
+                cursor,
+                cursor_key: self.key_of(cursor),
+                blocked_before,
+            });
+        if self.suspended_sweep.is_none() {
+            self.scratch.reset();
         }
         let scanned_count = scanned as u64;
         self.counters.sweeps += 1;
         self.counters.sweep_scanned += scanned_count;
         self.counters.sweep_granted += newly_granted;
-        if scanned == budget && queued_ahead > 0 {
+        if self.suspended_sweep.is_some() {
             self.counters.sweep_budget_exhausted += 1;
         }
         self.counters.sweep_max_scanned = self.counters.sweep_max_scanned.max(scanned_count);
@@ -445,15 +535,74 @@ impl<P> Vll<P> {
                 .count(),
             "排队数与队列一致"
         );
-        assert!(
-            !self.departed_since_sweep || self.queued > 0,
-            "待扫描标记只在仍有排队的登记时置位"
-        );
         self.occupancy.check(
             registrations
                 .iter()
                 .map(|registration| &registration.access),
         );
-        assert!(self.scratch.is_clear(), "扫描之外没有临时标记");
+        assert!(
+            !self.departed_since_sweep || self.queued > 0,
+            "待扫描标记只在仍有排队的登记时置位"
+        );
+        let blocked = |position: usize| {
+            registrations[..position]
+                .iter()
+                .any(|earlier| earlier.access.conflicts(&registrations[position].access))
+        };
+        let queued_positions = || {
+            registrations
+                .iter()
+                .enumerate()
+                .filter(|(_, registration)| registration.phase == Phase::Queued)
+                .map(|(position, _)| position)
+        };
+        match self.suspended_sweep {
+            None => {
+                assert!(self.scratch.is_clear(), "挂起的扫描之外没有临时标记");
+                assert!(
+                    self.departed_since_sweep || queued_positions().all(blocked),
+                    "无需扫描也没有挂起的扫描时，每个排队的登记都与它之前的某个登记冲突"
+                );
+            }
+            Some(SuspendedSweep {
+                cursor,
+                cursor_key,
+                blocked_before,
+            }) => {
+                let scanned = self
+                    .order
+                    .iter(&self.registrations)
+                    .position(|(ticket, _)| ticket == cursor)
+                    .expect(CURSOR_IS_OUTSTANDING);
+                assert_eq!(
+                    registrations[scanned].key, cursor_key,
+                    "游标的排序键没有过时"
+                );
+                assert!(
+                    self.scratch.marks_exactly(
+                        registrations[..scanned]
+                            .iter()
+                            .map(|registration| &registration.access)
+                    ),
+                    "挂起的扫描保留的临时标记恰好是游标之前各登记的访问集"
+                );
+                let queued_before: Vec<usize> = queued_positions()
+                    .take_while(|&position| position < scanned)
+                    .collect();
+                assert!(
+                    queued_before.iter().all(|&position| blocked(position)),
+                    "游标之前每个排队的登记都与它之前的某个登记冲突"
+                );
+                assert_eq!(
+                    queued_before.len(),
+                    blocked_before,
+                    "游标之前排队的登记数与记账一致"
+                );
+                assert!(
+                    self.queued > blocked_before,
+                    "扫描挂起时游标及其之后仍有排队的登记"
+                );
+            }
+        }
     }
 }

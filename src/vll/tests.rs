@@ -1,3 +1,4 @@
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use proptest::prelude::*;
@@ -270,7 +271,7 @@ fn a_departure_that_leaves_no_queued_registration_does_not_arm_a_sweep_for_later
 }
 
 #[test]
-fn a_truncated_sweep_clears_the_flag_and_departures_rearm_it() {
+fn a_sweep_out_of_budget_resumes_where_it_stopped() {
     let (w, x, y) = (1, 2, 3);
     let mut vll = vll_for(&[w, x, y]);
     granted(admit(&mut vll, 1, &[(w, WRITE)], "head"));
@@ -286,16 +287,159 @@ fn a_truncated_sweep_clears_the_flag_and_departures_rearm_it() {
         [x_reader],
         "预算只够扫描队首与 x reader"
     );
-    assert!(!vll.needs_sweep(), "预算截断扫描也清除待扫描标记");
+    assert!(!vll.needs_sweep(), "没有新的离开就不要求续扫");
+    assert_eq!(sweep(&mut vll, 2), [y_reader], "续扫从 y reader 开始");
+    assert!(!vll.needs_sweep());
+    assert_eq!(vll.snapshot().sweep_scanned, 3, "每个登记只扫描一次");
+}
+
+struct SuspendedSweep {
+    vll: Vll<&'static str>,
+    y_writer: RegistrationId,
+    y_reader: RegistrationId,
+    z_writer: RegistrationId,
+    z_reader: RegistrationId,
+}
+
+fn sweep_suspended_before_the_y_reader() -> SuspendedSweep {
+    let (w, x, y, z) = (1, 2, 3, 4);
+    let mut vll = vll_for(&[w, x, y, z]);
+    granted(admit(&mut vll, 1, &[(w, WRITE)], "head"));
+    let x_writer = granted(admit(&mut vll, 2, &[(x, WRITE)], "x writer"));
+    let y_writer = granted(admit(&mut vll, 3, &[(y, WRITE)], "y writer"));
+    let y_reader = queued(admit(&mut vll, 4, &[(y, READ)], "y reader"));
+    let z_writer = granted(admit(&mut vll, 5, &[(z, WRITE)], "z writer"));
+    let z_reader = queued(admit(&mut vll, 6, &[(z, READ)], "z reader"));
+
+    assert_eq!(depart(&mut vll, x_writer).granted, None);
+    assert!(sweep(&mut vll, 2).is_empty(), "预算只够扫描队首与 y writer");
+    assert!(!vll.needs_sweep());
+    assert_eq!(vll.snapshot().sweep_scanned, 2);
+    SuspendedSweep {
+        vll,
+        y_writer,
+        y_reader,
+        z_writer,
+        z_reader,
+    }
+}
+
+#[test]
+fn a_departure_after_the_cursor_keeps_the_suspended_sweep() {
+    let SuspendedSweep {
+        mut vll,
+        z_writer,
+        z_reader,
+        ..
+    } = sweep_suspended_before_the_y_reader();
+
+    assert_eq!(depart(&mut vll, z_writer).granted, None);
+    assert!(vll.needs_sweep());
+    assert_eq!(
+        sweep(&mut vll, usize::MAX),
+        [z_reader],
+        "续扫授予游标之后因离开而变得可授予的登记"
+    );
+    assert!(!vll.needs_sweep());
+    assert_eq!(
+        vll.snapshot().sweep_scanned,
+        4,
+        "续扫只扫描 y reader 与 z reader"
+    );
+}
+
+#[test]
+fn a_departure_before_the_cursor_restarts_the_sweep_from_the_head() {
+    let SuspendedSweep {
+        mut vll,
+        y_writer,
+        y_reader,
+        ..
+    } = sweep_suspended_before_the_y_reader();
+
+    assert_eq!(depart(&mut vll, y_writer).granted, None);
+    assert!(vll.needs_sweep());
+    assert_eq!(
+        sweep(&mut vll, usize::MAX),
+        [y_reader],
+        "游标之前的离开让扫描过的前缀失效"
+    );
+    assert!(!vll.needs_sweep());
+    assert_eq!(
+        vll.snapshot().sweep_scanned,
+        6,
+        "重新从队首扫描余下的四个登记"
+    );
+}
+
+#[test]
+fn a_late_arrival_before_the_cursor_joins_the_scanned_prefix() {
+    let (w, x, y) = (1, 2, 3);
+    let mut vll = vll_for(&[w, x, y]);
+    granted(admit(&mut vll, 10, &[(w, WRITE)], "head"));
+    granted(admit(&mut vll, 20, &[(x, WRITE)], "x writer"));
+    queued(admit(&mut vll, 30, &[(x, READ)], "x reader"));
+    let y_writer = granted(admit(&mut vll, 40, &[(y, WRITE)], "y writer"));
+    queued(admit(&mut vll, 50, &[(y, READ)], "y reader"));
+
+    assert_eq!(depart(&mut vll, y_writer).granted, None);
+    assert!(sweep(&mut vll, 1).is_empty(), "预算只够扫描队首");
+    granted(admit(&mut vll, 15, &[(y, WRITE)], "late y writer"));
+
+    assert!(
+        sweep(&mut vll, usize::MAX).is_empty(),
+        "续扫把后到的写者算进前缀，y reader 仍然受阻"
+    );
+    assert_eq!(
+        queue(&vll),
+        [
+            (10, true, "head"),
+            (15, true, "late y writer"),
+            (20, true, "x writer"),
+            (30, false, "x reader"),
+            (50, false, "y reader"),
+        ]
+    );
+}
+
+#[test]
+fn the_cursor_moves_on_when_its_registration_departs() {
+    let (w, x, y) = (1, 2, 3);
+    let mut vll = vll_for(&[w, x, y]);
+    granted(admit(&mut vll, 10, &[(w, WRITE)], "head"));
+    let x_writer = granted(admit(&mut vll, 20, &[(x, WRITE)], "x writer"));
+    let bystander = granted(admit(&mut vll, 30, &[(y, WRITE)], "bystander"));
+    let x_reader = queued(admit(&mut vll, 40, &[(x, READ)], "x reader"));
+
+    assert_eq!(depart(&mut vll, x_writer).granted, None);
+    assert!(sweep(&mut vll, 1).is_empty(), "扫描挂起在 bystander 上");
+    assert_eq!(depart(&mut vll, bystander).granted, None);
+    assert!(vll.needs_sweep(), "游标移到 x reader");
+
+    assert_eq!(sweep(&mut vll, usize::MAX), [x_reader]);
+    assert_eq!(vll.snapshot().sweep_scanned, 2);
+}
+
+#[test]
+fn a_suspended_sweep_finishes_once_no_queued_registration_lies_past_the_cursor() {
+    let (w, x, y) = (1, 2, 3);
+    let mut vll = vll_for(&[w, x, y]);
+    granted(admit(&mut vll, 10, &[(w, WRITE)], "head"));
+    let x_writer = granted(admit(&mut vll, 20, &[(x, WRITE)], "x writer"));
+    queued(admit(&mut vll, 30, &[(w, READ)], "w reader"));
+    granted(admit(&mut vll, 40, &[(y, WRITE)], "y writer"));
+    let y_reader = queued(admit(&mut vll, 50, &[(y, READ)], "y reader"));
+
+    assert_eq!(depart(&mut vll, x_writer).granted, None);
     assert!(
         sweep(&mut vll, 2).is_empty(),
-        "重新扫描没有变化的前缀不授予新的登记"
+        "扫描越过受阻的 w reader，挂起在 y writer 上"
     );
-
-    assert_eq!(depart(&mut vll, x_reader).granted, None, "队首不变");
-    assert!(vll.needs_sweep(), "扫描授予的登记离开时重新置位");
-    assert_eq!(sweep(&mut vll, usize::MAX), [y_reader]);
-    assert!(!vll.needs_sweep());
+    assert_eq!(depart(&mut vll, y_reader).granted, None);
+    assert!(
+        !vll.needs_sweep(),
+        "游标及其之后没有排队的登记，游标之前的 w reader 确实受阻"
+    );
 }
 
 #[test]
@@ -392,6 +536,14 @@ struct Model {
     buckets: Buckets,
     entries: Vec<Entry>,
     departed_since_sweep: bool,
+    suspended_at: Option<SortKey>,
+    scanned: u64,
+}
+
+enum Resumption {
+    FromHead,
+    Nowhere,
+    From(SortKey),
 }
 
 struct Entry {
@@ -422,6 +574,42 @@ impl Model {
             .into_iter()
             .any(|entry| self.conflict(&entry.accesses, accesses))
     }
+
+    fn blocked(&self, position: usize) -> bool {
+        self.conflicts_with_any(&self.entries[..position], &self.entries[position].accesses)
+    }
+
+    fn queued_from(&self, position: usize) -> bool {
+        self.entries[position..].iter().any(|entry| !entry.granted)
+    }
+
+    fn position_of(&self, key: SortKey) -> usize {
+        self.entries.partition_point(|entry| entry.key < key)
+    }
+
+    fn resumption_after(&self, leaving: SortKey, departs: bool) -> Resumption {
+        let Some(cursor) = self.suspended_at else {
+            return Resumption::FromHead;
+        };
+        match leaving.cmp(&cursor) {
+            Ordering::Greater => Resumption::From(cursor),
+            Ordering::Equal if departs => self
+                .entries
+                .get(self.position_of(cursor) + 1)
+                .map_or(Resumption::Nowhere, |next| Resumption::From(next.key)),
+            Ordering::Equal | Ordering::Less => Resumption::FromHead,
+        }
+    }
+
+    fn settle_after_leave(&mut self, resumption: Resumption) {
+        (self.suspended_at, self.departed_since_sweep) = match resumption {
+            Resumption::From(cursor) if self.queued_from(self.position_of(cursor)) => {
+                (Some(cursor), true)
+            }
+            Resumption::From(_) | Resumption::Nowhere => (None, false),
+            Resumption::FromHead => (None, self.queued_from(0)),
+        };
+    }
 }
 
 struct Harness {
@@ -440,6 +628,8 @@ impl Harness {
                 buckets: Buckets::new(bucket_bits),
                 entries: Vec::new(),
                 departed_since_sweep: false,
+                suspended_at: None,
+                scanned: 0,
             },
             departed: Vec::new(),
             ceiling: 0,
@@ -568,6 +758,9 @@ impl Harness {
 
     fn advance(&mut self, position: usize, target: SortKey) -> Result<(), TestCaseError> {
         self.ceiling = self.ceiling.max(target.get() + 1);
+        let resumption = self
+            .model
+            .resumption_after(self.model.entries[position].key, false);
         let mut entry = self.model.entries.remove(position);
         let destination = self
             .model
@@ -594,11 +787,7 @@ impl Harness {
             .find(|candidate| candidate.id == moved_id)
             .expect("前移登记仍在模型里")
             .granted;
-        self.model.departed_since_sweep = self
-            .model
-            .entries
-            .iter()
-            .any(|candidate| !candidate.granted);
+        self.model.settle_after_leave(resumption);
 
         let advanced = self
             .vll
@@ -614,6 +803,9 @@ impl Harness {
     }
 
     fn depart(&mut self, position: usize) -> Result<(), TestCaseError> {
+        let resumption = self
+            .model
+            .resumption_after(self.model.entries[position].key, true);
         let entry = self.model.entries.remove(position);
         let departed = self
             .vll
@@ -630,7 +822,7 @@ impl Harness {
             _ => None,
         };
         prop_assert_eq!(departed.granted, expected, "离开只授予排队的新队首");
-        self.model.departed_since_sweep = self.model.entries.iter().any(|entry| !entry.granted);
+        self.model.settle_after_leave(resumption);
         self.departed.push(entry.id);
         Ok(())
     }
@@ -648,39 +840,36 @@ impl Harness {
     fn sweep(&mut self, budget: usize) -> Result<(), TestCaseError> {
         let model = &mut self.model;
         model.departed_since_sweep = false;
-        let grantable: Vec<usize> = (0..model.entries.len().min(budget))
-            .filter(|&position| {
-                let entry = &model.entries[position];
-                !entry.granted
-                    && !model.conflicts_with_any(&model.entries[..position], &entry.accesses)
-            })
-            .collect();
-        let expected: Vec<RegistrationId> = grantable
-            .into_iter()
-            .map(|position| {
-                let entry = &mut model.entries[position];
-                entry.granted = true;
-                entry.id
-            })
-            .collect();
+        let start = model
+            .suspended_at
+            .take()
+            .map_or(0, |cursor| model.position_of(cursor));
+        let mut position = start;
+        let mut expected = Vec::new();
+        while position < model.entries.len()
+            && position - start < budget
+            && model.queued_from(position)
+        {
+            if !model.entries[position].granted && !model.blocked(position) {
+                model.entries[position].granted = true;
+                expected.push(model.entries[position].id);
+            }
+            position += 1;
+        }
+        model.scanned += (position - start) as u64;
+        model.suspended_at = model
+            .entries
+            .get(position)
+            .filter(|_| model.queued_from(position))
+            .map(|next| next.key);
+
         let mut granted = Vec::new();
         self.vll.sweep(budget, &mut granted);
         prop_assert_eq!(
             granted,
             expected,
-            "扫描按排序键升序授予与此前所有登记都不冲突的排队登记"
+            "扫描从队首或游标起，按排序键升序授予与此前所有登记都不冲突的排队登记"
         );
-
-        let model = &self.model;
-        if budget >= model.entries.len() {
-            for (position, entry) in model.entries.iter().enumerate() {
-                prop_assert!(
-                    entry.granted
-                        || model.conflicts_with_any(&model.entries[..position], &entry.accesses),
-                    "不限预算的扫描之后，每个排队的登记都与它之前的某个登记冲突"
-                );
-            }
-        }
         Ok(())
     }
 
@@ -719,8 +908,28 @@ impl Harness {
         prop_assert_eq!(
             self.vll.needs_sweep(),
             self.model.departed_since_sweep,
-            "离开或前移之后仍有排队的登记、此后又没有扫描时才需要扫描"
+            "离开或前移可能让排队的登记变得可授予、此后又没有扫描时才需要扫描"
         );
+        prop_assert_eq!(
+            self.vll
+                .suspended_sweep
+                .map(|suspended| suspended.cursor_key),
+            self.model.suspended_at,
+            "挂起的扫描停在模型给出的登记上"
+        );
+        prop_assert_eq!(
+            self.vll.snapshot().sweep_scanned,
+            self.model.scanned,
+            "扫描过的登记数与模型一致"
+        );
+        if !self.model.departed_since_sweep && self.model.suspended_at.is_none() {
+            for (position, entry) in self.model.entries.iter().enumerate() {
+                prop_assert!(
+                    entry.granted || self.model.blocked(position),
+                    "无需扫描也没有挂起的扫描时，每个排队的登记都与它之前的某个登记冲突"
+                );
+            }
+        }
         for entry in &self.model.entries {
             prop_assert_eq!(
                 self.vll.registration(entry.id),
@@ -757,7 +966,7 @@ fn follows_the_model(
 }
 
 #[test]
-fn snapshot_tracks_admissions_anchoring_advances_and_sweep_truncation() {
+fn snapshot_tracks_admissions_anchoring_advances_and_sweep_suspension() {
     let mut vll = vll_for(&[10, 20, 30]);
     assert_eq!(vll.snapshot(), VllSnapshot::default());
 
@@ -815,10 +1024,10 @@ fn snapshot_tracks_admissions_anchoring_advances_and_sweep_truncation() {
             anchored: 1,
             advanced: 1,
             sweeps: 3,
-            sweep_scanned: 8,
+            sweep_scanned: 7,
             sweep_granted: 2,
             sweep_budget_exhausted: 1,
-            sweep_max_scanned: 4,
+            sweep_max_scanned: 3,
         }
     );
 }
