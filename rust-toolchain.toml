@@ -2,4 +2,4 @@
 channel = "stable"
 components = ["rustfmt", "clippy", "rust-src"]
 # 编辑器在宿主机上按 VM 的 target 分析代码，需要这个 target 的标准库。
-targets = ["aarch64-unknown-linux-gnu"]
+targets = ["aarch64-unknown-linux-gnu", "wasm32-unknown-unknown"]

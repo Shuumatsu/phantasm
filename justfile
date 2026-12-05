@@ -11,6 +11,7 @@ default: check test
 
 check:
     {{_orb}} 'cd {{repo}} && CARGO_TARGET_DIR={{target_dir}} cargo check --all-targets'
+    {{_orb}} 'cd {{repo}} && CARGO_TARGET_DIR={{target_dir}} cargo check -p phantasm-core --features observe --target wasm32-unknown-unknown'
 
 test:
     {{_orb}} 'cd {{repo}} && CARGO_TARGET_DIR={{target_dir}} cargo test'
@@ -20,6 +21,7 @@ fmt:
 
 lint:
     {{_orb}} 'cd {{repo}} && CARGO_TARGET_DIR={{target_dir}} cargo clippy --all-targets -- -D warnings'
+    {{_orb}} 'cd {{repo}} && CARGO_TARGET_DIR={{target_dir}} cargo clippy -p phantasm-core --features observe -- -D warnings'
 
 build-release:
     {{_orb}} 'cd {{repo}} && CARGO_TARGET_DIR={{target_dir}} cargo build --release'

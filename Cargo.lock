@@ -398,22 +398,34 @@ dependencies = [
  "bytes",
  "cc",
  "clap",
- "foldhash",
- "hashbrown",
  "io-uring",
- "itoa",
  "libc",
  "libmimalloc-sys",
  "memchr",
+ "phantasm-core",
  "pin-project-lite",
  "proptest",
  "rstest",
- "slab",
- "smallvec",
  "socket2",
  "thiserror",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "phantasm-core"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "foldhash",
+ "hashbrown",
+ "itoa",
+ "memchr",
+ "proptest",
+ "rstest",
+ "slab",
+ "smallvec",
+ "thiserror",
 ]
 
 [[package]]

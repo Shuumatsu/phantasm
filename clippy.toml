@@ -1,5 +1,0 @@
-# 内含 engine 借用的类型：跨越 await 持有与持有 `RefMut` 一样，别的任务借用 engine 时 panic。
-await-holding-invalid-types = [
-    { path = "phantasm::engine::Outcomes", reason = "本核单元的结果借着 engine" },
-    { path = "phantasm::engine::Submitted", reason = "就绪的单元借着 engine" },
-]

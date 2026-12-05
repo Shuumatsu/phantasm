@@ -1,0 +1,30 @@
+[package]
+name = "phantasm-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Phantasm 的平台无关部分：engine、VLL 与 RESP 协议层，以及同一线程上模拟的多核部署"
+
+[features]
+observe = []
+
+[dependencies]
+bytes.workspace = true
+smallvec.workspace = true
+memchr.workspace = true
+itoa.workspace = true
+foldhash.workspace = true
+hashbrown.workspace = true
+thiserror.workspace = true
+slab.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+rstest.workspace = true
+proptest.workspace = true
+
+[[bench]]
+name = "vll"
+harness = false

@@ -1,0 +1,181 @@
+//! 拆分：协调者把不能当场准入的单元按操作的 shard 拆分成部分。
+
+use smallvec::SmallVec;
+
+use crate::cores::CoreId;
+use crate::engine::vocabulary::operation::{BorrowedOperation, OwnedOutcomes};
+use crate::engine::vocabulary::routing::shard_of;
+use crate::engine::vocabulary::unit::Operations;
+
+/// 单元按操作的 shard 拆分成的部分：部分是单元落在一个 shard 上的操作。提交时按它取出各部分
+/// 的操作，各部分的结果到齐之后按它排回调用顺序。
+pub(super) struct Split {
+    /// 各部分的 shard，按首次出现的次序；下标就是部分号。
+    shards: SmallVec<[CoreId; 2]>,
+    /// 每个操作所在的部分号，按调用顺序；只有一个部分时为空，那个部分就是全部操作。
+    order: Box<[u32]>,
+}
+
+impl Split {
+    /// 按各操作的 shard 拆分，各部分按 shard 首次出现的次序排列。
+    pub(super) fn route(operations: &Operations<'_>, cores: usize) -> Self {
+        let mut shards = SmallVec::new();
+        let mut order = Vec::new();
+        for (position, operation) in operations.iter().enumerate() {
+            let shard = shard_of(operation.key(), cores);
+            let index = shards
+                .iter()
+                .position(|&known| known == shard)
+                .unwrap_or_else(|| {
+                    shards.push(shard);
+                    shards.len() - 1
+                });
+            if shards.len() > 1 {
+                if order.is_empty() {
+                    // 第二个部分出现时才补记此前在第一个部分的操作：只有一个部分的单元不分配。
+                    order.reserve_exact(operations.len());
+                    order.resize(position, 0);
+                }
+                order.push(u32::try_from(index).expect("部分数不超过核数"));
+            }
+        }
+        Self {
+            shards,
+            order: order.into_boxed_slice(),
+        }
+    }
+
+    /// 各部分的 shard，下标就是部分号。
+    pub(super) fn shards(&self) -> &[CoreId] {
+        &self.shards
+    }
+
+    /// 第 `index` 个部分的操作，按调用顺序。
+    pub(super) fn part<'p, 'k>(
+        &'p self,
+        operations: &'p Operations<'k>,
+        index: usize,
+    ) -> impl Iterator<Item = BorrowedOperation<'k>> + 'p {
+        operations
+            .iter()
+            .enumerate()
+            .filter_map(move |(position, operation)| {
+                (self.part_of(position) == index).then_some(operation)
+            })
+    }
+
+    /// 按部分号排列、每个部分按调用顺序的结果，排回整个单元的调用顺序。
+    pub(super) fn reassemble(
+        &self,
+        outcomes: impl IntoIterator<Item = OwnedOutcomes>,
+    ) -> OwnedOutcomes {
+        let mut outcomes = outcomes.into_iter();
+        if self.order.is_empty() {
+            return outcomes.next().expect("单元至少有一个部分");
+        }
+        let mut parts: SmallVec<[_; 2]> = outcomes.map(SmallVec::into_iter).collect();
+        self.order
+            .iter()
+            .map(|&index| {
+                parts[index as usize]
+                    .next()
+                    .expect("每个部分的结果数等于它的操作数")
+            })
+            .collect()
+    }
+
+    fn part_of(&self, position: usize) -> usize {
+        self.order.get(position).map_or(0, |&index| index as usize)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::Split;
+    use crate::cores::CoreId;
+    use crate::engine::Unit;
+    use crate::engine::vocabulary::operation::{BorrowedOperation, Outcome};
+    use crate::engine::vocabulary::routing::key_on;
+    use crate::engine::vocabulary::unit::Operations;
+
+    fn gets(keys: &[String]) -> Operations<'_> {
+        let mut unit = Unit::with_capacity(keys.len());
+        for key in keys {
+            unit.get(key.as_bytes());
+        }
+        unit.into_operations()
+    }
+
+    #[test]
+    fn a_unit_on_a_single_shard_records_no_order() {
+        let keys = [key_on(2, 1, "a"), key_on(2, 1, "b"), key_on(2, 1, "c")];
+        let operations = gets(&keys);
+        let split = Split::route(&operations, 2);
+        assert_eq!(split.shards(), [CoreId::new(1)]);
+        assert!(split.order.is_empty(), "只有一个部分的单元不为部分号分配");
+        assert_eq!(split.part(&operations, 0).count(), keys.len());
+    }
+
+    #[test]
+    fn parts_follow_the_first_appearance_of_each_shard() {
+        let keys = [
+            key_on(3, 0, "a"),
+            key_on(3, 0, "b"),
+            key_on(3, 2, "c"),
+            key_on(3, 0, "d"),
+            key_on(3, 1, "e"),
+            key_on(3, 2, "f"),
+        ];
+        let operations = gets(&keys);
+        let split = Split::route(&operations, 3);
+        assert_eq!(split.shards(), [0, 2, 1].map(CoreId::new));
+        let keys_of = |index| {
+            split
+                .part(&operations, index)
+                .map(|operation| operation.key())
+                .collect::<Vec<_>>()
+        };
+        let key = |index: usize| keys[index].as_bytes();
+        assert_eq!(keys_of(0), [key(0), key(1), key(3)]);
+        assert_eq!(keys_of(1), [key(2), key(5)]);
+        assert_eq!(keys_of(2), [key(4)]);
+    }
+
+    #[rstest]
+    #[case::one_part(&[1, 1, 1])]
+    #[case::two_parts_from_start(&[1, 2, 1])]
+    #[case::several_parts(&[0, 0, 2, 0, 1, 2])]
+    fn outcomes_gathered_by_part_return_to_call_order(#[case] shards: &[usize]) {
+        let keys: Vec<String> = shards
+            .iter()
+            .enumerate()
+            .map(|(position, &shard)| key_on(3, shard, &format!("key{position}")))
+            .collect();
+        let operations = gets(&keys);
+        let split = Split::route(&operations, 3);
+
+        // 每个结果带着它的操作在单元里的位置。
+        let position = |operation: BorrowedOperation<'_>| {
+            keys.iter()
+                .position(|key| key.as_bytes() == operation.key())
+                .expect("操作来自这个单元")
+        };
+        let outcomes = (0..split.shards().len()).map(|index| {
+            split
+                .part(&operations, index)
+                .map(|operation| Outcome::PushBack(Ok(position(operation))))
+                .collect()
+        });
+        let positions: Vec<usize> = split
+            .reassemble(outcomes)
+            .into_iter()
+            .map(|outcome| match outcome {
+                Outcome::PushBack(Ok(position)) => position,
+                other => panic!("结果 {other:?} 不是这里给出的"),
+            })
+            .collect();
+        assert_eq!(positions, (0..keys.len()).collect::<Vec<_>>());
+    }
+}

@@ -4,7 +4,7 @@
 
 ## 决策
 
-VLL（very lightweight locking，超轻量锁）的扫描（`Vll::sweep`）每次至多扫描 `budget` 个登记，授予与它之前所有登记都不冲突的排队登记。预算用尽而游标及其之后仍有排队的登记时，扫描挂起：临时标记保留游标之前各登记的访问集，下一次扫描从游标继续。挂起的扫描失效时，下一次扫描从队首开始。[扫描](../../src/vll/mod.rs) · [临时标记](../../src/vll/occupancy.rs)
+VLL（very lightweight locking，超轻量锁）的扫描（`Vll::sweep`）每次至多扫描 `budget` 个登记，授予与它之前所有登记都不冲突的排队登记。预算用尽而游标及其之后仍有排队的登记时，扫描挂起：临时标记保留游标之前各登记的访问集，下一次扫描从游标继续。挂起的扫描失效时，下一次扫描从队首开始。[扫描](../../crates/phantasm-core/src/vll/mod.rs) · [临时标记](../../crates/phantasm-core/src/vll/occupancy.rs)
 
 何时扫描与从哪里扫描是两个独立的状态：
 

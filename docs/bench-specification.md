@@ -80,7 +80,7 @@ $\mathcal{W}$ 与 $\mathcal{C}$ 是自变量，试验总次数等于所选子集
 
 ### 机制哨兵层
 
-机制哨兵直接引用内部模块常量，在进程内基准（`benches/`）或定向端到端基准中成对检验快慢路径切换点：
+机制哨兵直接引用内部模块常量，在进程内基准（各 crate 的 `benches/`）或定向端到端基准中成对检验快慢路径切换点：
 
 | 守护模块与参考文档 | 边界常量 | 对照组设计 | 检验目标 |
 |---|---|---|---|
@@ -88,7 +88,7 @@ $\mathcal{W}$ 与 $\mathcal{C}$ 是自变量，试验总次数等于所选子集
 | 可扩展哈希表（[ADR 0002](adr/0002-extendible-hash-store.md)） | 单段上限 14,336 槽位；活键比阈值 50%（7,168）与 75%（10,752） | `D = 0` 单段直通与 `D > 0` 目录寻址；三种活键比例下的段满处置 | 核对目录寻址额外开销，约束单段分裂与墓碑清理的最大单步停顿 |
 | 帧解析与单元内联（`wire`、`vocabulary`） | `INLINE_ARGUMENT_CAPACITY`（4）、`Unit` 内联操作数（2） | 参数数 $\le 4$ 与 $> 4$；单元操作数 $\le 2$ 与 $> 2$ | 确认常规单键命令零临时容器分配，批量命令一次分配到位 |
 | 接收缓冲与轮询让出（`server`、`uring`） | `max_frames_per_poll`（64）、`provided_buffer_size`（16 KiB） | 流水线深度 $P = 32$（原地定界）与 $P = 128$（第 64 帧让出拷入 `UnprocessedInput`） | 量化深流水线跨轮让出引发的额外内存拷贝成本 |
-| VLL 准入与续扫（[ADR 0003](adr/0003-resumable-sweep.md)、`benches/vll.rs`） | `BUCKET_BITS`（16）、`SWEEP_BUDGET`（128） | `access`、`admit`、`advance`、`depart`、`grants_at_tail` 单步耗时；队列深度 $\le 128$ 与 $> 128$（挂起游标续扫） | 守护单线程 VLL 核心原语开销与超预算游标续扫吞吐 |
+| VLL 准入与续扫（[ADR 0003](adr/0003-resumable-sweep.md)、`crates/phantasm-core/benches/vll.rs`） | `BUCKET_BITS`（16）、`SWEEP_BUDGET`（128） | `access`、`admit`、`advance`、`depart`、`grants_at_tail` 单步耗时；队列深度 $\le 128$ 与 $> 128$（挂起游标续扫） | 守护单线程 VLL 核心原语开销与超预算游标续扫吞吐 |
 
 ---
 
@@ -187,8 +187,8 @@ $\mathcal{W}$ 与 $\mathcal{C}$ 是自变量，试验总次数等于所选子集
 
 在进程内直接测量核心数据结构与子系统的单步成本：
 
-- `benches/vll.rs`：测量 `Vll::access`、队尾 `admit`、队首 `depart` 和 `grants_at_tail` 的单次纳秒耗时。
-- `benches/kv_load.rs`：受控进程内客户端线程，对比 `PHANTASM_CORES` 与 `PHANTASM_KEYS ∈ {local, random}` 下的批次往返延迟与吞吐。
+- `crates/phantasm-core/benches/vll.rs`：测量 `Vll::access`、队尾 `admit`、队首 `depart` 和 `grants_at_tail` 的单次纳秒耗时。
+- `crates/phantasm/benches/kv_load.rs`：受控进程内客户端线程，对比 `PHANTASM_CORES` 与 `PHANTASM_KEYS ∈ {local, random}` 下的批次往返延迟与吞吐。
 
 ---
 

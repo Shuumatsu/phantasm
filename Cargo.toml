@@ -1,23 +1,14 @@
-[package]
-name = "phantasm"
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.98"
-description = "每核一线程的 io_uring 异步 KV 服务器"
 
-[lib]
-name = "phantasm"
-path = "src/lib.rs"
-
-[[bin]]
-name = "phantasm"
-path = "src/main.rs"
-
-[[bin]]
-name = "phantasm-stat"
-path = "src/bin/phantasm-stat.rs"
-
-[dependencies]
+[workspace.dependencies]
+phantasm-core = { path = "crates/phantasm-core" }
 bytes = "1.12"
 smallvec = { version = "1.16", features = ["union"] }
 memchr = "2.8"
@@ -36,25 +27,21 @@ clap = { version = "4.6", features = ["derive"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 anyhow = "1.0"
 libmimalloc-sys = "0.1.49"
+cc = "1.11"
+rstest = "0.27"
+proptest = "1.11"
 
 # `pub` 只用于经 lib.rs 可达的对外接口，其余的项以最窄的可见性写明作用范围；外部到不了的 `pub`
 # 由这条 lint 拒绝。
-[lints.rust]
+[workspace.lints.rust]
 unreachable_pub = "deny"
 
 # RefCell 借用跨越 await 只会在运行时随机 panic，这三条 lint 把它变成编译错误；内含借用的
-# 类型列在 clippy.toml。
-[lints.clippy]
+# 类型列在 crates/phantasm-core/clippy.toml。
+[workspace.lints.clippy]
 await_holding_refcell_ref = "deny"
 await_holding_lock = "deny"
 await_holding_invalid_type = "deny"
-
-[build-dependencies]
-cc = "1.11"
-
-[dev-dependencies]
-rstest = "0.27"
-proptest = "1.11"
 
 [profile.release]
 lto = "fat"
@@ -66,11 +53,3 @@ debug = 1            # 保留行号，便于 perf 火焰图
 lto = "fat"
 codegen-units = 1
 debug = 1
-
-[[bench]]
-name = "kv_load"
-harness = false
-
-[[bench]]
-name = "vll"
-harness = false
