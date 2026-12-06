@@ -29,6 +29,8 @@
 | `engine::simulated::Cores` | 一组核：engine、时钟与网络，投递与静止的判定 |
 | `engine::Message::observe` | 消息的种类（`MessageKind`）与所属单元的身份（`UnitTag`） |
 | `engine::Engine::needs_sweep`、`is_quiescent` | 本核的 VLL 需要扫描；本核没有在途的工作 |
+| `engine::Engine::registrations` | 本 shard 的 VLL 里在途的登记，按排序键升序：所属单元、排序键、是否已授予 |
+| `vll::Vll::entries`、`occupied`、`sweep_cursor` | VLL 的队列、桶的占用与挂起的扫描的游标 |
 
 这些接口只读取或驱动 engine 已有的状态转移，对服务端的构建没有运行时代价。
 

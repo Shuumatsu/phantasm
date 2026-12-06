@@ -2,6 +2,7 @@ mod access;
 mod occupancy;
 #[cfg(test)]
 mod tests;
+mod view;
 
 use std::cmp::Ordering;
 
@@ -9,6 +10,7 @@ use crate::slots::{Linked, List, Slots, Ticket};
 use access::Buckets;
 pub use access::{AccessIndices, MAX_BUCKET_BITS, Mode};
 use occupancy::{Occupancy, Scratch};
+pub use view::{Entry, Occupied, bucket};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SortKey(u64);
@@ -18,7 +20,7 @@ impl SortKey {
         Self(value)
     }
 
-    pub(crate) const fn get(self) -> u64 {
+    pub const fn get(self) -> u64 {
         self.0
     }
 }
@@ -30,21 +32,21 @@ pub struct RegistrationId(Ticket);
 pub struct Admitted {
     pub id: RegistrationId,
     pub key: SortKey,
-    pub(crate) granted: bool,
+    pub granted: bool,
 }
 
 #[must_use = "原位置让出授予的新队首只随这次前移交回一次"]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Advanced {
-    pub(crate) granted: bool,
+    pub granted: bool,
     pub unblocked: Option<RegistrationId>,
 }
 
 #[must_use = "新队首的授予只随这次离开交回一次"]
 #[derive(Debug)]
 pub struct Departed<P> {
-    pub(crate) key: SortKey,
-    pub(crate) payload: P,
+    pub key: SortKey,
+    pub payload: P,
     pub granted: Option<RegistrationId>,
 }
 
@@ -415,7 +417,7 @@ impl<P> Vll<P> {
             .key
     }
 
-    pub(crate) fn sweep(&mut self, budget: usize, granted: &mut impl Extend<RegistrationId>) {
+    pub fn sweep(&mut self, budget: usize, granted: &mut impl Extend<RegistrationId>) {
         self.departed_since_sweep = false;
         let (mut cursor, mut blocked_before) = match self.suspended_sweep.take() {
             Some(suspended) => (Some(suspended.cursor), suspended.blocked_before),
@@ -465,11 +467,11 @@ impl<P> Vll<P> {
         self.counters.sweep_max_scanned = self.counters.sweep_max_scanned.max(scanned_count);
     }
 
-    pub(crate) fn needs_sweep(&self) -> bool {
+    pub fn needs_sweep(&self) -> bool {
         self.departed_since_sweep
     }
 
-    pub(crate) fn registration(&self, id: RegistrationId) -> Option<(SortKey, &P)> {
+    pub fn registration(&self, id: RegistrationId) -> Option<(SortKey, &P)> {
         self.registrations
             .get(id.0)
             .map(|linked| (linked.value.key, &linked.value.payload))
@@ -481,13 +483,13 @@ impl<P> Vll<P> {
             .map(|linked| (linked.value.key, &mut linked.value.payload))
     }
 
-    pub(crate) fn is_granted(&self, id: RegistrationId) -> bool {
+    pub fn is_granted(&self, id: RegistrationId) -> bool {
         self.registrations
             .get(id.0)
             .is_some_and(|linked| linked.value.phase == Phase::Granted)
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.registrations.is_empty()
     }
 

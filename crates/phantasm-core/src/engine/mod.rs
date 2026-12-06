@@ -111,7 +111,7 @@ use vocabulary::unit_address::UnitAddress;
 pub use vocabulary::unit_address::UnitTag;
 
 use crate::cores::{CoreId, Mailbox};
-use crate::vll::VllSnapshot;
+use crate::vll::{SortKey, VllSnapshot};
 
 /// 本核 engine 的瞬时状态与累计执行计数快照。
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -125,6 +125,13 @@ pub struct EngineSnapshot {
     pub units_multi_shard: u64,
     pub vll_realignments: u64,
     pub vll: VllSnapshot,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RegisteredUnit {
+    pub unit: UnitTag,
+    pub key: SortKey,
+    pub is_granted: bool,
 }
 
 /// 本核的 engine 门面。
@@ -215,6 +222,10 @@ impl Engine {
 
     pub fn snapshot(&self) -> EngineSnapshot {
         self.site.borrow().snapshot()
+    }
+
+    pub fn registrations(&self) -> Vec<RegisteredUnit> {
+        self.site.borrow().registrations()
     }
 
     /// 本核的队列为空，协调者没有待定单元，shard 上没有等待者，VLL 里没有登记。

@@ -35,5 +35,5 @@ impl UnitAddress {
 }
 
 /// 单元在协调者上的地址，engine 之外只拿它比较身份。
-#[derive(Debug, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct UnitTag(UnitAddress);

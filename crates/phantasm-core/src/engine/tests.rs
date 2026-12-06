@@ -834,6 +834,55 @@ mod admission {
     }
 
     #[test]
+    fn registrations_list_each_shard_queue_in_key_order() {
+        let cores = Cores::new(2);
+        let (local, remote) = (
+            key_on(cores.count(), 0, "local"),
+            key_on(cores.count(), 1, "remote"),
+        );
+        let mut across = pending(cores.engine(0).submit(unit_of(&[
+            set_operation(&local, b"across"),
+            set_operation(&remote, b"across"),
+        ])));
+        let mut queued = pending(cores.engine(0).submit(unit_of(&[Operation::Get {
+            key: remote.as_bytes(),
+        }])));
+        assert_eq!(
+            cores.deliver_kinds(0, 1),
+            [MessageKind::Admit, MessageKind::Execute]
+        );
+
+        let here: Vec<_> = cores
+            .engine(0)
+            .registrations()
+            .into_iter()
+            .map(|registered| (registered.unit, registered.is_granted))
+            .collect();
+        assert_eq!(here, [(across.unit_tag(), true)], "本核的部分也登记");
+        let there = cores.engine(1).registrations();
+        let listed: Vec<_> = there
+            .iter()
+            .map(|registered| (registered.unit, registered.is_granted))
+            .collect();
+        assert_eq!(
+            listed,
+            [(across.unit_tag(), true), (queued.unit_tag(), false)],
+            "与部分冲突的单元排在它之后"
+        );
+        assert!(there[0].key < there[1].key, "按排序键升序");
+
+        cores.settle();
+        assert!(cores.engine(0).registrations().is_empty());
+        assert!(cores.engine(1).registrations().is_empty());
+        assert_eq!(completed(&mut queued).got(), Ok(Some(&b"across"[..])));
+        let mut outcomes = completed(&mut across);
+        outcomes.stored();
+        outcomes.stored();
+        drop(outcomes);
+        assert!(cores.are_quiescent());
+    }
+
+    #[test]
     fn a_cascade_runs_queued_single_shard_units_in_key_order() {
         const ELEMENTS: [&[u8]; 3] = [b"1", b"2", b"3"];
         let cores = Cores::new(2);

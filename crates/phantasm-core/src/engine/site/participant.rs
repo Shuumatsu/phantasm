@@ -6,6 +6,7 @@ use smallvec::SmallVec;
 
 use super::clock::Clock;
 use super::message::{Decision, Grant, OwnedOperations, Report, Request, Verdict};
+use crate::engine::RegisteredUnit;
 use crate::engine::observe::Observer;
 use crate::engine::shard::{Handoff, PopOutcome, Shard, WaiterId};
 use crate::engine::vocabulary::operation::{AccessMode, BorrowedOperation, Outcome, OwnedOutcomes};
@@ -179,6 +180,14 @@ impl Participant {
 
     pub(super) fn vll_snapshot(&self) -> VllSnapshot {
         self.vll.snapshot()
+    }
+
+    pub(super) fn registrations(&self) -> impl Iterator<Item = RegisteredUnit> {
+        self.vll.entries().map(|entry| RegisteredUnit {
+            unit: entry.payload.unit.tag(),
+            key: entry.key,
+            is_granted: entry.is_granted,
+        })
     }
 
     pub(super) fn is_quiescent(&self) -> bool {

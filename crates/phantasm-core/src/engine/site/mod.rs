@@ -24,7 +24,6 @@ use std::task::{Poll, Waker};
 
 use bytes::Bytes;
 
-use super::EngineSnapshot;
 use super::observe::Observer;
 use super::shard::PopOutcome;
 use super::vocabulary::operation::{
@@ -34,6 +33,7 @@ use super::vocabulary::routing::shard_of;
 use super::vocabulary::unit::Operations;
 use super::vocabulary::unit_address::UnitAddress;
 use super::wakers::{DeferredWakers, WakerSlot};
+use super::{EngineSnapshot, RegisteredUnit};
 use crate::cores::{CoreId, Mailbox};
 use clock::Clock;
 pub use clock::{ManualClock, PhysicalClock};
@@ -331,6 +331,10 @@ impl Site {
         } else {
             self.mailbox.send(to, Message(body));
         }
+    }
+
+    pub(super) fn registrations(&self) -> Vec<RegisteredUnit> {
+        self.participant.registrations().collect()
     }
 
     pub(super) fn is_quiescent(&self) -> bool {

@@ -6,8 +6,8 @@ use proptest::sample::Index;
 
 use super::access::Buckets;
 use super::{
-    AccessIndices, Admitted, Advanced, Departed, Mode, NotOutstanding, Phase, RegistrationId,
-    SortKey, Vll, VllSnapshot,
+    AccessIndices, Admitted, Advanced, Departed, Mode, NotOutstanding, Occupied, Phase,
+    RegistrationId, SortKey, Vll, VllSnapshot,
 };
 
 const READ: Mode = Mode::Shared;
@@ -440,6 +440,63 @@ fn a_suspended_sweep_finishes_once_no_queued_registration_lies_past_the_cursor()
         !vll.needs_sweep(),
         "游标及其之后没有排队的登记，游标之前的 w reader 确实受阻"
     );
+}
+
+#[test]
+fn the_view_lists_registrations_in_key_order_with_the_occupancy_of_their_buckets() {
+    let (x, y) = (1, 2);
+    let mut vll = vll_for(&[x, y]);
+    let writer = granted(admit(&mut vll, 1, &[(x, WRITE)], "writer"));
+    let reader = queued(admit(&mut vll, 2, &[(x, READ), (y, READ)], "reader"));
+
+    let listed: Vec<_> = vll
+        .entries()
+        .map(|entry| (entry.id, entry.key.get(), entry.is_granted, *entry.payload))
+        .collect();
+    assert_eq!(
+        listed,
+        [(writer, 1, true, "writer"), (reader, 2, false, "reader")]
+    );
+    assert_eq!(
+        vll.occupied(x),
+        Occupied {
+            shared: 1,
+            exclusive: 1
+        },
+        "排队的登记从准入起就占用它的桶"
+    );
+    assert_eq!(
+        vll.occupied(y),
+        Occupied {
+            shared: 1,
+            exclusive: 0
+        }
+    );
+    let exclusively: Vec<_> = vll
+        .entries()
+        .map(|entry| vll.locks_exclusively(&entry, x))
+        .collect();
+    assert_eq!(exclusively, [true, false]);
+    assert_eq!(
+        vll.bucket(x),
+        super::bucket(BUCKET_BITS, x),
+        "桶号只取决于桶数与哈希"
+    );
+}
+
+#[test]
+fn the_view_reports_the_cursor_of_a_suspended_sweep() {
+    let SuspendedSweep {
+        mut vll, y_reader, ..
+    } = sweep_suspended_before_the_y_reader();
+    assert_eq!(
+        vll.sweep_cursor(),
+        Some(y_reader),
+        "游标是下一个待扫描的登记"
+    );
+
+    assert!(sweep(&mut vll, usize::MAX).is_empty());
+    assert_eq!(vll.sweep_cursor(), None, "扫到队尾，扫描结束");
 }
 
 #[test]
